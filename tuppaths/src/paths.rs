@@ -6,8 +6,8 @@ use std::fs::FileType;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
-pub use crate::descs::{GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RelativeDirEntry};
 use crate::descs::RelativePath;
+pub use crate::descs::{GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RelativeDirEntry};
 use crate::errors::Error;
 use crate::glob::{GlobBuilder, GlobMatcher};
 //use tap::Pipe;
@@ -26,17 +26,18 @@ const GLOB_PATTERN_CHARACTERS: &str = "*?[";
 pub fn get_non_pattern_prefix(glob_path: &PathDescriptor) -> (PathDescriptor, bool) {
     let mut prefix = PathDescriptor::default();
     let mut has_glob = false;
-    for component in glob_path.components() {
-        let component_str = component.as_ref().get_name();
+    let glob_pattern_characters: &OsStr = "*?[".as_ref();
+    for component in glob_path.ancestors() {
+        let component_str = component.as_ref().get_os_str();
 
-        if GLOB_PATTERN_CHARACTERS
-            .chars()
-            .any(|special_char| component_str.contains(special_char))
+        if glob_pattern_characters
+            .as_encoded_bytes()
+            .iter().any(|c| component_str.as_encoded_bytes().contains(c))
         {
             has_glob = true;
+            prefix = component.get_parent_descriptor();
             break;
         }
-        prefix = component;
     }
     if has_glob {
         (prefix, true)
@@ -79,7 +80,9 @@ impl NormalPath {
     /// Construct consuming the given pathbuf
     pub fn new(p: PathBuf) -> NormalPath {
         if p.as_os_str().is_empty() || p.as_os_str() == "/" || p.as_os_str() == "\\" {
-            NormalPath{ inner: PathBuf::from(".")}
+            NormalPath {
+                inner: PathBuf::from("."),
+            }
         } else {
             NormalPath { inner: p }
         }
@@ -140,7 +143,7 @@ impl<'a> From<&'a NormalPath> for &'a Path {
 }
 
 /// A Matching path id discovered using glob matcher along with captured groups
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MatchingPath {
     /// path that matched a glob
     path_descriptor: PathDescriptor,
@@ -187,9 +190,8 @@ impl MatchingPath {
         }
     }
     /// Join a relative path to this matching path to create a new matching path
-    pub fn join_with_relative<P: AsRef<Path>>(&self, p: P) ->Option<MatchingPath> {
-        self.path_descriptor.join(p).ok().map(|n|
-        MatchingPath {
+    pub fn join_with_relative<P: AsRef<Path>>(&self, p: P) -> Option<MatchingPath> {
+        self.path_descriptor.join(p).ok().map(|n| MatchingPath {
             path_descriptor: n,
             glob_descriptor: self.glob_descriptor.clone(),
             captured_globs: self.captured_globs.clone(),
@@ -207,7 +209,7 @@ impl MatchingPath {
 
     /// Get Normalized path represented by this entry
     pub fn get_path(&self) -> RelativePath {
-       RelativeDirEntry::new(self.parent_descriptor.clone(), self.path_descriptor.clone())
+        RelativeDirEntry::new(self.parent_descriptor.clone(), self.path_descriptor.clone())
             .get_target()
     }
 
@@ -325,10 +327,7 @@ impl GlobPath {
         Self::build_from(tup_cwd, &ided_path)
     }
     /// Create a new instance of GlobPath from a glob path descriptor and a parent folder descriptor
-    pub fn build_from(
-        tup_cwd: &PathDescriptor,
-        glob_path_desc: &PathDescriptor,
-    )  -> GlobPath {
+    pub fn build_from(tup_cwd: &PathDescriptor, glob_path_desc: &PathDescriptor) -> GlobPath {
         let (prefix_path_desc, _has_glob) = get_non_pattern_prefix(glob_path_desc);
         GlobPath {
             glob_path_desc: glob_path_desc.clone(),

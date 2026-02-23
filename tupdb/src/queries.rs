@@ -32,6 +32,8 @@ pub trait LibSqlQueries {
     fn fetch_task_nodes_by_dir(&self, dir: i64) -> DbResult<Vec<Node>>;
     /// Fetch a node by its id
     fn fetch_node_by_id(&self, id: i64) -> DbResult<Option<Node>>;
+    /// Fetch a node by its id, including nodes in UnbornList or DeleteList
+    fn fetch_node_by_id_raw(&self, id: i64) -> DbResult<Option<Node>>;
     /// Apply a function over a node with a given id
     fn for_node_with_id<F: FnMut(Node) -> DbResult<()>>(&self, id: i64, f: F) -> DbResult<()>;
 
@@ -181,6 +183,15 @@ impl LibSqlQueries for rusqlite::Connection {
 
     fn fetch_node_by_id(&self, id: i64) -> DbResult<Option<Node>> {
         let rows = self.fetch_node_by_id_inner(id, |row| Ok(make_node(row)?));
+        match rows {
+            Ok(node) => Ok(Some(node)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn fetch_node_by_id_raw(&self, id: i64) -> DbResult<Option<Node>> {
+        let rows = self.fetch_node_by_id_raw_inner(id, |row| Ok(make_node(row)?));
         match rows {
             Ok(node) => Ok(Some(node)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),

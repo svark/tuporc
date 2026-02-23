@@ -515,6 +515,7 @@ struct ResolveContext {
     progress: ProgressContext,
     poisoned: Arc<AtomicBool>,
     insert_sender: Sender<TupBuildGraphSnapshot>,
+    send_error_reported: Arc<AtomicBool>,
 }
 
 impl ResolveContext {
@@ -524,6 +525,7 @@ impl ResolveContext {
         progress: ProgressContext,
         poisoned: Arc<AtomicBool>,
         insert_sender: Sender<TupBuildGraphSnapshot>,
+        send_error_reported: Arc<AtomicBool>,
     ) -> Self {
         Self {
             parser,
@@ -531,6 +533,7 @@ impl ResolveContext {
             progress,
             poisoned,
             insert_sender,
+            send_error_reported,
         }
     }
     fn recv(&self) -> Result<StatementsToResolve> {
@@ -546,6 +549,9 @@ impl ResolveContext {
     }
     fn get_sender(&self) -> &Sender<TupBuildGraphSnapshot> {
         &self.insert_sender
+    }
+    fn get_send_error_reported(&self) -> &Arc<AtomicBool> {
+        &self.send_error_reported
     }
 
     fn progress(&self, tup_desc: &TupPathDescriptor) -> Result<()> {
@@ -588,6 +594,7 @@ fn receive_resolved_statements(ctx: ResolveContext) -> Result<()> {
             &rwbufs,
             ctx.get_sender(),
             ctx.get_poisoned(),
+            ctx.get_send_error_reported(),
         )
         .context("Collecting db insertions failed")?;
     }
@@ -989,10 +996,15 @@ fn insert_link(tx: &TupTransaction, link: &Link, crossref: &mut CrossRefMaps) ->
                     }
                 }
             }
-            // Determine actual output node type (GenF or DirGen) for link's to_type
+            // Determine actual output node type (GenF or DirGen) for link's to_type.
+            // Use fetch_node_by_id_raw (queries RawNode) rather than fetch_node_by_id
+            // (queries LiveNode) because the output node may still be in the UnbornList
+            // (change=2) from a previous parse that did not execute the rule.  LiveNode
+            // excludes UnbornList entries, which would cause a spurious "not found" error
+            // even though the node was just upserted moments ago by insert_nodes_wrapper.
             let out_node = tx
                 .connection()
-                .fetch_node_by_id(output_id.0)
+                .fetch_node_by_id_raw(output_id.0)
                 .map_err(|e| eyre!("DB fetch failed while getting output node type: {}", e))?
                 .ok_or_else(|| {
                     eyre!(
@@ -1074,8 +1086,12 @@ fn insert_links(
 fn add_links_from_to_rules_and_groups(
     resolved_rules: &ResolvedRules,
     link_collector: &mut LinkCollector,
+    poisoned: &Arc<AtomicBool>
 ) {
     for rl in resolved_rules.get_resolved_links().iter() {
+        if poisoned.load(Ordering::Relaxed) {
+            return;
+        }
         let rd = rl.get_rule_desc();
         let rule_ref = rl.get_rule_ref();
         let tup_desc = rule_ref.get_tupfile_desc();
@@ -1096,8 +1112,11 @@ fn add_links_from_to_rules_and_groups(
     }
 }
 
-fn collect_links_from_to_globs(resolved_rules: &ResolvedRules, link_collector: &mut LinkCollector) {
+fn collect_links_from_to_globs(resolved_rules: &ResolvedRules, link_collector: &mut LinkCollector, poisoned: &Arc<AtomicBool>) {
     for glob_desc in resolved_rules.get_globs_read() {
+        if poisoned.load(Ordering::Relaxed) {
+            return;
+        }
         let tup_desc = resolved_rules.get_tupid();
         link_collector.add_glob_to_tupfile_link(glob_desc, tup_desc);
         let glob_path = GlobPath::build_from(&PathDescriptor::default(), glob_desc);
@@ -1320,6 +1339,7 @@ fn collect_db_insertions(
     rwbufs: &ReadWriteBufferObjects,
     insert_sender: &Sender<TupBuildGraphSnapshot>,
     poisoned: &Arc<AtomicBool>,
+    send_error_reported: &Arc<AtomicBool>,
 ) -> Result<()> {
     let (envs_to_insert, mut nodes) = collect_nodes_to_insert(&rwbufs, &resolved_rules, poisoned)?;
 
@@ -1330,17 +1350,28 @@ fn collect_db_insertions(
     for tupfile_read in resolved_rules.get_tupfiles_read() {
         link_collector.add_tupfile_to_tupfile_link(tupfile_read, resolved_rules.get_tupid());
     }
-    collect_links_from_to_globs(&resolved_rules, &mut link_collector);
-    add_links_from_to_rules_and_groups(&resolved_rules, &mut link_collector);
+    collect_links_from_to_globs(&resolved_rules, &mut link_collector, poisoned);
+    add_links_from_to_rules_and_groups(&resolved_rules, &mut link_collector, poisoned);
+    if poisoned.load(Ordering::Relaxed) {
+        return Ok(());
+    }
 
-    insert_sender
-        .send(TupBuildGraphSnapshot::new(
-            resolved_rules.get_tupid().clone(),
-            envs_to_insert,
-            nodes,
-            link_collector,
-        ))
-        .expect("Failed to send graph snapshot to insert thread");
+    match insert_sender.send(TupBuildGraphSnapshot::new(
+        resolved_rules.get_tupid().clone(),
+        envs_to_insert,
+        nodes,
+        link_collector,
+    )) {
+        Ok(_) => {}
+        Err(_) => {
+            poisoned.store(true, Ordering::SeqCst);
+            if !send_error_reported.swap(true, Ordering::SeqCst) {
+                return Err(eyre!(
+                    "Failed to send graph snapshot to insert thread (receiver dropped)"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1397,6 +1428,7 @@ where
     term_progress.suspend();
     let poisoned = Arc::new(AtomicBool::new(false));
     let first_err = Arc::new(Mutex::new(Vec::new()));
+    let send_error_reported = Arc::new(AtomicBool::new(false));
     let total_tupfiles = tupfiles
         .iter()
         .filter(|x| !x.get_name().ends_with(".lua"))
@@ -1480,6 +1512,7 @@ where
                 },
                 poisoned.clone(),
                 insert_sender.clone(),
+                send_error_reported.clone(),
             );
             s.spawn(move |_| {
                 let result = {
@@ -1500,6 +1533,7 @@ where
             let term_progress = term_progress.clone();
             let poisoned = poisoned.clone();
             let first_err = first_err.clone();
+            let send_error_reported = send_error_reported.clone();
             s.spawn(move |_| {
                 let res = (|| -> Result<()> {
                     let pb_ref = lua_pb_worker.clone().unwrap();
@@ -1526,6 +1560,7 @@ where
                             &rwbufs,
                             &insert_sender,
                             &poisoned,
+                            &send_error_reported,
                         )?;
                         pb_ref.inc(1);
                         pb_ref.set_message(format!("Done parsing {}", path));

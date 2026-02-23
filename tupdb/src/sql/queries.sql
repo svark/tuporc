@@ -41,6 +41,17 @@ FROM LiveNode
 where id = :id
 LIMIT 1;
 -- <eos>
+
+-- name: fetch_node_by_id_raw_inner?
+-- Fetch a node by id (including nodes in UnbornList or DeleteList)
+-- # Parameters
+-- param: id : i64 - id of the node
+-- returns: Node
+SELECT *
+FROM RawNode
+where id = :id
+LIMIT 1;
+-- <eos>
 -- name: fetch_node_name_by_id_inner?
 -- Fetch a node by id
 -- # Parameters
