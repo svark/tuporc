@@ -68,6 +68,7 @@ pub enum EventType {
     Write = 2,
     ProcessCreation = 3,
     ProcessDeletion = 4,
+    Delete = 5,
 }
 
 #[derive(Clone, Debug)]

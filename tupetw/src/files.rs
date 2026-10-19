@@ -39,7 +39,7 @@ impl FileAccesses {
                 EventType::Open | EventType::Read => {
                     accesses.reads.insert(relative.to_path_buf());
                 }
-                EventType::Write => {
+                EventType::Write | EventType::Delete => {
                     accesses.writes.insert(relative.to_path_buf());
                 }
                 _ => {}
@@ -121,6 +121,7 @@ mod tests {
             event(10, 10, 1, EventType::Open, input.clone()),
             event(11, 10, 1, EventType::Read, input),
             event(11, 10, 1, EventType::Write, output),
+            event(11, 10, 1, EventType::Delete, root.join("deleted")),
             event(20, 20, 1, EventType::Read, root.join("unrelated")),
             event(
                 11,
@@ -132,7 +133,10 @@ mod tests {
         ];
         let accesses = FileAccesses::collect(events, Some(10), &root);
         assert_eq!(accesses.reads, BTreeSet::from([PathBuf::from("input")]));
-        assert_eq!(accesses.writes, BTreeSet::from([PathBuf::from("output")]));
+        assert_eq!(
+            accesses.writes,
+            BTreeSet::from([PathBuf::from("output"), PathBuf::from("deleted")])
+        );
     }
 
     #[test]

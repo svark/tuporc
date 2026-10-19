@@ -1,7 +1,9 @@
 use crate::{EventHeader, EventType, TraceError};
 use dunce::canonicalize;
 use ferrisetw::parser::Parser;
-use ferrisetw::provider::kernel_providers::{FILE_INIT_IO_PROVIDER, PROCESS_PROVIDER};
+use ferrisetw::provider::kernel_providers::{
+    KernelProvider, FILE_INIT_IO_PROVIDER, PROCESS_PROVIDER,
+};
 use ferrisetw::provider::Provider;
 use ferrisetw::trace;
 use ferrisetw::trace::*;
@@ -151,7 +153,13 @@ impl DynDepTracker {
             })
             .build();
 
-        let provider_builder = Provider::kernel(kernel_provider_file_io);
+        // Include both file-name initialization events and file operation
+        // events. SetInfo/Delete are emitted under FILE_IO, while FILE_IO_INIT
+        // supplies the file-object-to-path names used to resolve them.
+        const FILE_IO_AND_INIT_FLAGS: u32 = 0x0200_0000 | 0x0400_0000;
+        let file_io_and_init_provider =
+            KernelProvider::new(kernel_provider_file_io.guid, FILE_IO_AND_INIT_FLAGS);
+        let provider_builder = Provider::kernel(&file_io_and_init_provider);
         let ctx_io = tracer.clone();
         let mut parent_ids = HashMap::new();
         let mut proc_generations = HashMap::new();
@@ -250,6 +258,31 @@ impl DynDepTracker {
                                             } else {
                                                 EventType::Write
                                             },
+                                            file_path: file_path.to_string_lossy().to_string(),
+                                            child_count: 0,
+                                            native_path: None,
+                                        })
+                                        .unwrap();
+                                }
+                            }
+                        } else if event.opcode() == 70
+                            || (event.opcode() == 69
+                                && matches!(parser.try_parse::<u32>("InfoClass"), Ok(13 | 64))
+                                && parser
+                                    .try_parse::<u32>("ExtraInfo")
+                                    .is_ok_and(|disposition| disposition & 1 != 0))
+                        {
+                            // FileIo/Delete (70), or SetInfo (69) requesting
+                            // FileDispositionInformation{,Ex} with DELETE set.
+                            // Keep the cached path: it may no longer exist on disk.
+                            if let Ok(file_object) = parser.try_parse::<u64>("FileObject") {
+                                if let Some(file_path) = fileobject_to_file_path.get(&file_object) {
+                                    let pid = gen_proc(event.process_id());
+                                    ctx_io
+                                        .send(EventHeader {
+                                            process_id: pid,
+                                            parent_process_id: *parent_ids.get(&pid).unwrap_or(&0),
+                                            event_type: EventType::Delete,
                                             file_path: file_path.to_string_lossy().to_string(),
                                             child_count: 0,
                                             native_path: None,
