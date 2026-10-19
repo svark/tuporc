@@ -1,0 +1,119 @@
+# Process and file access tracing
+
+`tupetw` provides one client API backed by ETW on Windows and eBPF on
+64-bit Linux. Both backends require tracing privileges. Unsupported platforms
+return `TraceError::UnsupportedPlatform` when starting a session.
+
+## Collect one command's accesses
+
+```rust,no_run
+use std::{error::Error, process::Command};
+use tupetw::FileAccessTracker;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let root = std::env::current_dir()?;
+    let tracker = FileAccessTracker::start(std::process::id())?;
+    let mut child = Command::new("sh")
+        .args(["-c", "cat input > output"])
+        .spawn()?;
+    let id = child.id();
+    let status = child.wait()?;
+    let accesses = tracker.finish(Some(id), &root)?;
+    println!("status: {status}, reads: {:?}, writes: {:?}", accesses.reads, accesses.writes);
+    Ok(())
+}
+```
+
+Start the tracker **before spawning** the command. `finish` stops the backend,
+drains its buffered events, and returns deduplicated paths relative to `root`.
+It includes the command's descendants and excludes other command trees and
+paths outside the root. Open events count as read dependencies. Read and write
+sets can overlap. Drop also stops a session, including after a spawn failure.
+
+Call `finish` after relevant descendants have finished. A shell that leaves
+background work running must explicitly wait for that work. Windows collection
+sessions are serialized; Linux sessions can overlap.
+
+`tuprs` uses this API for `$(shell...)`. Reads feed its existing parse dependency
+list; writes are available through `ResolvedRules::get_shell_files_written()`.
+The parser logs tracing failures and continues evaluating the shell, matching
+its existing best effort handling. Clients requiring complete traces should
+handle the `Result` from `FileAccessTracker` directly.
+
+## Consume events directly
+
+The existing `DynDepTracker::build(root_pid, sender)`, `start_and_process()`,
+and `stop()` API works on both platforms. `try_stop()` additionally returns
+shutdown errors and, on Linux, detected event loss. A tracker is started once;
+create a new tracker for another session. Stop runs automatically on drop.
+
+`EventHeader` retains its existing event type and PID/generation accessors.
+For **all** events, `get_parent_process_id()` identifies the first child of
+the tracing root that owns the event's process tree, rather than necessarily
+the immediate parent. The first child's owner is itself. Use the corresponding
+generation accessors when identifying lifetimes because PIDs can be reused.
+`get_child_cnt()` on exit is the number of live tasks remaining in that tree.
+Linux includes threads in task creation/exit events and translates IDs into the
+tracer's PID namespace, including under WSL and containers.
+
+Prefer `get_path()` when processing filenames: it preserves Unix filename
+bytes. `get_file_path()` remains available for existing clients and uses a
+lossy string representation for non-UTF-8 Unix names.
+
+## Linux build and runtime requirements
+
+The build script compiles `bpf/trace.bpf.c` using a Clang with a BPF target and
+embeds the object in the Rust binary. Aya loads and relocates the CO-RE program
+against the running kernel. No nightly Rust, libbpf installation, generated
+`vmlinux.h`, or runtime compiler is required.
+
+The BPF program is licensed under Apache-2.0, like the crate. It uses typed BTF
+tracepoints and CO-RE field reads rather than GPL-only BPF helpers, so its BPF
+ELF license is `Apache-2.0`.
+
+- Set `BPF_CLANG` to select a compiler, such as `clang-20`.
+- Alternatively set `TUPETW_BPF_OBJECT` to an already compiled compatible
+  object, including when cross compiling. Its endianness must match the target.
+- The running kernel needs `/sys/kernel/btf/vmlinux`, BPF ring buffers,
+  raw tracepoints, BPF trampolines, and `CONFIG_SECURITY` with traceable
+  `security_file_open` and `security_file_permission` functions.
+- Run as root or grant the BPF/performance tracing capabilities permitted by
+  the kernel's security policy. Permission or missing feature errors are
+  returned at startup; there is no automatic fallback to an untraced process.
+
+For example, from a Linux checkout:
+
+```sh
+cargo build -p tupetw --example trace-command
+printf 'example\n' > input
+sudo target/debug/examples/trace-command sh -c 'cat input > output'
+```
+
+The backend has been exercised on the WSL2 6.18 kernel. Other kernels must
+provide the features and attachment points above.
+
+`cargo test -p tupetw` runs the event decoding and ownership tests without
+privileges. The Linux kernel integration test is ignored by default; run
+`cargo test -p tupetw --test linux_tracing -- --ignored` with tracing privileges
+to exercise concurrent sessions, nested processes, reads, creation, and truncation.
+
+## Linux event semantics and limits
+
+Process fork/exec/exit hooks maintain ownership and task counts in BPF maps.
+File hooks resolve regular file paths with `bpf_d_path`, avoiding a userspace
+race against process exit or file descriptor reuse. Successful file permission
+checks report read/write **intent**: later stages of the operation can still
+fail. Successful opens with creation/truncation flags also report a write,
+including empty outputs. This is conservative dependency tracking, not an audit
+of successfully transferred bytes.
+
+The backend currently excludes directory and failed pathname lookups, metadata
+changes such as unlink/rename, and writes made only through shared memory
+mappings. I/O executed by unrelated kernel workers can also be missed. It is
+not a complete filesystem activity auditor.
+
+Ring buffer overflow, failed process map insertions, and unresolvable/overlong
+regular file paths increment a loss counter. `try_stop`/`finish` return
+`TraceError::EventsLost` when that counter is nonzero, rather than returning an
+apparently complete access set. The ring buffer is 8 MiB, task maps hold 65,536
+entries, and resolved paths are limited to 4,096 bytes including the terminator.

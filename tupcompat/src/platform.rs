@@ -86,14 +86,15 @@ pub fn get_uname() -> String {
     .to_string()
 }
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::{env, process::Command};
+#[cfg(windows)]
 use std::process::Stdio;
 use std::sync::LazyLock;
 
 #[cfg(unix)]
 #[inline]
 pub fn shell<S: AsRef<OsStr>>(cmd: S) -> Command {
-    use std::sync::LazyLock;
-
     static SHELL: LazyLock<OsString> = LazyLock::new(|| {
         env::var_os("SHELL").unwrap_or_else(|| OsString::from(String::from("sh")))
     });
