@@ -1,5 +1,4 @@
 extern crate crossbeam;
-extern crate execute;
 extern crate pathdiff;
 extern crate tupcompat;
 use crossbeam::channel::unbounded;
@@ -63,6 +62,19 @@ impl ProcHandler {
             match event_type {
                 EventType::Write => "Write",
                 EventType::Read | EventType::Open => "Open/Read",
+                _ => "Unknown",
+            },
+            file_path,
+            process_id
+        )
+        .expect("failed to write to trace.log");
+    }
+    fn delete_file_event(&mut self, process_id: u32, file_path: &str, event_type: EventType) {
+        writeln!(
+            self.f,
+            "{} recvd {} event performed by process id:{}",
+            match event_type {
+                EventType::Delete => "Delete",
                 _ => "Unknown",
             },
             file_path,
@@ -138,6 +150,29 @@ fn insert_trace(proc_handler: &mut ProcHandler, evt_header: &EventHeader) {
                     break;
                 }
             }
+        }
+        EventType::Delete => {
+            if !proc_handler.is_valid_proc(process_id) {
+                return;
+            }
+            let normal_file_path = NormalPath::new_from_cow_str(Cow::from(file_path.as_str()));
+            // only add paths relative to root
+            for path in proc_handler.paths() {
+                if let Some(rel_path) =
+                    pathdiff::diff_paths(normal_file_path.as_path(), path.as_path())
+                {
+                    if !rel_path.starts_with("..") {
+                        if event_type == EventType::Read
+                            || event_type == EventType::Open
+                            || event_type == EventType::Write
+                        {
+                            proc_handler.delete_file_event(process_id, file_path, event_type);
+                        }
+                    }
+                    break;
+                }
+            }
+
         }
     }
 }

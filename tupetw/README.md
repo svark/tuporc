@@ -34,11 +34,12 @@ Call `finish` after relevant descendants have finished. A shell that leaves
 background work running must explicitly wait for that work. Windows collection
 sessions are serialized; Linux sessions can overlap.
 
-`tuprs` uses this API for `$(shell...)`. Reads feed its existing parse dependency
-list; writes are available through `ResolvedRules::get_shell_files_written()`.
-The parser logs tracing failures and continues evaluating the shell, matching
-its existing best effort handling. Clients requiring complete traces should
-handle the `Result` from `FileAccessTracker` directly.
+`tuprs` traces `$(shell-io ...)`. Reads feed its parse dependency list; writes
+are available through `ResolvedRules::get_shell_files_written()`. Use
+`$(shell-noio ...)` for commands that do not read or write build files; it skips
+ETW startup. Bare `$(shell ...)` expressions are rejected, so each shell command
+must declare whether it needs file-access tracking. The parser logs tracing
+failures and continues evaluating traced shell commands.
 
 ## Consume events directly
 

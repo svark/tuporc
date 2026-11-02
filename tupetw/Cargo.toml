@@ -5,10 +5,10 @@ edition = "2021"
 license = "Apache 2.0"
 
 [dependencies]
-crossbeam-channel = "0.5.14"
+crossbeam-channel = "0.5.17"
 dunce = "1.0.5"
-log = "0.4.29"
-thiserror = "2.0.17"
+log = "0.4.34"
+thiserror = "2.0.21"
 
 [target.'cfg(windows)'.dependencies]
 ferrisetw = "1.2.0"

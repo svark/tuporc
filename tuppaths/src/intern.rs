@@ -102,7 +102,7 @@ struct Arena {
 impl Arena {
     /// Create a new `Arena`.
     const fn new() -> Self {
-        const EMPTY: Mutex<TypeHolderSend> = parking_lot::const_mutex(TypeHolderSend::new());
+        const EMPTY: Mutex<TypeHolderSend> = Mutex::new(TypeHolderSend::new());
         Arena {
             containers: [EMPTY; INTERN_CONTAINER_COUNT],
         }

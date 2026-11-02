@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-hashbrown = "0.16.1"
-parking_lot = "0.12.5"
-tinyset = "0.5.2"
-thiserror = "2.0.17"
+hashbrown = "0.17.1"
+parking_lot = "0.13.0"
+tinyset = "0.5.4"
+thiserror = "2.0.21"
 bstr = "1.11.3"
-regex = "1.12.2"
-log = "0.4.29"
+regex = "1.13.1"
+log = "0.4.34"
 tupcompat = {path = "../tupcompat"}

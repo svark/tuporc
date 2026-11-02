@@ -12,7 +12,6 @@ use crossbeam::channel::Receiver;
 use eyre::{Report, Result};
 use tupdb::db::{start_tup_connection, start_io_connection, RowType, TupConnection, TupTransaction};
 //use fs2::FileExt;
-use fs4::fs_std::FileExt;
 use ignore::gitignore::Gitignore;
 use indicatif::ProgressBar;
 use notify::{event, Config, Event, EventKind, RecursiveMode, Watcher};
@@ -31,7 +30,7 @@ impl WatchObject {
         WatchObject {
             root: root.clone(),
             ign,
-            db_pool_size: tupdb::db::MAX_CONNECTIONS as u32,
+            db_pool_size: tupdb::db::MAX_CONNECTIONS,
         }
     }
     pub fn start(&mut self) -> Result<()> {
@@ -82,7 +81,7 @@ fn fetch_message(conn: &TupConnection, message_id: i64) -> Result<String> {
 
 fn is_file_locked_for_write<P: AsRef<Path>>(path: P) -> Result<bool> {
     let file = OpenOptions::new().read(true).open(path)?;
-    Ok(file.try_lock_exclusive().is_err())
+    Ok(file.try_lock().is_err())
 }
 
 fn monitor(root: &Path, ign: Gitignore, db_pool_size: u32) -> Result<()> {
@@ -93,7 +92,7 @@ fn monitor(root: &Path, ign: Gitignore, db_pool_size: u32) -> Result<()> {
         .create(true) // Create the file if it doesn't exist
         .open(lock_file_path)?;
     // Apply an exclusive lock
-    file.try_lock_exclusive().map_err(|e| {
+    file.try_lock().map_err(|e| {
         println!("Monitor was already started");
         e
     })?;

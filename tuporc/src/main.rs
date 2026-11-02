@@ -6,7 +6,6 @@ extern crate ctrlc;
 extern crate env_logger;
 extern crate execute as ex;
 extern crate eyre;
-extern crate fs4;
 extern crate ignore;
 extern crate indicatif;
 extern crate num_cpus;
@@ -29,7 +28,6 @@ use eyre::{eyre, Context, Result};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
 use crate::parse::{gather_modified_tupfiles, parse_tupfiles_in_db, parse_tupfiles_in_db_for_dump};
-use fs4::fs_std::FileExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tupdb::db::{
     delete_db, init_db, is_initialized, log_sqlite_version, start_tup_connection, MiscStatements,
@@ -636,7 +634,7 @@ fn lock(root: &PathBuf) -> Result<File> {
                 lock_file_path.display()
             )
         })?;
-    file.try_lock_exclusive()
+    file.try_lock()
         .map_err(|_| eyre!("Build was already started!"))?;
     Ok(file)
 }

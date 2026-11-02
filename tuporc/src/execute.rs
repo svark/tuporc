@@ -1038,7 +1038,7 @@ impl<'b> IoConn<'b> {
                 )?;
             }
 
-            EventType::Open | EventType::Read | EventType::Write => {
+            EventType::Open | EventType::Read | EventType::Write | EventType::Delete => {
                 // only add paths relative to root
                 if let Some(rel_path) = pathdiff::diff_paths(Path::new(file_path.as_str()), root) {
                     if !rel_path.starts_with("..") {
@@ -1048,6 +1048,12 @@ impl<'b> IoConn<'b> {
                         if event_type == EventType::Read || event_type == EventType::Open {
                             debug!(
                                 "Open/Read recvd for {} by process id:{}",
+                                file_path, process_id
+                            );
+                        }
+                        if event_type == EventType::Delete {
+                            debug!(
+                                "Delete recvd for {} by process id:{}",
                                 file_path, process_id
                             );
                         }
@@ -1062,6 +1068,7 @@ impl<'b> IoConn<'b> {
                     }
                 }
             }
+
         }
         Ok(())
     }

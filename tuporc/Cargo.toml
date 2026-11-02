@@ -7,29 +7,28 @@ license = "Apache 2.0"
 
 
 [dependencies]
-clap = { version = "4.5.54", features = ["derive"] }
+clap = { version = "4.6.7", features = ["derive"] }
 incremental-topo = "0.3.1"
 # rusqlite = { version = "0.32.1", features = ["bundled"] }
 tupparser = { path = "../tuprs" }
 walkdir = "2.5.0"
-eyre = "0.6.12"
+eyre = "0.6.14"
 bimap = "0.6.3"
-crossbeam = "0.8.4"
-env_logger = "0.11.8"
-log = "0.4.29"
-execute = "0.2.15"
-parking_lot = "0.12.5"
+crossbeam = "0.8.5"
+env_logger = "0.11.11"
+log = "0.4.34"
+execute = "0.3.0"
+parking_lot = "0.13.0"
 pathdiff = "0.2.3"
-ctrlc = "3.5.1"
-num_cpus = "1.16.0"
+ctrlc = "3.5.2"
+num_cpus = "1.17.0"
 tupetw = { path = "../tupetw" }
 tupdb = { path = "../tupdb" }
-regex = "1.12.2"
-indicatif = "0.18.3"
-console = "0.16.2"
-notify = { version = "8.2.0", features = ["crossbeam-channel"] }
-fs4 = {version = "0.13.1", features = ["sync"]}
-ignore = "0.4.25"
+regex = "1.13.1"
+indicatif = "0.18.6"
+console = "0.16.6"
+notify = { version = "9.0.0-rc.6", features = ["crossbeam-channel"] }
+ignore = "0.4.33"
 rayon = "1.11.0"
 tupcompat = { path = "../tupcompat" }
 [profile.release]

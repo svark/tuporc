@@ -422,7 +422,11 @@ impl LibSqlQueries for rusqlite::Connection {
                 },
                 IOClass::File as _,
             )?;
-            let new_sha = format!("{:x}", hasher.finalize_reset());
+            let new_sha = hasher
+                .finalize_reset()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
             sha = new_sha;
             Ok(())
         })?;
