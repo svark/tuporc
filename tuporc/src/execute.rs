@@ -733,7 +733,8 @@ fn exec_nodes_to_run(
         .num_threads(num_threads + 1)
         .build()
         .expect("Failed to build thread pool to execute rules");
-    let res = thread_pool.scope(|s| -> Result<()> {
+    // Keep the blocking coordinator on the caller so every pool worker can make progress.
+    let res = thread_pool.in_place_scope(|s| -> Result<()> {
         {
             let poisoned = poisoned.clone();
             let proc_receivers = ProcReceivers::new(

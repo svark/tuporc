@@ -31,6 +31,11 @@ notify = { version = "9.0.0-rc.6", features = ["crossbeam-channel"] }
 ignore = "0.4.33"
 rayon = "1.11.0"
 tupcompat = { path = "../tupcompat" }
+
+# for elevation
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [profile.release]
 lto = true
 
