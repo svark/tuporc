@@ -380,7 +380,9 @@ fn main() -> Result<()> {
                 timeout,
             } => {
                 #[cfg(windows)]
-                if !args.elevated && elevation::relaunch()? {
+                if !args.elevated {
+                    elevation::relaunch()
+                        .wrap_err("Update canceled: could not start Tuporc with administrator privileges")?;
                     return Ok(());
                 }
                 let root = change_root_update_targets(&mut target)?;
