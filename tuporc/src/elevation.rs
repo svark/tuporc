@@ -5,15 +5,19 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
 use std::ptr::{null, null_mut};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::{bounded, unbounded, Sender};
-use eyre::{bail, eyre, Context, Result};
+use eyre::{bail, eyre, Context, Report, Result};
 use tupetw::{DynDepTracker, EventHeader, EventType};
 use windows_sys::Win32::Foundation::{
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -26,8 +30,10 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
     SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, PIPE_WAIT,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessId, OpenProcessToken, WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, OpenProcessToken,
+    WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -37,6 +43,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TRACE: u8 = 1;
 const STOP_TRACE: u8 = 2;
+const TUPORC_TRACE_PREFIX: &str = "n4r1b-tuporc-";
+const PLA_E_DCS_NOT_FOUND: i32 = -2144337918;
 
 // Use separate pipes so a blocking Windows read cannot stall a write.
 pub(crate) struct TraceSession {
@@ -49,7 +57,8 @@ impl TraceSession {
         let pid = std::process::id();
         let events = create_pipe(pid, "events", PIPE_ACCESS_DUPLEX)?;
         let control = create_pipe(pid, "control", PIPE_ACCESS_OUTBOUND)?;
-        let helper = launch_helper(pid).wrap_err("Could not start the elevated ETW helper")?;
+        let helper = launch_elevated(&format!("--trace-helper {pid}"))
+            .wrap_err("Could not start the elevated ETW helper")?;
         Self::connect(sender, events, control, &helper)
     }
 
@@ -119,7 +128,7 @@ pub(crate) fn trace_helper(pid: u32) -> Result<()> {
     let mut events = BufWriter::new(events);
     let (tx, rx) = unbounded();
     let mut tracker = DynDepTracker::build(pid, tx);
-    if let Err(error) = tracker.start_and_process() {
+    if let Err(error) = tracker.start_and_process_named(trace_name(pid)) {
         write_message(&mut events, Err(error.to_string()))?;
         return events.flush().map_err(Into::into);
     }
@@ -225,7 +234,7 @@ fn open_pipe(pid: u32, purpose: &str, write: bool) -> Result<File> {
     Ok(pipe)
 }
 
-fn launch_helper(pid: u32) -> io::Result<OwnedHandle> {
+fn launch_elevated(arguments: &str) -> io::Result<OwnedHandle> {
     let exe = env::current_exe()?;
     let directory: Vec<_> = exe
         .parent()
@@ -236,10 +245,7 @@ fn launch_helper(pid: u32) -> io::Result<OwnedHandle> {
         .collect();
     let exe: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
     let verb: Vec<_> = "runas".encode_utf16().chain([0]).collect();
-    let args: Vec<_> = format!("--trace-helper {pid}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let args: Vec<_> = arguments.encode_utf16().chain([0]).collect();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -255,10 +261,131 @@ fn launch_helper(pid: u32) -> io::Result<OwnedHandle> {
     }
     if info.hProcess.is_null() {
         return Err(io::Error::other(
-            "Windows did not return the ETW helper process handle",
+            "Windows did not return the elevated Tuporc process handle",
         ));
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })
+}
+
+fn trace_name(pid: u32) -> String {
+    format!("{TUPORC_TRACE_PREFIX}{pid}")
+}
+
+fn trace_owner(list_row: &str) -> Option<u32> {
+    let name = list_row.split_whitespace().next()?;
+    let suffix = name.strip_prefix(TUPORC_TRACE_PREFIX)?;
+    let pid: u32 = suffix.parse().ok()?;
+    (pid != 0 && name == trace_name(pid)).then_some(pid)
+}
+
+fn build_has_exited(pid: u32) -> Result<bool> {
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_INVALID_PARAMETER) => Ok(true),
+            Some(ERROR_ACCESS_DENIED) => Ok(false),
+            _ => Err(error).wrap_err_with(|| format!("Could not check build process {pid}")),
+        };
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error())
+            .wrap_err_with(|| format!("Could not check build process {pid}")),
+    }
+}
+
+fn logman(arguments: &[&str]) -> Result<Output> {
+    let mut system_dir = [0; 260];
+    let length =
+        unsafe { GetSystemDirectoryW(system_dir.as_mut_ptr(), system_dir.len() as u32) } as usize;
+    if length == 0 || length >= system_dir.len() {
+        bail!("Could not locate the Windows system directory");
+    }
+    let directory = PathBuf::from(String::from_utf16(&system_dir[..length])?);
+    Command::new(directory.join("logman.exe"))
+        .args(arguments)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .wrap_err("Could not run logman.exe")
+}
+
+fn logman_error(action: &str, result: &Output) -> Report {
+    let details = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    eyre!(
+        "{action} failed ({}). {} {}",
+        result.status,
+        details.trim(),
+        stderr.trim()
+    )
+}
+
+pub(crate) fn stop_traces(build_pid: Option<u32>) -> Result<()> {
+    if let Some(pid) = build_pid {
+        if pid == 0 || !build_has_exited(pid)? {
+            bail!("Build process {pid} is still active or its exit could not be verified");
+        }
+    }
+
+    if !is_elevated()? {
+        if let Some(pid) = build_pid {
+            let query = logman(&["query", &trace_name(pid), "-ets"])?;
+            if query.status.code() == Some(PLA_E_DCS_NOT_FOUND) {
+                return Ok(());
+            }
+        }
+        let arguments = match build_pid {
+            Some(pid) => format!("stop-traces --build-pid {pid}"),
+            None => "stop-traces".to_owned(),
+        };
+        let helper =
+            launch_elevated(&arguments).wrap_err("Could not start elevated ETW cleanup")?;
+        let mut exit_code = 0;
+        if unsafe { WaitForSingleObject(helper.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
+            || unsafe { GetExitCodeProcess(helper.as_raw_handle(), &mut exit_code) } == 0
+        {
+            return Err(io::Error::last_os_error())
+                .wrap_err("Could not get the ETW cleanup result");
+        }
+        if exit_code != 0 {
+            bail!("Elevated ETW cleanup exited with code {exit_code}");
+        }
+        return Ok(());
+    }
+
+    let pids = if let Some(pid) = build_pid {
+        vec![pid]
+    } else {
+        let query = logman(&["query", "-ets"])?;
+        if !query.status.success() {
+            return Err(logman_error("Listing ETW sessions", &query));
+        }
+        String::from_utf8_lossy(&query.stdout)
+            .lines()
+            .filter_map(trace_owner)
+            .collect()
+    };
+
+    let mut failures = Vec::new();
+    for pid in pids {
+        if !build_has_exited(pid)? {
+            continue;
+        }
+        let name = trace_name(pid);
+        let result = logman(&["stop", &name, "-ets"])?;
+        if result.status.success() {
+            println!("Stopped ETW trace {name}");
+        } else if result.status.code() != Some(PLA_E_DCS_NOT_FOUND) {
+            failures.push(logman_error(&format!("Stopping ETW trace {name}"), &result).to_string());
+        }
+    }
+    if !failures.is_empty() {
+        bail!("{}", failures.join("\n"));
+    }
+    Ok(())
 }
 
 pub(crate) fn require_unelevated() -> Result<()> {
@@ -342,9 +469,17 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<EventHeader>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    };
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+
+    #[test]
+    fn cleanup_recognizes_only_tuporc_sessions_and_skips_live_builds() {
+        assert_eq!(trace_owner(" n4r1b-tuporc-123  Trace  Running"), Some(123));
+        assert_eq!(trace_owner(" n4r1b-trace-123  Trace  Running"), None);
+        assert_eq!(trace_owner(" n4r1b-tuporc-123-extra  Trace  Running"), None);
+        assert_eq!(trace_owner(" n4r1b-tuporc-0  Trace  Running"), None);
+        assert!(!build_has_exited(std::process::id()).unwrap());
+        assert!(stop_traces(Some(std::process::id())).is_err());
+    }
 
     #[test]
     fn trace_pipes_wait_for_start_and_drain_after_stop() {

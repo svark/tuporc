@@ -304,10 +304,17 @@ impl DynDepTracker {
     }
 
     pub fn start_and_process(&mut self) -> Result<(), TraceError> {
+        self.start_trace(KernelTrace::new())
+    }
+
+    pub fn start_and_process_named(&mut self, session_name: String) -> Result<(), TraceError> {
+        self.start_trace(KernelTrace::new().named(session_name))
+    }
+
+    fn start_trace(&mut self, builder: trace::TraceBuilder<KernelTrace>) -> Result<(), TraceError> {
         if self.process_provider.is_none() || self.file_init_io_provider.is_none() {
             return Err(TraceError::AlreadyRunning);
         }
-        let builder = KernelTrace::new();
         let b = builder
             .enable(self.process_provider.take().unwrap())
             .enable(self.file_init_io_provider.take().unwrap());

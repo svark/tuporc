@@ -259,6 +259,13 @@ enum Action {
         #[clap(short = 't', long = "timeout", default_value = "3600")]
         timeout: u64
     },
+    #[cfg(windows)]
+    #[clap(about = "Stop ETW traces left by exited Tuporc builds")]
+    StopTraces {
+        /// Check only the trace belonging to this exited build process
+        #[arg(long)]
+        build_pid: Option<u32>,
+    },
     #[clap(about = "Monitor the filesystem for changes")]
     Monitor {
         #[clap(short = 's', long = "stop", default_value = "false")]
@@ -448,6 +455,8 @@ fn main() -> Result<()> {
                 // build a dag of rules and files from the ModifyList in the database
                 // and the tupfiles in the filesystem.
             }
+            #[cfg(windows)]
+            Action::StopTraces { build_pid } => return elevation::stop_traces(build_pid),
             Action::Monitor { stop } => {
                 change_root()?;
                 let cwd = current_dir()?;

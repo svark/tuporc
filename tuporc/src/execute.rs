@@ -562,8 +562,8 @@ fn get_target_ids(conn: &TupConnection, root: &Path, targets: &Vec<String>) -> R
 }
 struct RunningChild {
     child: Child,
-    command: String,
     display: String,
+    command_output: String,
     directory: PathBuf,
     started: Instant,
     stdout: Option<OutputReader>,
@@ -608,9 +608,10 @@ fn execute_rule(
     dirpath: &Path,
     spawned_child_id_sender: &crossbeam::channel::Sender<u32>,
     children: &mut Vec<Arc<Mutex<RunningChild>>>,
+    verbose: bool,
 ) -> Result<()> {
-    let command_line = rule_node.get_name().to_owned();
-    let mut cmd = tupcompat::shell(&command_line);
+    let command_line = rule_node.get_name();
+    let mut cmd = tupcompat::shell(command_line);
     cmd.current_dir(dirpath);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -623,13 +624,7 @@ fn execute_rule(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut ch = cmd.spawn().wrap_err_with(|| {
-        format!(
-            "Failed to start rule in {}: {}",
-            dirpath.display(),
-            command_line
-        )
-    })?;
+    let mut ch = cmd.spawn().wrap_err("Failed to start rule")?;
     let ch_id = ch.id();
     let stdout = read_output(ch.stdout.take().expect("stdout was piped"));
     let stderr = read_output(ch.stderr.take().expect("stderr was piped"));
@@ -639,7 +634,7 @@ fn execute_rule(
             if let Err(e) = stdin.write_all(command_line.as_bytes()) {
                 return Err(stop_after_setup_error(
                     &mut ch,
-                    &format!("Failed to send command for rule {command_line}: {e}"),
+                    &format!("Failed to send rule command: {e}"),
                 ));
             }
         }
@@ -647,18 +642,14 @@ fn execute_rule(
     if let Err(e) = spawned_child_id_sender.send(ch_id) {
         return Err(stop_after_setup_error(
             &mut ch,
-            &format!("Failed to track rule {command_line}: {e}"),
+            &format!("Failed to track rule process: {e}"),
         ));
     }
 
     children.push(Arc::new(Mutex::new(RunningChild {
         child: ch,
-        command: command_line.clone(),
-        display: if rule_node.get_display_str().is_empty() {
-            command_line
-        } else {
-            rule_node.get_display_str().to_owned()
-        },
+        display: rule_label(rule_node).to_owned(),
+        command_output: rule_command_output(rule_node, verbose),
         directory: dirpath.to_owned(),
         started: Instant::now(),
         stdout: Some(stdout),
@@ -679,6 +670,7 @@ fn exec_nodes_to_run(
 ) -> Result<()> {
     // order the rules based on their dependencies
     let keep_going = exec_options.keep_going;
+    let verbose = exec_options.verbose;
     let num_threads = exec_options.num_jobs;
     let term_progress = &exec_options.term_progress;
     let timeout =  &exec_options.timeout;
@@ -880,9 +872,14 @@ fn exec_nodes_to_run(
                         &dirpaths[j],
                         &spawned_child_id_sender,
                         &mut children,
+                        verbose,
                     ) {
-                        let headline = rule_headline(rule_node.get_display_str(), rule_node.get_name());
-                        poisoned.record_rule_failure(term_progress, headline, &format!("\n{e:#}"));
+                        let details = format_rule_failure(
+                            &dirpaths[j],
+                            &rule_command_output(rule_node, verbose),
+                            &format!("{e:#}"),
+                        );
+                        poisoned.record_rule_failure(term_progress, rule_label(rule_node), &details);
                         term_progress.update_main();
                         if poisoned.should_stop() {
                             break;
@@ -892,7 +889,9 @@ fn exec_nodes_to_run(
                     }
                     for child in children {
                         let id = child.lock().child.id();
-                        rule_for_child_id.write().insert(id, (rule_node.get_id(), rule_node.get_name().to_owned()));
+                        rule_for_child_id
+                            .write()
+                            .insert(id, (rule_node.get_id(), rule_label(rule_node).to_owned()));
                         child_to_wait_tx.send(child).unwrap();
                     }
                 }
@@ -968,14 +967,14 @@ fn wait_for_children(
         }
     };
     let RunningChild {
-        command,
         display,
+        command_output,
         directory,
         stdout,
         stderr,
         ..
     } = &mut *ch;
-    let mut output = String::new();
+    let mut output = std::mem::take(command_output);
     for (name, reader) in [
         ("stdout", stdout.take().expect("stdout reader already joined")),
         ("stderr", stderr.take().expect("stderr reader already joined")),
@@ -1009,9 +1008,8 @@ fn wait_for_children(
     }
     term_progress.update_main();
     if let Err(reason) = outcome {
-        let headline = rule_headline(display, command);
-        let details = format_rule_failure(command, directory, &output, &reason);
-        poisoned.record_rule_failure(term_progress, headline, &details);
+        let details = format_rule_failure(directory, &output, &reason);
+        poisoned.record_rule_failure(term_progress, display, &details);
         (Vec::new(), vec![id])
     } else {
         term_progress.println_rule(display, true, &output);
@@ -1019,9 +1017,22 @@ fn wait_for_children(
     }
 }
 
-fn rule_headline<'a>(display: &'a str, command: &'a str) -> &'a str {
-    let label = if display.is_empty() { command } else { display };
-    label.lines().next().unwrap_or_default()
+fn rule_label(rule: &Node) -> &str {
+    let display = rule.get_display_str().trim();
+    if display.is_empty() {
+        rule.get_name()
+    } else {
+        display
+    }
+}
+
+fn rule_command_output(rule: &Node, verbose: bool) -> String {
+    let command = rule.get_name();
+    if verbose && rule_label(rule) != command {
+        format!("\nCommand:\n{command}")
+    } else {
+        String::new()
+    }
 }
 
 fn clean_rule_output(bytes: &[u8]) -> String {
@@ -1029,9 +1040,9 @@ fn clean_rule_output(bytes: &[u8]) -> String {
     console::strip_ansi_codes(&text).replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn format_rule_failure(command: &str, directory: &Path, output: &str, reason: &str) -> String {
+fn format_rule_failure(directory: &Path, output: &str, reason: &str) -> String {
     format!(
-        "\nWorking directory: {}\nCommand:\n{command}{output}\nRule failed: {reason}",
+        "\nWorking directory: {}{output}\nRule failed: {reason}",
         directory.display()
     )
 }
@@ -1136,8 +1147,14 @@ impl<'b> IoConn<'b> {
     }
 
     fn fetch_io(&mut self, child_id: u32) -> Result<Vec<(String, u8)>> {
-        let fetch_io = self.conn.fetch_io(child_id as _)?;
-        Ok(fetch_io)
+        match self.conn.fetch_io(child_id as _) {
+            Err(error) if error.is_query_returned_no_rows() => Err(eyre!(
+                "No workspace file I/O was recorded for process {child_id}. \
+                 The trace may be incomplete, or the command may have accessed only files outside the workspace."
+            )),
+            result => result
+                .wrap_err_with(|| format!("Could not read the I/O trace for process {child_id}")),
+        }
     }
 
     fn insert_trace(&mut self, root: &Path, evt_header: &EventHeader) -> Result<()> {
@@ -1240,13 +1257,15 @@ fn listen_to_processes(
                 }
                 deleted_child_procs.remove(&child_id);
                 let node = process_checker.fetch_node_by_id(*rule_id)?;
-                if let Err(e) = verify_node_io(*child_id, &node, &mut io_conn, &mut process_checker)
-                {
-                    let headline = rule_headline(node.get_display_str(), &rule_name);
+                if let Err(e) = verify_node_io(
+                    *child_id, &node, rule_name, &mut io_conn, &mut process_checker,
+                ) {
                     poisoned.record_rule_failure(
                         term_progress,
-                        headline,
-                        &format!("\nError verifying rule I/O: {e:#}"),
+                        rule_name,
+                        &format!(
+                            "\nCommand exited successfully. Tuporc could not verify file I/O for rule {rule_id}, process {child_id}.\n{e:#}"
+                        ),
                     );
                 } else {
                     process_checker
@@ -1280,16 +1299,35 @@ fn listen_to_processes(
 fn verify_node_io(
     ch_id: u32,
     node: &Node,
+    node_name: &str,
     io_conn: &mut IoConn,
     process_checker: &mut ProcessIOChecker,
 ) -> Result<()> {
-    let io_vec = io_conn.fetch_io(ch_id)?;
     let node_id = node.get_id();
-    let node_name = node.get_name();
-    let tup_id = process_checker.fetch_srcid(node_id as _)?;
-    let inps = process_checker.fetch_inputs(node_id as _)?;
-    let outs = process_checker.fetch_outputs(node_id as _)?;
-    let flags = process_checker.fetch_flags(node_id as _)?;
+    let outs = process_checker
+        .fetch_outputs(node_id as _)
+        .wrap_err("Could not load declared outputs")?;
+    let io_vec = io_conn.fetch_io(ch_id).map_err(|error| {
+        if outs.is_empty() {
+            error
+        } else {
+            let outputs = outs
+                .iter()
+                .map(|node| node.get_name())
+                .collect::<Vec<_>>()
+                .join("\n  ");
+            eyre!("{error:#}\nDeclared outputs:\n  {outputs}")
+        }
+    })?;
+    let tup_id = process_checker
+        .fetch_srcid(node_id as _)
+        .wrap_err("Could not look up the rule's source Tupfile ID")?;
+    let inps = process_checker
+        .fetch_inputs(node_id as _)
+        .wrap_err("Could not load declared inputs")?;
+    let flags = process_checker
+        .fetch_flags(node_id as _)
+        .wrap_err("Could not load rule flags")?;
     let mut processed_io = std::collections::BTreeSet::new();
     for (file_node, ty) in io_vec.iter() {
         if !processed_io.insert((file_node.clone(), *ty)) {
@@ -1299,7 +1337,8 @@ fn verify_node_io(
             if input_matches_declared(&inps, &outs, file_node) {
                 continue;
             }
-            link_file_to_node(node_id, tup_id, process_checker, file_node)?;
+            link_file_to_node(node_id, tup_id, process_checker, file_node)
+                .wrap_err_with(|| format!("Could not record the observed input {file_node}"))?;
         } else if *ty == EventType::Write as u8 {
             // Tasks do not declare outputs. Any observed write from a Task is ignored
             if node.get_type() == &RowType::Task {
@@ -1423,14 +1462,18 @@ fn input_matches_declared(inps: &Vec<Node>, outs: &Vec<Node>, file_node: &String
 mod execution_progress_tests {
     use super::*;
 
-    fn run_rule(command: &str, display: &str) -> (PoisonedState, TermProgress, Vec<u32>, Vec<u32>) {
+    fn run_rule(
+        command: &str,
+        display: &str,
+        verbose: bool,
+    ) -> (PoisonedState, TermProgress, Vec<u32>, Vec<u32>) {
         let rule = Node::new_rule(1, 1, command.to_owned(), display.to_owned(), String::new(), 1);
         let progress = TermProgress::new("test");
         progress.set_main_len(1, "Executing rules");
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
-        execute_rule(&rule, Path::new("."), &sender, &mut children).unwrap();
+        execute_rule(&rule, Path::new("."), &sender, &mut children, verbose).unwrap();
         let (finished, failed) = wait_for_children(
             poisoned.clone(),
             children.pop().unwrap(),
@@ -1442,7 +1485,7 @@ mod execution_progress_tests {
 
     #[test]
     fn successful_rule_advances_overall_progress() {
-        let (poisoned, progress, finished, failed) = run_rule("echo rule-output", "compile");
+        let (poisoned, progress, finished, failed) = run_rule("echo rule-output", "compile", false);
         assert_eq!(finished.len(), 1);
         assert!(failed.is_empty());
         assert_eq!(progress.get_main().position(), 1);
@@ -1455,7 +1498,7 @@ mod execution_progress_tests {
             echo 0123456789012345678901234567890123456789; \
             echo 0123456789012345678901234567890123456789 >&2; \
             i=$((i + 1)); done";
-        let (poisoned, progress, finished, failed) = run_rule(command, "large output");
+        let (poisoned, progress, finished, failed) = run_rule(command, "large output", false);
         assert_eq!(finished.len(), 1);
         assert!(failed.is_empty());
         assert_eq!(progress.get_main().position(), 1);
@@ -1463,14 +1506,19 @@ mod execution_progress_tests {
     }
 
     #[test]
-    fn failed_rule_reports_command_and_advances_progress() {
-        let (poisoned, progress, finished, failed) = run_rule("exit 7", "compile");
-        assert!(finished.is_empty());
-        assert_eq!(failed.len(), 1);
-        assert_eq!(progress.get_main().position(), 1);
-        let error = poisoned.take_errors().unwrap().to_string();
-        assert!(error.contains("exit 7"));
-        assert!(error.contains("exited with"));
+    fn failed_rule_uses_display_text_and_only_adds_the_command_in_verbose_mode() {
+        for verbose in [false, true] {
+            let (poisoned, progress, finished, failed) =
+                run_rule("echo diagnostic >&2; exit 7", "compile", verbose);
+            assert!(finished.is_empty());
+            assert_eq!(failed.len(), 1);
+            assert_eq!(progress.get_main().position(), 1);
+            let error = poisoned.take_errors().unwrap().to_string();
+            assert!(error.contains("compile Fail"));
+            assert!(error.contains("stderr:\ndiagnostic"));
+            assert!(error.contains("exited with"));
+            assert_eq!(error.contains("echo diagnostic >&2; exit 7"), verbose);
+        }
     }
 
     #[test]
@@ -1482,7 +1530,7 @@ mod execution_progress_tests {
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
-        execute_rule(&rule, Path::new("."), &sender, &mut children).unwrap();
+        execute_rule(&rule, Path::new("."), &sender, &mut children, false).unwrap();
         let (finished, failed) = wait_for_children(
             poisoned.clone(),
             children.pop().unwrap(),
@@ -1498,6 +1546,38 @@ mod execution_progress_tests {
     }
 
     #[test]
+    fn missing_rule_trace_explains_the_failure_and_names_the_expected_output() {
+        let pool = TupConnectionPool::new(":memory:", 2);
+        let mut trace_db = pool.get().unwrap();
+        trace_db
+            .execute_batch("CREATE TABLE DynIO (path TEXT, pid INTEGER, gen INTEGER, typ INTEGER);")
+            .unwrap();
+        let mut rule_db = pool.get().unwrap();
+        let gen_file = RowType::GenF as u8;
+        rule_db
+            .execute_batch(&format!(
+                "CREATE TABLE LiveNode (id INTEGER, dir INTEGER, type INTEGER, name TEXT, mtime_ns INTEGER, srcid INTEGER);
+                 CREATE TABLE DirPathBuf (id INTEGER, name TEXT);
+                 CREATE TABLE NodeType (type_index INTEGER, type TEXT);
+                 INSERT INTO NodeType VALUES ({gen_file}, 'GenF');
+                 INSERT INTO DirPathBuf VALUES (1, './lib');
+                 INSERT INTO LiveNode VALUES (43, 1, {gen_file}, 'sample.lib', 0, 42);"
+            ))
+            .unwrap();
+        let rule = Node::new_rule(42, 1, "link".into(), "Link library".into(), String::new(), 1);
+        let mut io_conn = IoConn::new(&mut trace_db).unwrap();
+        let mut checker = ProcessIOChecker::new(&mut rule_db).unwrap();
+
+        let error = verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("No workspace file I/O was recorded for process 1234"));
+        assert!(error.contains("The trace may be incomplete"));
+        assert!(error.contains("Declared outputs:\n  ./lib/sample.lib"));
+    }
+
+    #[test]
     fn failure_summary_includes_every_recorded_rule_even_when_stopping_early() {
         for keep_going in [false, true] {
             let progress = TermProgress::new("test");
@@ -1505,7 +1585,6 @@ mod execution_progress_tests {
             let output = clean_rule_output(b"\x1b[31mcompiler diagnostic\x1b[0m\r\nnext\r\x1b[2Klast");
             assert_eq!(output, "compiler diagnostic\nnext\nlast");
             let details = format_rule_failure(
-                "cc file.c\nexit 1",
                 Path::new("src"),
                 &format!("\nstderr:\n{output}"),
                 "exited with status 1",
@@ -1517,7 +1596,6 @@ mod execution_progress_tests {
                 "Build failed (2 errors)",
                 "compile Fail",
                 "Working directory: src",
-                "cc file.c",
                 "compiler diagnostic",
                 "status 1\n\nlink Fail\nmissing library",
             ] {
