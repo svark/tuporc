@@ -330,6 +330,7 @@ fn main() -> Result<()> {
                     );
                 }
 
+                let _ = lock(&root)?;
                 let pool = start_tup_connection(args.db_pool_size)
                     .wrap_err("Parse action: could not establish connection to .tup/db")?;
                 let tupfiles = {
@@ -363,6 +364,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 let root = change_root_update_targets(&mut target)?;
+                let _build_lock = lock(&root)?;
                 println!("Updating db {}", target.join(" "));
                 let term_progress = TermProgress::new("Building ");
                 {
@@ -515,8 +517,6 @@ fn scan_and_get_modified_tupfiles(
     skip_scan: bool,
     targets: &Vec<String>,
 ) -> Result<Vec<Node>> {
-    let _ = lock(root)?;
-
     // if the monitor is running avoid scanning
     if !skip_scan {
         scan::scan_root(root.as_path(), connection_pool.clone(), &term_progress)
@@ -554,8 +554,10 @@ fn scan_and_get_all_tupfiles(
     )
 }
 
+const BUILD_LOCK_PATH: &str = ".tup/build_lock";
+
 fn lock(root: &PathBuf) -> Result<File> {
-    let lock_file_path = root.join(".tup/build_lock");
+    let lock_file_path = root.join(BUILD_LOCK_PATH);
     let file = OpenOptions::new()
         .write(true)
         .create(true) // Create the file if it doesn't exist
@@ -566,7 +568,14 @@ fn lock(root: &PathBuf) -> Result<File> {
                 lock_file_path.display()
             )
         })?;
-    file.try_lock()
-        .map_err(|_| eyre!("Build was already started!"))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(eyre!("Another Tup build is active in this workspace"));
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(error).wrap_err("Failed to acquire the workspace build lock");
+        }
+    }
     Ok(file)
 }

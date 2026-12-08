@@ -33,6 +33,7 @@ use crate::parse::{cancel_flag, ConnWrapper};
 use crate::{TermProgress};
 use tupdb::db::RowType;
 use tupdb::db::RowType::Excluded;
+use tupdb::deletes::LibSqlDeletes;
 use tupdb::error::{AnyError, DbResult};
 use tupdb::inserts::LibSqlInserts;
 use tupdb::queries::LibSqlQueries;
@@ -290,12 +291,14 @@ pub(crate) fn execute_targets(
     root: PathBuf,
     exec_options: &ExecOptions,
 ) -> Result<()> {
+    let io_conn = start_io_connection(1)?.get()?;
+    io_conn
+        .clear_dynamic_io()
+        .wrap_err("Clearing trace events from previous updates")?;
 
     let (dag, node_bimap) =
         prepare_for_execution(connection_pool.clone(), &exec_options.term_progress)?;
 
-    //create_dyn_io_temp_tables(&conn)?;
-    // start tracking file io by subprocesses.
     let tup_connection = connection_pool.get()?;
     let tup_connection_ref = tup_connection.as_ref();
     let conn_wrapper = ConnWrapper::new(&tup_connection_ref);
@@ -346,6 +349,7 @@ pub(crate) fn execute_targets(
         root.as_path(),
         &target,
         &exec_options,
+        io_conn,
     )?;
 
     Ok(())
@@ -660,6 +664,7 @@ fn exec_nodes_to_run(
     root: &Path,
     target: &Vec<String>,
     exec_options: &ExecOptions,
+    io_conn: TupConnection,
 ) -> Result<()> {
     // order the rules based on their dependencies
     let keep_going = exec_options.keep_going;
@@ -788,7 +793,9 @@ fn exec_nodes_to_run(
             s.spawn(move |_| {
                 let mut conn = pool.get().expect("Failed to get connection from pool");
                 if let Err(e) =
-                    listen_to_processes(&mut conn, root, tracker, poisoned.clone(), proc_receivers)
+                    listen_to_processes(
+                        &mut conn, io_conn, root, tracker, poisoned.clone(), proc_receivers,
+                    )
                 {
                     poisoned.record_error(e.wrap_err("Error while listening to processes"));
                 }
@@ -1177,13 +1184,13 @@ impl<'b> IoConn<'b> {
 
 fn listen_to_processes(
     conn: &mut TupConnection,
+    mut io_conn: TupConnection,
     root: &Path,
     mut tracker: DynDepTracker,
     poisoned: PoisonedState,
     mut proc_receivers: ProcReceivers,
 ) -> Result<()> {
-    let io_conn_pool = start_io_connection( 2 ).expect("Failed to open in memory db");
-    let mut io_conn = io_conn_pool.get()?;
+
     let mut process_checker = ProcessIOChecker::new(conn)?;
     let mut deleted_child_procs = std::collections::BTreeSet::new();
 

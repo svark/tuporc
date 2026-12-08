@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::parse::{cancel_flag, CrossRefMaps};
 use crate::scan::scan_root;
-use crate::{TermProgress};
+use crate::{TermProgress, BUILD_LOCK_PATH};
 use crossbeam::channel::Receiver;
 use eyre::{Report, Result};
 use tupdb::db::{start_tup_connection, start_io_connection, RowType, TupConnection, TupTransaction};
@@ -80,8 +80,12 @@ fn fetch_message(conn: &TupConnection, message_id: i64) -> Result<String> {
 }
 
 fn is_file_locked_for_write<P: AsRef<Path>>(path: P) -> Result<bool> {
-    let file = OpenOptions::new().read(true).open(path)?;
-    Ok(file.try_lock().is_err())
+    let file = OpenOptions::new().write(true).open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 fn monitor(root: &Path, ign: Gitignore, db_pool_size: u32) -> Result<()> {
@@ -283,7 +287,7 @@ fn run_monitor(
             break;
         }
         let build_in_progess_new_stat =
-            is_file_locked_for_write(".tup/build.lock").unwrap_or(false);
+            is_file_locked_for_write(BUILD_LOCK_PATH).unwrap_or(false);
         if build_in_progess != build_in_progess_new_stat {
             if !build_in_progess_new_stat {
                 let tx = conn.transaction()?;

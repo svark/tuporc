@@ -195,6 +195,11 @@ DELETE
 from Monitored_Files;
 -- <eos>
 
+-- name: clear_dynamic_io_inner!
+-- Discard trace events from previous updates
+DELETE FROM DynIO;
+-- <eos>
+
 -- name: delete_messages_inner!
 -- Delete all entries from the Messages table
 DELETE
