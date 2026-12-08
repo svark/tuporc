@@ -281,6 +281,16 @@ WHERE pid = :pid AND gen = (SELECT MAX(gen) FROM DynIO WHERE pid = :pid)
   AND path <> '';
 -- <eos>
 
+-- name: fetch_io_entries_for_generation&
+-- Fetch only the I/O recorded for the rule's traced lifetime.
+-- # Parameters
+-- param: pid : i32 - process id
+-- param: generation : i64 - process generation
+SELECT path, typ
+FROM DynIO
+WHERE pid = :pid AND gen = :generation AND path <> '';
+-- <eos>
+
 -- name: fetch_env_value?
 -- Fetch value of env variable and its id
 -- # Parameters

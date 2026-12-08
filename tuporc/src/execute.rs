@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
-use std::slice::Iter;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -454,7 +453,7 @@ impl ProcReceivers {
         &self,
         operation: SelectedOperation,
         root: &Path,
-        deleted_child_procs: &mut std::collections::BTreeSet<u32>,
+        rule_generations: &mut HashMap<u32, u32>,
         io_conn: &mut IoConn,
     ) -> Result<bool> {
         let r = &self.trace_receiver;
@@ -467,8 +466,11 @@ impl ProcReceivers {
             let tx = io_conn.conn.unchecked_transaction()
                 .wrap_err("Could not start an I/O trace batch")?;
             for event in batch {
-                if event.get_event_type() == EventType::ProcessDeletion {
-                    deleted_child_procs.insert(event.get_process_id());
+                if event.get_event_type() == EventType::ProcessCreation
+                    && event.get_process_id() == event.get_parent_process_id()
+                    && event.get_process_gen() == event.get_parent_process_gen()
+                {
+                    rule_generations.insert(event.get_process_id(), event.get_process_gen());
                 }
                 io_conn.insert_trace(root, &event)
                     .wrap_err("Could not record file I/O")?;
@@ -516,7 +518,7 @@ impl ProcReceivers {
         process_checker: &mut ProcessIOChecker,
         rules_to_verify: &mut RulesToVerify,
         root: &Path,
-        deleted_child_procs: &mut std::collections::BTreeSet<u32>,
+        rule_generations: &mut HashMap<u32, u32>,
         io_conn: &mut IoConn,
         children: &mut std::collections::BTreeSet<u32>,
         poisoned: &PoisonedState,
@@ -543,7 +545,7 @@ impl ProcReceivers {
                     }
                     i if i == index_trace => {
                         self.end_trace =
-                            self.handle_trace(operation, root, deleted_child_procs, io_conn)?;
+                            self.handle_trace(operation, root, rule_generations, io_conn)?;
                     }
                     i if i == index_spawned_child => {
                         self.end_spawned_child_ids = self.handle_spawned_child(operation, children);
@@ -816,6 +818,10 @@ fn exec_nodes_to_run(
         .num_threads(num_threads + 1)
         .build()
         .expect("Failed to build thread pool to execute rules");
+    // Windows can reuse a PID after the last process handle closes.
+    // Retain the rule handles until the trace listener finishes verification.
+    #[cfg(windows)]
+    let mut traced_children = Vec::with_capacity(valid_rules.len());
     // Keep the blocking coordinator on the caller so every pool worker can make progress.
     let res = thread_pool.in_place_scope(|s| -> Result<()> {
         {
@@ -915,6 +921,8 @@ fn exec_nodes_to_run(
                         continue;
                     }
                     for child in children {
+                        #[cfg(windows)]
+                        traced_children.push(Arc::clone(&child));
                         let id = child.lock().child.id();
                         rule_for_child_id
                             .write()
@@ -936,6 +944,8 @@ fn exec_nodes_to_run(
         drop(spawned_child_id_sender);
         Ok(())
     });
+    #[cfg(windows)]
+    drop(traced_children);
     term_progress.finish_main("Finished executing rules");
     if let Err(err) = res {
         poisoned.record_error(err);
@@ -1087,18 +1097,6 @@ struct RulesToVerify {
 }
 
 impl RulesToVerify {
-    fn is_empty(&self) -> bool {
-        self.to_verify.is_empty()
-    }
-
-    fn iter(&self) -> Iter<'_, (u32, i64, String)> {
-        self.to_verify.iter()
-    }
-
-    fn verify_again(&mut self, to_verify: Vec<(u32, i64, String)>) {
-        self.to_verify = to_verify;
-    }
-
     fn add(&mut self, child_id: u32, rule_id: i64, rule_name: String) {
         self.to_verify.push((child_id, rule_id, rule_name));
     }
@@ -1174,12 +1172,15 @@ impl<'b> IoConn<'b> {
         Ok(s)
     }
 
-    fn fetch_io(&mut self, child_id: u32) -> Result<Option<Vec<(String, u8)>>> {
-        let events = self
-            .conn
-            .fetch_io(child_id as _)
-            .wrap_err_with(|| format!("Could not read the I/O trace for process {child_id}"))?;
-        Ok((!events.is_empty()).then_some(events))
+    fn fetch_io(&self, child_id: u32, generation: Option<u32>) -> Result<Vec<(String, u8)>> {
+        match generation {
+            Some(generation) => self.conn.fetch_io_for_generation(child_id as _, generation),
+            #[cfg(windows)]
+            None => return Ok(Vec::new()),
+            #[cfg(not(windows))]
+            None => self.conn.fetch_io(child_id as _),
+        }
+        .wrap_err_with(|| format!("Could not read the I/O trace for process {child_id}"))
     }
 
     fn insert_trace(&self, root: &Path, evt_header: &EventHeader) -> Result<()> {
@@ -1252,13 +1253,12 @@ fn listen_to_processes(
 ) -> Result<()> {
 
     let mut process_checker = ProcessIOChecker::new(conn)?;
-    let mut deleted_child_procs = std::collections::BTreeSet::new();
+    let mut rule_generations = HashMap::new();
 
     let mut rules_to_verify = RulesToVerify {
         to_verify: Vec::new(),
     };
     let mut io_conn = IoConn::new(&mut io_conn)?;
-    let mut waiting_for_trace = Vec::new();
     let mut children = std::collections::BTreeSet::new();
     let mut draining_trace = false;
     loop {
@@ -1266,7 +1266,7 @@ fn listen_to_processes(
             &mut process_checker,
             &mut rules_to_verify,
             root,
-            &mut deleted_child_procs,
+            &mut rule_generations,
             &mut io_conn,
             &mut children,
             &poisoned,
@@ -1288,50 +1288,25 @@ fn listen_to_processes(
         }
         // Process exit can arrive before buffered file events.
         if proc_receivers.end_trace {
-            if draining_trace {
-                term_progress.set_message("Verifying rule file I/O");
-            }
-            rules_to_verify.to_verify.append(&mut waiting_for_trace);
-        }
-        if !rules_to_verify.is_empty() {
-            let mut re_verify = Vec::new();
-            for (child_id, rule_id, rule_name) in rules_to_verify.iter() {
-                if !proc_receivers.end_trace && !deleted_child_procs.contains(child_id) {
-                    re_verify.push((*child_id, *rule_id, rule_name.clone()));
-                    continue;
-                }
-                deleted_child_procs.remove(&child_id);
-                let node = process_checker.fetch_node_by_id(*rule_id)?;
-                match verify_node_io(
-                    *child_id,
-                    &node,
-                    rule_name,
-                    &mut io_conn,
-                    &mut process_checker,
-                    proc_receivers.end_trace,
-                ) {
-                    Ok(false) => waiting_for_trace.push((*child_id, *rule_id, rule_name.clone())),
-                    Ok(true) => process_checker
-                        .mark_rule_succeeded(*rule_id)
+            term_progress.set_message("Verifying rule file I/O");
+            for (child_id, rule_id, rule_name) in rules_to_verify.to_verify.drain(..) {
+                let generation = rule_generations.get(&child_id).copied();
+                let node = process_checker.fetch_node_by_id(rule_id)?;
+                match verify_node_io(child_id, generation, &node, &rule_name, &io_conn, &mut process_checker) {
+                    Ok(()) => process_checker
+                        .mark_rule_succeeded(rule_id)
                         .wrap_err_with(|| format!("Could not mark rule {rule_id} ({rule_name}) as succeeded"))?,
                     Err(error) => poisoned.record_rule_failure(
                         term_progress,
-                        rule_name,
+                        &rule_name,
                         &format!(
                             "\nCommand exited successfully. Tuporc could not verify file I/O for rule {rule_id}, process {child_id}.\n{error:#}"
                         ),
                     ),
                 }
             }
-            rules_to_verify.verify_again(re_verify);
         }
-        if poisoned.should_stop() {
-            break;
-        }
-        if proc_receivers.is_empty() {
-            if rules_to_verify.iter().next().is_some() {
-                eyre::bail!("Trace ended before all completed rules could be verified");
-            }
+        if poisoned.should_stop() || proc_receivers.is_empty() {
             break;
         }
         yield_now();
@@ -1341,31 +1316,23 @@ fn listen_to_processes(
 
 fn verify_node_io(
     ch_id: u32,
+    generation: Option<u32>,
     node: &Node,
     node_name: &str,
-    io_conn: &mut IoConn,
+    io_conn: &IoConn,
     process_checker: &mut ProcessIOChecker,
-    trace_drained: bool,
-) -> Result<bool> {
-    // A write or process exit can arrive before the buffered header reads.
-    if !trace_drained {
-        return Ok(false);
-    }
-    let io_vec = io_conn.fetch_io(ch_id)?;
+) -> Result<()> {
+    let io_vec = io_conn.fetch_io(ch_id, generation)?;
     let node_id = node.get_id();
     let outs = process_checker
         .fetch_outputs(node_id as _)
         .wrap_err("Could not load declared outputs")?;
-    let Some(io_vec) = io_vec else {
-        let saw_process: bool = io_conn.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM DynIO WHERE pid = ?1 AND typ IN (?2, ?3))",
-            (ch_id, EventType::ProcessCreation as u8, EventType::ProcessDeletion as u8),
-            |row| row.get(0),
-        ).wrap_err("Could not look up process lifetime in the I/O trace")?;
-        let coverage = if saw_process {
-            "The trace saw the process lifetime but captured no workspace file operations."
-        } else {
-            "The trace also contains no process start or exit event for this PID."
+    if io_vec.is_empty() {
+        let coverage = match generation {
+            Some(generation) => format!(
+                "The trace saw the rule process (generation {generation}) but captured no workspace file operations."
+            ),
+            None => "The trace contains no matching rule process start for this PID.".to_owned(),
         };
         let mut message = format!(
             "No workspace file I/O was recorded for process {ch_id} after the trace was drained. {coverage}"
@@ -1386,11 +1353,13 @@ fn verify_node_io(
         }
         return Err(eyre!(message));
     };
-    let unwritten_outputs = if node.get_type() == &RowType::Rule && !outs.is_empty() {
-        let writes = io_conn.conn.fetch_io_paths(ch_id as i32, EventType::Write as u8)
-            .wrap_err("Could not read the rule's output writes")?;
+    let unwritten_outputs = if node.get_type() == &RowType::Rule {
         outs.iter()
-            .filter(|out| !writes.iter().any(|path| same_workspace_path(path, out.get_name())))
+            .filter(|out| {
+                !io_vec.iter().any(|(path, kind)| {
+                    *kind == EventType::Write as u8 && same_workspace_path(path, out.get_name())
+                })
+            })
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -1447,7 +1416,7 @@ fn verify_node_io(
             output.get_name()
         );
     }
-    Ok(true)
+    Ok(())
 }
 
 fn same_workspace_path(left: &str, right: &str) -> bool {
@@ -1630,22 +1599,29 @@ mod execution_progress_tests {
         let root = std::env::temp_dir();
         let path = root.join("sample.h").to_string_lossy().into_owned();
         let id = 1234_i64 << 32;
+        sender
+            .send(EventHeader::new(id, id, EventType::ProcessCreation, String::new(), 0))
+            .unwrap();
         for _ in 0..600 {
             sender.send(EventHeader::new(id, id, EventType::Read, path.clone(), 0)).unwrap();
         }
-        let mut deleted = std::collections::BTreeSet::new();
-        for (stored, pending) in [(512, 88), (600, 0)] {
+        sender
+            .send(EventHeader::new(id + 1, 5678_i64 << 32, EventType::ProcessCreation, String::new(), 0))
+            .unwrap();
+        let mut generations = HashMap::new();
+        for (stored, pending) in [(511, 90), (600, 0)] {
             let mut select = Select::new();
             select.recv(&proc.trace_receiver);
-            assert!(!proc.handle_trace(select.select(), &root, &mut deleted, &mut io).unwrap());
-            assert_eq!(io.conn.fetch_io(1234).unwrap().len(), stored);
+            assert!(!proc.handle_trace(select.select(), &root, &mut generations, &mut io).unwrap());
+            assert_eq!(io.conn.fetch_io_for_generation(1234, 0).unwrap().len(), stored);
             assert_eq!(proc.trace_receiver.len(), pending);
             assert!(io.conn.is_autocommit());
+            assert_eq!(generations.get(&1234), Some(&0));
         }
     }
 
     #[test]
-    fn rule_trace_records_late_header_read_after_drain() {
+    fn rule_trace_uses_its_own_pid_generation() {
         let pool = TupConnectionPool::new(":memory:", 2);
         let mut trace_db = pool.get().unwrap();
         trace_db
@@ -1673,26 +1649,25 @@ mod execution_progress_tests {
             ))
             .unwrap();
         let rule = Node::new_rule(42, 1, "link".into(), "Link library".into(), String::new(), 1);
-        let mut io_conn = IoConn::new(&mut trace_db).unwrap();
+        let io_conn = IoConn::new(&mut trace_db).unwrap();
         let mut checker = ProcessIOChecker::new(&mut rule_db).unwrap();
 
-        assert!(!verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, false).unwrap());
-        let error = verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, true)
+        let error = verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker)
             .unwrap_err()
             .to_string();
 
         assert!(error.contains("No workspace file I/O was recorded for process 1234"));
         assert!(error.contains("after the trace was drained"));
         assert!(error.contains("Declared outputs:\n  ./lib/sample.lib"));
-        assert!(error.contains("no process start or exit event"));
+        assert!(error.contains("generation 0"));
 
         io_conn.conn.execute(
             "INSERT INTO DynIO VALUES ('', 1234, 0, ?)",
             [EventType::ProcessCreation as u8],
         ).unwrap();
-        let error = verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, true)
+        let error = verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker)
             .unwrap_err().to_string();
-        assert!(error.contains("saw the process lifetime"));
+        assert!(error.contains("saw the rule process"));
 
         io_conn
             .conn
@@ -1701,7 +1676,6 @@ mod execution_progress_tests {
                 [EventType::Write as u8],
             )
             .unwrap();
-        assert!(!verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, false).unwrap());
         #[cfg(windows)]
         let header = r"lib\sample.h";
         #[cfg(not(windows))]
@@ -1713,7 +1687,19 @@ mod execution_progress_tests {
                 (header, EventType::Read as u8),
             )
             .unwrap();
-        assert!(verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, true).unwrap());
+        // A later process reused the PID. Its events must stay out of this rule.
+        io_conn.conn.execute(
+            "INSERT INTO DynIO VALUES ('./unrelated.obj', 1234, 1, ?)",
+            [EventType::Write as u8],
+        ).unwrap();
+        io_conn.conn.execute(
+            "INSERT INTO DynIO VALUES ('', 1234, 2, ?)",
+            [EventType::ProcessCreation as u8],
+        ).unwrap();
+        verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker).unwrap();
+        #[cfg(windows)]
+        assert!(verify_node_io(1234, None, &rule, "Link library", &io_conn, &mut checker)
+            .unwrap_err().to_string().contains("no matching rule process start"));
         checker.record_observed_input(&rule, "./lib/other.lib", EventType::Open as u8).unwrap();
         let generated_link: bool = checker.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
