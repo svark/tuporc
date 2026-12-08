@@ -900,6 +900,10 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     root: P,
     keep_going: bool,
 ) -> Result<()> {
+    connection
+        .get()?
+        .schedule_missing_outputs()
+        .context("Schedule missing generated outputs")?;
     if tupfiles.is_empty() {
         log::warn!("No Tupfiles to parse");
         return Ok(());

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tupdb::db::TupConnectionPool;
+use tupdb::deletes::LibSqlDeletes;
 use tupdb::queries::LibSqlQueries;
 
 struct Fixture(PathBuf);
@@ -89,4 +90,57 @@ fn reparse_replaces_obsolete_producer_but_rejects_second_owner() {
     })
     .unwrap();
     assert_eq!(producers, [producer]);
+}
+
+#[test]
+fn missing_output_schedules_producer_and_consumers_without_reparsing() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-missing-output-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        ": input.txt |> echo compile > %o |> build.o\n\
+         : build.o |> echo link > %o |> linked.dll\n\
+         : linked.dll |> echo package > %o |> packaged.dll\n\
+         : input.txt |> echo unrelated > %o |> unrelated.txt\n",
+    )
+    .unwrap();
+    fs::write(root.0.join("tup.config"), "").unwrap();
+    for path in ["input.txt", "build.o", "linked.dll", "packaged.dll", "unrelated.txt"] {
+        fs::write(root.0.join(path), path).unwrap();
+    }
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    for rule in conn.fetch_rules_to_run().unwrap() {
+        conn.unmark_modified(rule.get_id()).unwrap();
+    }
+    assert!(conn.fetch_rules_to_run().unwrap().is_empty());
+    let object = conn.fetch_node_by_path("./build.o").unwrap();
+
+    fs::remove_file(root.0.join("build.o")).unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    assert_eq!(
+        conn.fetch_node_by_path("./build.o").unwrap().get_id(),
+        object.get_id()
+    );
+    let rules = conn.fetch_rules_to_run().unwrap();
+    let mut names = rules.iter().map(|rule| rule.get_name()).collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "echo compile > build.o",
+            "echo link > linked.dll",
+            "echo package > packaged.dll"
+        ]
+    );
 }

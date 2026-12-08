@@ -71,6 +71,7 @@ pub trait LibSqlInserts {
 
     fn insert_trace(&self, path: &str, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()>;
     fn mark_absent_nodes_to_delete(&self) -> DbResult<()>;
+    fn schedule_missing_outputs(&self) -> DbResult<()>;
     fn mark_rules_with_changed_io(&self) -> DbResult<()>;
     fn mark_rules_with_changed_groups(&self) -> DbResult<()>;
     fn mark_tupfile_deps(&self) -> DbResult<()>;
@@ -398,6 +399,10 @@ impl LibSqlInserts for Connection {
             return Ok(());
         }
         self.add_not_present_to_delete_list_inner()?;
+        Ok(())
+    }
+    fn schedule_missing_outputs(&self) -> DbResult<()> {
+        self.schedule_missing_outputs_inner()?;
         Ok(())
     }
     fn mark_rules_with_changed_io(&self) -> DbResult<()> {

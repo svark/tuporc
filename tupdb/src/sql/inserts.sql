@@ -20,6 +20,40 @@ Values (:id, :rtype, [:UnbornListChangeType:])
 ;
 -- <eos>
 
+-- name: schedule_missing_outputs_inner!
+-- Restore missing declared outputs to the build graph and schedule their producers and consumers.
+WITH RECURSIVE
+    missing_outputs(id, producer_id) AS (
+        SELECT deleted.id, producer.id
+        FROM DeleteList deleted
+        JOIN NormalLink output ON output.to_id = deleted.id
+        JOIN Node producer ON producer.id = output.from_id
+        WHERE deleted.type IN (SELECT type_index FROM NodeType WHERE type IN ('GenF', 'DirGen'))
+          AND producer.type = (SELECT type_index FROM NodeType WHERE type = 'Rule')
+          AND NOT EXISTS (SELECT 1 FROM DeleteList WHERE id IN (producer.id, producer.srcid))
+    ),
+    affected(id) AS (
+        SELECT producer_id FROM missing_outputs
+        UNION
+        SELECT link.to_id
+        FROM affected
+        JOIN NormalLink link ON link.from_id = affected.id
+        WHERE link.to_type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'GenF', 'Group', 'DirGen', 'Task'))
+          AND (
+              NOT EXISTS (SELECT 1 FROM DeleteList WHERE id = link.to_id)
+              OR link.to_id IN (SELECT id FROM missing_outputs)
+          )
+    )
+INSERT INTO ChangeList (id, type, change)
+SELECT id, type, [:ModifyListChangeType:]
+FROM Node
+WHERE id IN (SELECT id FROM missing_outputs)
+   OR (type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task')) AND id IN (SELECT id FROM affected))
+ON CONFLICT(id) DO UPDATE SET change = [:ModifyListChangeType:]
+WHERE ChangeList.type IN (SELECT type_index FROM NodeType WHERE type IN ('GenF', 'DirGen'))
+  AND ChangeList.change = [:DeleteListChangeType:];
+-- <eos>
+
 -- name: add_rules_with_changed_io_to_modify_list_inner!
 -- Add all rules with modified (outside of build system) outputs to the modify list
 -- BEGIN TRANSACTION;
