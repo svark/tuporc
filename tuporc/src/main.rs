@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use eyre::{eyre, Context, Result};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use crate::parse::{gather_modified_tupfiles, parse_tupfiles_in_db, parse_tupfiles_in_db_for_dump};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +45,7 @@ mod parse;
 mod scan;
 
 static APPNAME: &str = "tuporc";
+const SPINNER_TICKS: &[&str] = &["-", "\\", "|", "/", " "];
 #[derive(Clone, Debug)]
 pub(crate) struct TermProgress {
     mb: MultiProgress,
@@ -53,9 +54,16 @@ pub(crate) struct TermProgress {
 
 impl TermProgress {
     pub fn new(msg: &'static str) -> Self {
-        let pb_main = ProgressBar::new_spinner();
-
-        let mb = MultiProgress::new();
+        let pb_main = ProgressBar::hidden();
+        let draw_target = if io::stdout().is_terminal()
+            && io::stderr().is_terminal()
+            && !matches!(std::env::var("TERM").as_deref(), Ok("dumb"))
+        {
+            ProgressDrawTarget::stderr()
+        } else {
+            ProgressDrawTarget::hidden()
+        };
+        let mb = MultiProgress::with_draw_target(draw_target);
         let pb_main = mb.add(pb_main);
         TermProgress { mb, pb_main }.set_main_with_ticker(msg)
     }
@@ -79,21 +87,28 @@ impl TermProgress {
                 "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}",
             )
             .unwrap()
-            .progress_chars("#>-"),
+            .progress_chars("#>-")
+            .tick_strings(SPINNER_TICKS),
         );
         self.pb_main.set_message(msg);
-        self.pb_main.enable_steady_tick(Duration::from_millis(120));
+        self.start_ticker();
+    }
+
+    fn start_ticker(&self) {
+        if !self.mb.is_hidden() {
+            self.pb_main.enable_steady_tick(Duration::from_millis(120));
+        }
     }
 
     fn set_main_with_ticker(self, msg: &'static str) -> TermProgress {
         self.pb_main.reset();
-        self.pb_main.enable_steady_tick(Duration::from_millis(120));
         self.pb_main.set_style(
             ProgressStyle::with_template("{spinner:.green} [{elapsed_precise}] {msg}")
                 .unwrap()
-                .tick_strings(&["⢺", "⢼", "⣸", "⣇", "⡧", "⡗", "⡏"]),
+                .tick_strings(SPINNER_TICKS),
         );
         self.pb_main.set_message(msg);
+        self.start_ticker();
         self
     }
 
@@ -145,11 +160,25 @@ impl TermProgress {
     }
 
     pub fn println(&self, msg: impl AsRef<str>) {
-        if io::stderr().is_terminal() {
-            self.pb_main.println(msg.as_ref());
-        } else {
+        if self.mb.is_hidden() {
             println!("{}", msg.as_ref());
+        } else {
+            self.pb_main.println(msg.as_ref());
         }
+    }
+
+    pub fn println_rule(&self, headline: &str, succeeded: bool, details: &str) {
+        let (status, style) = if succeeded {
+            ("Ok", console::Style::new().green())
+        } else {
+            ("Fail", console::Style::new().red())
+        };
+        let mut style = style.for_stderr();
+        if self.mb.is_hidden() {
+            style = style.force_styling(false);
+        }
+        let status = style.apply_to(status);
+        self.println(format!("\n{headline} {status}{details}"));
     }
 
     pub fn suspend(&self) {
@@ -176,9 +205,9 @@ struct Args {
     /// Number of database connections in the pool
     db_pool_size: u32,
 
-    /// Internal flag used when relaunching elevated on Windows
-    #[clap(long, hide = true, action)]
-    elevated: bool,
+    #[cfg(windows)]
+    #[clap(long, hide = true, exclusive = true)]
+    trace_helper: Option<u32>,
 }
 
 #[derive(clap::Subcommand)]
@@ -250,6 +279,10 @@ fn is_tupfile<S: AsRef<str>>(s: S) -> bool {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(windows)]
+    if let Some(pid) = args.trace_helper {
+        return elevation::trace_helper(pid);
+    }
     env_logger::init();
     log_sqlite_version();
     let db_pool_size = args.db_pool_size;
@@ -358,11 +391,7 @@ fn main() -> Result<()> {
                 timeout,
             } => {
                 #[cfg(windows)]
-                if !args.elevated {
-                    elevation::relaunch()
-                        .wrap_err("Update canceled: could not start Tuporc with administrator privileges")?;
-                    return Ok(());
-                }
+                elevation::require_unelevated()?;
                 let root = change_root_update_targets(&mut target)?;
                 let _build_lock = lock(&root)?;
                 println!("Updating db {}", target.join(" "));

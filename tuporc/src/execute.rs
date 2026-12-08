@@ -22,7 +22,11 @@ use log::debug;
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use tupdb::db::{start_io_connection, Node, TupConnection, TupConnectionPool};
-use tupetw::{DynDepTracker, EventHeader, EventType};
+#[cfg(windows)]
+use crate::elevation::TraceSession;
+#[cfg(not(windows))]
+use tupetw::DynDepTracker as TraceSession;
+use tupetw::{EventHeader, EventType};
 use tupparser::buffers::{BufferObjects, PathBuffers};
 use tupparser::decode::decode_group_captures;
 use tupparser::statements::{Loc, TupLoc};
@@ -58,29 +62,28 @@ impl PoisonedState {
     }
     fn record_error(&self, err: Report) {
         let mut guard = self.errors.lock();
-        log::error!("Error: {}", err);
-
-        if self.keep_going || guard.is_empty() {
-            guard.push(err);
-        }
+        guard.push(err);
         if !self.keep_going {
             self.poisoned.store(true, Ordering::SeqCst);
         }
     }
+    fn record_rule_failure(&self, progress: &TermProgress, headline: &str, details: &str) {
+        self.record_error(eyre!("{headline} Fail{details}"));
+        progress.println_rule(headline, false, details);
+    }
+
     fn take_errors(&self) -> Option<Report> {
         let mut guard = self.errors.lock();
         if guard.is_empty() {
             return None;
         }
-        if !self.keep_going {
-            return Some(guard.remove(0));
-        }
-        let errs = std::mem::take(&mut *guard);
-        let mut msg = String::from("Multiple errors occurred:\n");
-        for (idx, err) in errs.iter().enumerate() {
-            msg.push_str(&format!("{}. {}\n", idx + 1, err));
-        }
-        Some(eyre!(msg))
+        let errors = std::mem::take(&mut *guard);
+        let details = errors
+            .iter()
+            .map(|err| format!("{err:#}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Some(eyre!("Build failed ({} errors).\n\n{details}", errors.len()))
     }
     fn should_stop(&self) -> bool {
         if cancel_flag().load(Ordering::Relaxed) {
@@ -606,11 +609,19 @@ fn execute_rule(
     spawned_child_id_sender: &crossbeam::channel::Sender<u32>,
     children: &mut Vec<Arc<Mutex<RunningChild>>>,
 ) -> Result<()> {
-    let  command_line = rule_node.get_name().to_owned();
+    let command_line = rule_node.get_name().to_owned();
     let mut cmd = tupcompat::shell(&command_line);
     cmd.current_dir(dirpath);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        // A rule must not change the console mode while indicatif is drawing.
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut ch = cmd.spawn().wrap_err_with(|| {
         format!(
@@ -774,8 +785,14 @@ fn exec_nodes_to_run(
 
     let rule_for_child_id: BTreeMap<u32, (i64, String)> = BTreeMap::new();
     let rule_for_child_id = Arc::from(RwLock::new(rule_for_child_id));
-    let mut tracker = DynDepTracker::build(std::process::id(), trace_sender);
-    tracker.start_and_process()?;
+    #[cfg(windows)]
+    let tracker = TraceSession::start(trace_sender)?;
+    #[cfg(not(windows))]
+    let tracker = {
+        let mut tracker = TraceSession::build(std::process::id(), trace_sender);
+        tracker.start_and_process()?;
+        tracker
+    };
     let thread_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads + 1)
         .build()
@@ -790,13 +807,16 @@ fn exec_nodes_to_run(
                 spawned_child_id_receiver,
             );
             let pool = connection_pool.clone();
+            let term_progress = term_progress.clone();
             s.spawn(move |_| {
                 let mut conn = pool.get().expect("Failed to get connection from pool");
                 if let Err(e) =
                     listen_to_processes(
                         &mut conn, io_conn, root, tracker, poisoned.clone(), proc_receivers,
+                        &term_progress,
                     )
                 {
+                    poisoned.poisoned.store(true, Ordering::SeqCst);
                     poisoned.record_error(e.wrap_err("Error while listening to processes"));
                 }
             });
@@ -838,9 +858,8 @@ fn exec_nodes_to_run(
                         {
                             let rule_for_child_id = rule_for_child_id.read();
                             if let Some((rule_id, rule_name)) = rule_for_child_id.get(&id).cloned() {
-                                completed_child_id_sender
-                                    .send((id, (rule_id, rule_name, succeeded)))
-                                    .expect("Failed to send completed child id");
+                                let _ = completed_child_id_sender
+                                    .send((id, (rule_id, rule_name, succeeded)));
                             }
                         }
                         slot_tx.send(()).ok();
@@ -862,9 +881,9 @@ fn exec_nodes_to_run(
                         &spawned_child_id_sender,
                         &mut children,
                     ) {
-                        term_progress.println(format!("{e:#}"));
+                        let headline = rule_headline(rule_node.get_display_str(), rule_node.get_name());
+                        poisoned.record_rule_failure(term_progress, headline, &format!("\n{e:#}"));
                         term_progress.update_main();
-                        poisoned.record_error(e);
                         if poisoned.should_stop() {
                             break;
                         }
@@ -892,7 +911,9 @@ fn exec_nodes_to_run(
         Ok(())
     });
     term_progress.finish_main("Finished executing rules");
-    res?;
+    if let Err(err) = res {
+        poisoned.record_error(err);
+    }
     if let Some(err) = poisoned.take_errors() {
         return Err(err);
     }
@@ -983,40 +1004,36 @@ fn wait_for_children(
             output.push('\n');
             output.push_str(name);
             output.push_str(":\n");
-            output.push_str(String::from_utf8_lossy(&bytes).trim_end());
+            output.push_str(clean_rule_output(&bytes).trim_end());
         }
     }
-    term_progress.println(format_rule_result(
-        display, command, directory, &output, &outcome,
-    ));
     term_progress.update_main();
     if let Err(reason) = outcome {
-        let headline = command.lines().next().unwrap_or_default();
-        let message = format!("Rule failed in {}: {headline}\n{reason}", directory.display());
-        poisoned.record_error(eyre!(message));
+        let headline = rule_headline(display, command);
+        let details = format_rule_failure(command, directory, &output, &reason);
+        poisoned.record_rule_failure(term_progress, headline, &details);
         (Vec::new(), vec![id])
     } else {
+        term_progress.println_rule(display, true, &output);
         (vec![id], Vec::new())
     }
 }
 
-fn format_rule_result(
-    display: &str,
-    command: &str,
-    directory: &Path,
-    output: &str,
-    outcome: &std::result::Result<(), String>,
-) -> String {
-    match outcome {
-        Ok(()) => format!("OK {display}{output}"),
-        Err(reason) => {
-            let headline = display.lines().next().unwrap_or_default();
-            format!(
-                "FAILED {headline}\nWorking directory: {}\nCommand:\n{command}{output}\nRule failed: {reason}",
-                directory.display()
-            )
-        }
-    }
+fn rule_headline<'a>(display: &'a str, command: &'a str) -> &'a str {
+    let label = if display.is_empty() { command } else { display };
+    label.lines().next().unwrap_or_default()
+}
+
+fn clean_rule_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    console::strip_ansi_codes(&text).replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn format_rule_failure(command: &str, directory: &Path, output: &str, reason: &str) -> String {
+    format!(
+        "\nWorking directory: {}\nCommand:\n{command}{output}\nRule failed: {reason}",
+        directory.display()
+    )
 }
 
 struct ProcessIOChecker<'a> {
@@ -1186,9 +1203,10 @@ fn listen_to_processes(
     conn: &mut TupConnection,
     mut io_conn: TupConnection,
     root: &Path,
-    mut tracker: DynDepTracker,
+    mut tracker: TraceSession,
     poisoned: PoisonedState,
     mut proc_receivers: ProcReceivers,
+    term_progress: &TermProgress,
 ) -> Result<()> {
 
     let mut process_checker = ProcessIOChecker::new(conn)?;
@@ -1210,8 +1228,8 @@ fn listen_to_processes(
             &poisoned,
         )?;
         thread::sleep(std::time::Duration::from_nanos(100));
-        if poisoned.should_stop() || proc_receivers.should_stop_trace() {
-            tracker.stop();
+        if poisoned.should_stop() || proc_receivers.should_stop_trace() || proc_receivers.end_trace {
+            tracker.try_stop()?;
         }
         if !rules_to_verify.is_empty() {
             let mut re_verify = Vec::new();
@@ -1224,8 +1242,12 @@ fn listen_to_processes(
                 let node = process_checker.fetch_node_by_id(*rule_id)?;
                 if let Err(e) = verify_node_io(*child_id, &node, &mut io_conn, &mut process_checker)
                 {
-                    let err = eyre!("Error verifying rule io {}\n{}", rule_name, e.to_string());
-                    poisoned.record_error(err);
+                    let headline = rule_headline(node.get_display_str(), &rule_name);
+                    poisoned.record_rule_failure(
+                        term_progress,
+                        headline,
+                        &format!("\nError verifying rule I/O: {e:#}"),
+                    );
                 } else {
                     process_checker
                         .mark_rule_succeeded(*rule_id as _)
@@ -1245,6 +1267,9 @@ fn listen_to_processes(
             break;
         }
         if proc_receivers.is_empty() {
+            if rules_to_verify.iter().next().is_some() {
+                eyre::bail!("Trace ended before all completed rules could be verified");
+            }
             break;
         }
         yield_now();
@@ -1270,7 +1295,7 @@ fn verify_node_io(
         if !processed_io.insert((file_node.clone(), *ty)) {
             continue;
         }
-        if *ty == EventType::Read as _ || *ty == EventType::Open as _ {
+        if *ty == EventType::Read as u8 || *ty == EventType::Open as u8 {
             if input_matches_declared(&inps, &outs, file_node) {
                 continue;
             }
@@ -1473,17 +1498,32 @@ mod execution_progress_tests {
     }
 
     #[test]
-    fn result_includes_display_command_directory_and_output() {
-        let message = format_rule_result(
-            "compile",
-            "cc file.c\nexit 1",
-            Path::new("src"),
-            "\nstderr:\ncompiler diagnostic",
-            &Err("exited with status 1".to_owned()),
-        );
-        assert!(message.ends_with("Rule failed: exited with status 1"));
-        for expected in ["FAILED compile", "compiler diagnostic", "src", "cc file.c", "status 1"] {
-            assert!(message.contains(expected), "{message}");
+    fn failure_summary_includes_every_recorded_rule_even_when_stopping_early() {
+        for keep_going in [false, true] {
+            let progress = TermProgress::new("test");
+            let poisoned = PoisonedState::new(keep_going);
+            let output = clean_rule_output(b"\x1b[31mcompiler diagnostic\x1b[0m\r\nnext\r\x1b[2Klast");
+            assert_eq!(output, "compiler diagnostic\nnext\nlast");
+            let details = format_rule_failure(
+                "cc file.c\nexit 1",
+                Path::new("src"),
+                &format!("\nstderr:\n{output}"),
+                "exited with status 1",
+            );
+            poisoned.record_rule_failure(&progress, "compile", &details);
+            poisoned.record_rule_failure(&progress, "link", "\nmissing library");
+            let summary = poisoned.take_errors().unwrap().to_string();
+            for expected in [
+                "Build failed (2 errors)",
+                "compile Fail",
+                "Working directory: src",
+                "cc file.c",
+                "compiler diagnostic",
+                "status 1\n\nlink Fail\nmissing library",
+            ] {
+                assert!(summary.contains(expected), "{summary}");
+            }
+            assert_eq!(poisoned.poisoned.load(Ordering::Relaxed), !keep_going);
         }
     }
 }

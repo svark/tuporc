@@ -45,13 +45,7 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
     conn.insert_trace("stale.obj", 42, 0, 2, 0).unwrap();
     assert_eq!(conn.fetch_io(42).unwrap(), [("stale.obj".to_owned(), 2)]);
 
-    let update = || {
-        let mut command = tuporc();
-        if cfg!(windows) {
-            command.arg("--elevated");
-        }
-        command.arg("upd").output().unwrap()
-    };
+    let update = || tuporc().arg("upd").output().unwrap();
     let lock = fs::OpenOptions::new()
         .write(true)
         .create(true)
