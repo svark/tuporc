@@ -355,6 +355,19 @@ where ML.type = 10;
 -- <eos>
 
 
+-- name: fetch_output_producer_conflict_inner?
+-- Check newly inserted output links for another producer after obsolete link cleanup
+-- # Parameters
+-- returns: OutputProducerConflict
+SELECT output.name, replacement.to_id, existing.from_id, replacement.from_id
+FROM LinkPresentList AS present
+JOIN NormalLink AS replacement ON replacement.from_id = present.from_id AND replacement.to_id = present.to_id
+JOIN NormalLink AS existing ON existing.to_id = replacement.to_id AND existing.from_id <> replacement.from_id
+JOIN Node AS output ON output.id = replacement.to_id
+WHERE replacement.to_type IN (4, 7) AND existing.to_type IN (4, 7)
+LIMIT 1;
+-- <eos>
+
 -- name: for_each_link_inner&
 -- Fetch the links
 SELECT from_id, to_id

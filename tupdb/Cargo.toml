@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 tupdb-sql-macro = { path = "../tupdb-sql-macro" }
-log = "0.4.34"
-sha2 = "0.11.1"
-r2d2_sqlite = { version = "0.35.0" }
+log = "0.4.35"
+sha2 = "0.11.3"
+r2d2_sqlite = { version = "0.38.0" }
 r2d2 = "0.8.10"
 

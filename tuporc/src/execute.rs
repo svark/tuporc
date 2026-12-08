@@ -1,15 +1,16 @@
 use crate::eyre::WrapErr;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
-use std::time::{Duration, Instant};
 use std::slice::Iter;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::thread::yield_now;
+use std::time::{Duration, Instant};
 
 use bimap::hash::BiHashMap;
 use bimap::BiMap;
@@ -17,10 +18,9 @@ use crossbeam::channel::{Receiver, Select, SelectedOperation};
 //use ex::shell;
 use eyre::{eyre, Report, Result};
 use incremental_topo::IncrementalTopo;
-use indicatif::ProgressBar;
 use log::debug;
 use parking_lot::{Mutex, RwLock};
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use tupdb::db::{start_io_connection, Node, TupConnection, TupConnectionPool};
 use tupetw::{DynDepTracker, EventHeader, EventType};
 use tupparser::buffers::{BufferObjects, PathBuffers};
@@ -80,9 +80,6 @@ impl PoisonedState {
             msg.push_str(&format!("{}. {}\n", idx + 1, err));
         }
         Some(eyre!(msg))
-    }
-    fn force_poisoned(&self) {
-        self.poisoned.store(true, Ordering::SeqCst);
     }
     fn should_stop(&self) -> bool {
         if cancel_flag().load(Ordering::Relaxed) {
@@ -232,7 +229,7 @@ fn prepare_for_execution(
     term_progress.clear();
     term_progress.set_message("Preparing for execution");
     let conn = connection_pool.get()?;
-    let pbar = term_progress.make_progress_bar("Adding edges..");
+    let pbar = term_progress.get_main();
     {
         let add_edge = |x, y| -> std::result::Result<(), AnyError> {
             let node1 = unique_node_ids
@@ -257,7 +254,6 @@ fn prepare_for_execution(
 
         conn.for_each_link(add_edge)?
     }
-    term_progress.finish(&pbar, "✔ Done adding edges");
     Ok((
         dag,
         BiHashMap::<i32, incremental_topo::Node>::from_iter(
@@ -337,6 +333,7 @@ pub(crate) fn execute_targets(
         .map(f)
         .collect::<DbResult<Vec<Node>>>()?;
     if rule_nodes.is_empty() {
+        exec_options.term_progress.finish_main("Nothing to do");
         println!("Nothing to do");
         return Ok(());
     }
@@ -401,7 +398,7 @@ impl ProcReceivers {
     fn handle_child_ids<'a>(
         &'a self,
         operation: SelectedOperation<'a>,
-        process_checker: &mut ProcessIOChecker,
+        _process_checker: &mut ProcessIOChecker,
         rules_to_verify: &mut RulesToVerify,
     ) -> Result<bool> {
         let mut end_receive = false;
@@ -420,16 +417,6 @@ impl ProcReceivers {
                 rules_to_verify.add(child_id, rule_id, rule_name);
             } else {
                 debug!("Error running rule: {}", rule_name);
-                process_checker
-                    .mark_rule_succeeded(rule_id as _)
-                    .map_err(|e| {
-                        eyre!(
-                            "Could not write failed rule {} with id :{} to db, \n {}",
-                            rule_name,
-                            rule_id,
-                            e.to_string()
-                        )
-                    })?;
             }
         }
         Ok(end_receive)
@@ -566,12 +553,54 @@ fn get_target_ids(conn: &TupConnection, root: &Path, targets: &Vec<String>) -> R
     }
     Ok(rule_ids)
 }
+struct RunningChild {
+    child: Child,
+    command: String,
+    display: String,
+    directory: PathBuf,
+    started: Instant,
+    stdout: Option<OutputReader>,
+    stderr: Option<OutputReader>,
+}
+
+struct OutputReader {
+    output: Arc<Mutex<Vec<u8>>>,
+    handle: thread::JoinHandle<std::io::Result<()>>,
+}
+
+fn read_output(mut stream: impl Read + Send + 'static) -> OutputReader {
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let buffer = output.clone();
+    let handle = thread::spawn(move || {
+        let mut chunk = [0; 8192];
+        loop {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                return Ok(());
+            }
+            buffer.lock().extend_from_slice(&chunk[..count]);
+        }
+    });
+    OutputReader { output, handle }
+}
+
+fn stop_after_setup_error(child: &mut Child, error: &str) -> Report {
+    let cleanup = match child.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => child.kill().and_then(|_| child.wait().map(|_| ())),
+        Err(e) => Err(e),
+    };
+    match cleanup {
+        Ok(()) => eyre!("{error}"),
+        Err(e) => eyre!("{error}; could not stop rule process: {e}"),
+    }
+}
+
 fn execute_rule(
     rule_node: &Node,
     dirpath: &Path,
     spawned_child_id_sender: &crossbeam::channel::Sender<u32>,
-    children: &mut Vec<Arc<Mutex<(Child, String, Instant)>>>,
-    term_progress: &TermProgress,
+    children: &mut Vec<Arc<Mutex<RunningChild>>>,
 ) -> Result<()> {
     let  command_line = rule_node.get_name().to_owned();
     let mut cmd = tupcompat::shell(&command_line);
@@ -579,34 +608,47 @@ fn execute_rule(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut ch = cmd.spawn()?;
+    let mut ch = cmd.spawn().wrap_err_with(|| {
+        format!(
+            "Failed to start rule in {}: {}",
+            dirpath.display(),
+            command_line
+        )
+    })?;
     let ch_id = ch.id();
+    let stdout = read_output(ch.stdout.take().expect("stdout was piped"));
+    let stderr = read_output(ch.stderr.take().expect("stderr was piped"));
     if command_line.len() > 8000 {
         if let Some(mut stdin) = ch.stdin.take() {
             use std::io::Write;
-            stdin.write_all(command_line.as_bytes())?;
-        }
-    }
-    if rule_node.get_display_str().is_empty() {
-        let regex = RegexBuilder::new(r#"cl.*\s+(\w)$"#);
-        let re = regex.build().unwrap();
-        if re.is_match(command_line.as_str()) {
-            if let Some(c) = re.captures(command_line.as_str()) {
-                if let Some(Some(fname)) = c.iter().next() {
-                    let msg = format!("Cl {}", fname.as_str());
-                    term_progress.set_main_message(msg);
-                }
+            if let Err(e) = stdin.write_all(command_line.as_bytes()) {
+                return Err(stop_after_setup_error(
+                    &mut ch,
+                    &format!("Failed to send command for rule {command_line}: {e}"),
+                ));
             }
         }
-        //term_progress.println(format!("{}", command_line));
-
-    } else {
-        let msg = format!("{}",  rule_node.get_display_str());
-        term_progress.set_main_message(msg);
     }
-    spawned_child_id_sender.send(ch_id)?;
+    if let Err(e) = spawned_child_id_sender.send(ch_id) {
+        return Err(stop_after_setup_error(
+            &mut ch,
+            &format!("Failed to track rule {command_line}: {e}"),
+        ));
+    }
 
-    children.push(Arc::new(Mutex::new((ch, rule_node.get_name().to_owned(), Instant::now()))));
+    children.push(Arc::new(Mutex::new(RunningChild {
+        child: ch,
+        command: command_line.clone(),
+        display: if rule_node.get_display_str().is_empty() {
+            command_line
+        } else {
+            rule_node.get_display_str().to_owned()
+        },
+        directory: dirpath.to_owned(),
+        started: Instant::now(),
+        stdout: Some(stdout),
+        stderr: Some(stderr),
+    })));
     Ok(())
 }
 
@@ -748,8 +790,7 @@ fn exec_nodes_to_run(
                 if let Err(e) =
                     listen_to_processes(&mut conn, root, tracker, poisoned.clone(), proc_receivers)
                 {
-                    eprintln!("Error while listening to processes: {}", e);
-                    poisoned.force_poisoned();
+                    poisoned.record_error(e.wrap_err("Error while listening to processes"));
                 }
             });
         }
@@ -763,7 +804,7 @@ fn exec_nodes_to_run(
             if min_idx == max_idx {
                 continue;
             }
-            let (child_to_wait_tx, child_to_wait_rx) = crossbeam::channel::unbounded::<Arc<Mutex<(Child, String, Instant)>>>();
+            let (child_to_wait_tx, child_to_wait_rx) = crossbeam::channel::unbounded::<Arc<Mutex<RunningChild>>>();
             let (slot_tx, slot_rx) = crossbeam::channel::bounded(num_threads);
             for _ in 0..num_threads {
                 slot_tx.send(()).unwrap(); // initially we allow execution of num_threads rules,
@@ -771,20 +812,18 @@ fn exec_nodes_to_run(
             }
 
             let wg = crossbeam::sync::WaitGroup::new();
-            let layer_pbar = term_progress.make_child_len_progress_bar("Current Layer", (max_idx - min_idx) as u64);
             for _ in 0..num_threads {
                 let poisoned = poisoned.clone();
                 let child_to_wait_rx = child_to_wait_rx.clone();
                 let completed_child_id_sender = completed_child_id_sender.clone();
                 let rule_for_child_id = rule_for_child_id.clone();
                 let wg = wg.clone();
-                let pbar = layer_pbar.clone();
                 let term_progress = term_progress.clone();
                 let slot_tx = slot_tx.clone();
                 s.spawn(move |_| {
                     while let Ok(child) = child_to_wait_rx.recv() {
                         let (finished, failed) =
-                            wait_for_children(poisoned.clone(), vec![child], &pbar, &term_progress, &timeout);
+                            wait_for_children(poisoned.clone(), child, &term_progress, &timeout);
                         for (id, succeeded) in finished
                             .iter()
                             .map(|i| (*i, true))
@@ -807,22 +846,26 @@ fn exec_nodes_to_run(
             for (j, _) in (min_idx..max_idx).zip(&slot_rx) {
                 let rule_node = &valid_rules[j];
                 if poisoned.should_stop() {
-                    let rule_id = rule_node.get_id();
-                    let rule_name = rule_node.get_name();
-                    completed_child_id_sender.send((0, (rule_id, rule_name.to_owned(), false)))?;
-                    term_progress.abandon_main("Aborted");
-                    eyre::bail!("Aborted executing rule: \n{}", rule_name);
+                    break;
                 } else {
                     let mut children = Vec::new();
-                    execute_rule(
+                    if let Err(e) = execute_rule(
                         rule_node,
                         &dirpaths[j],
                         &spawned_child_id_sender,
                         &mut children,
-                        term_progress,
-                    )?;
+                    ) {
+                        term_progress.println(format!("{e:#}"));
+                        term_progress.update_main();
+                        poisoned.record_error(e);
+                        if poisoned.should_stop() {
+                            break;
+                        }
+                        slot_tx.send(())?;
+                        continue;
+                    }
                     for child in children {
-                        let id = child.lock().0.id();
+                        let id = child.lock().child.id();
                         rule_for_child_id.write().insert(id, (rule_node.get_id(), rule_node.get_name().to_owned()));
                         child_to_wait_tx.send(child).unwrap();
                     }
@@ -831,87 +874,142 @@ fn exec_nodes_to_run(
             drop(child_to_wait_tx);
 
             wg.wait(); // wait for all processes to finish before next topo order rules are executed
-            layer_pbar.finish_and_clear();
             min_idx = max_idx;
 
             if poisoned.should_stop() {
-                term_progress.abandon_main("Stopping further rule executions");
-                eyre::bail!("Stopping further rule executions");
+                break;
             }
         } // min_topo_order..max topo order
         drop(completed_child_id_sender);
         drop(spawned_child_id_sender);
-        if let Some(err) = poisoned.take_errors() {
-            return Err(err);
-        }
         Ok(())
     });
+    term_progress.finish_main("Finished executing rules");
     res?;
+    if let Some(err) = poisoned.take_errors() {
+        return Err(err);
+    }
+    if poisoned.should_stop() {
+        eyre::bail!("Build stopped before all rules could be executed");
+    }
     Ok(())
-}
-
-fn kill_poisoned(children: &Vec<Arc<Mutex<(Child, String, Instant)>>>) -> Vec<u32> {
-    let mut failed_children = Vec::new();
-    children.into_iter().for_each(|ch| {
-        let ref mut ch = ch.lock().0;
-        let id = ch.id();
-        failed_children.push(id);
-        ch.kill().ok();
-        //eprintln!("Killed child process {}", id);
-    });
-    failed_children
 }
 
 fn wait_for_children(
     poisoned: PoisonedState,
-    mut children: Vec<Arc<Mutex<(Child, String, Instant)>>>,
-    pbar: &ProgressBar,
+    child: Arc<Mutex<RunningChild>>,
     term_progress: &TermProgress,
-    timeout : &Duration
+    timeout: &Duration,
 ) -> (Vec<u32>, Vec<u32>) {
-    let (mut finished, mut failed) = (Vec::new(), Vec::new());
-    while !children.is_empty() {
-        let mut tryagain = Vec::new();
-
-        for child in children.iter() {
-            let ref mut ch = child.lock();
-            let id = ch.0.id();
-            if let Ok(Some(ref exit_status)) = ch.0.try_wait() {
-                if !exit_status.success() {
-                    failed.push(id);
-                    let err = eyre!("Rule failed: {}", ch.1);
-                    poisoned.record_error(err);
-                    yield_now();
-                } else {
-                    debug!("finished executing rule: \n{:?}", ch.1);
-                    finished.push(id);
-                }
-                term_progress.progress(pbar);
+    let mut ch = child.lock();
+    let id = ch.child.id();
+    let mut join_output = true;
+    let mut outcome = loop {
+        match ch.child.try_wait() {
+            Ok(Some(status)) => break if status.success() {
+                Ok(())
             } else {
-                if ch.2.elapsed() > *timeout {
-                    failed.push(id);
-                    let err = eyre!("Rule timed out (15 mins): {}", ch.1);
-                    poisoned.record_error(err);
-                    ch.0.kill().ok();
-                    eprintln!("Killed child process {} due to timeout", id);
-                    term_progress.progress(pbar);
-                } else {
-                    tryagain.push(child.clone());
+                Err(format!("exited with {status}"))
+            },
+            Err(e) => {
+                let _ = ch.child.kill();
+                let _ = ch.child.wait();
+                join_output = false;
+                break Err(format!("could not wait for process: {e}"));
+            }
+            Ok(None) if ch.started.elapsed() > *timeout => {
+                let result = ch.child.kill().and_then(|_| ch.child.wait());
+                join_output = false;
+                break Err(match result {
+                    Ok(_) => format!("timed out after {} seconds", timeout.as_secs()),
+                    Err(e) => format!(
+                        "timed out after {} seconds; could not stop process: {e}",
+                        timeout.as_secs()
+                    ),
+                });
+            }
+            Ok(None) if poisoned.should_stop() => {
+                let result = ch.child.kill().and_then(|_| ch.child.wait());
+                join_output = false;
+                break Err(match result {
+                    Ok(_) => "cancelled after another failure".to_owned(),
+                    Err(e) => format!("could not stop cancelled process: {e}"),
+                });
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(1)),
+        }
+    };
+    let RunningChild {
+        command,
+        display,
+        directory,
+        stdout,
+        stderr,
+        ..
+    } = &mut *ch;
+    let mut output = String::new();
+    for (name, reader) in [
+        ("stdout", stdout.take().expect("stdout reader already joined")),
+        ("stderr", stderr.take().expect("stderr reader already joined")),
+    ] {
+        if join_output || reader.handle.is_finished() {
+            match reader.handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let error = format!("could not read {name}: {e}");
+                    outcome = Err(match outcome {
+                        Ok(()) => error,
+                        Err(reason) => format!("{reason}; {error}"),
+                    });
+                }
+                Err(_) => {
+                    let error = format!("{name} reader panicked");
+                    outcome = Err(match outcome {
+                        Ok(()) => error,
+                        Err(reason) => format!("{reason}; {error}"),
+                    });
                 }
             }
         }
-        children = tryagain;
-        yield_now();
-        if !children.is_empty() {
-            thread::sleep(std::time::Duration::from_millis(1));
-            // kill the remaining children
-            if poisoned.should_stop() {
-                failed.extend(kill_poisoned(&children).drain(..));
-                break;
-            }
+        let bytes = reader.output.lock();
+        if !bytes.is_empty() {
+            output.push('\n');
+            output.push_str(name);
+            output.push_str(":\n");
+            output.push_str(String::from_utf8_lossy(&bytes).trim_end());
         }
     }
-    (finished, failed)
+    term_progress.println(format_rule_result(
+        display, command, directory, &output, &outcome,
+    ));
+    term_progress.update_main();
+    if let Err(reason) = outcome {
+        let headline = command.lines().next().unwrap_or_default();
+        let message = format!("Rule failed in {}: {headline}\n{reason}", directory.display());
+        poisoned.record_error(eyre!(message));
+        (Vec::new(), vec![id])
+    } else {
+        (vec![id], Vec::new())
+    }
+}
+
+fn format_rule_result(
+    display: &str,
+    command: &str,
+    directory: &Path,
+    output: &str,
+    outcome: &std::result::Result<(), String>,
+) -> String {
+    match outcome {
+        Ok(()) => format!("OK {display}{output}"),
+        Err(reason) => {
+            let headline = display.lines().next().unwrap_or_default();
+            format!(
+                "FAILED {headline}\nWorking directory: {}\nCommand:\n{command}{output}\nRule failed: {reason}",
+                directory.display()
+            )
+        }
+    }
 }
 
 struct ProcessIOChecker<'a> {
@@ -1287,4 +1385,98 @@ fn input_matches_declared(inps: &Vec<Node>, outs: &Vec<Node>, file_node: &String
         }
     }
     false
+}
+
+#[cfg(test)]
+mod execution_progress_tests {
+    use super::*;
+
+    fn run_rule(command: &str, display: &str) -> (PoisonedState, TermProgress, Vec<u32>, Vec<u32>) {
+        let rule = Node::new_rule(1, 1, command.to_owned(), display.to_owned(), String::new(), 1);
+        let progress = TermProgress::new("test");
+        progress.set_main_len(1, "Executing rules");
+        let poisoned = PoisonedState::new(false);
+        let (sender, _receiver) = crossbeam::channel::unbounded();
+        let mut children = Vec::new();
+        execute_rule(&rule, Path::new("."), &sender, &mut children).unwrap();
+        let (finished, failed) = wait_for_children(
+            poisoned.clone(),
+            children.pop().unwrap(),
+            &progress,
+            &Duration::from_secs(30),
+        );
+        (poisoned, progress, finished, failed)
+    }
+
+    #[test]
+    fn successful_rule_advances_overall_progress() {
+        let (poisoned, progress, finished, failed) = run_rule("echo rule-output", "compile");
+        assert_eq!(finished.len(), 1);
+        assert!(failed.is_empty());
+        assert_eq!(progress.get_main().position(), 1);
+        assert!(poisoned.take_errors().is_none());
+    }
+
+    #[test]
+    fn drains_large_stdout_and_stderr_without_blocking() {
+        let command = "i=0; while [ $i -lt 4000 ]; do \
+            echo 0123456789012345678901234567890123456789; \
+            echo 0123456789012345678901234567890123456789 >&2; \
+            i=$((i + 1)); done";
+        let (poisoned, progress, finished, failed) = run_rule(command, "large output");
+        assert_eq!(finished.len(), 1);
+        assert!(failed.is_empty());
+        assert_eq!(progress.get_main().position(), 1);
+        assert!(poisoned.take_errors().is_none());
+    }
+
+    #[test]
+    fn failed_rule_reports_command_and_advances_progress() {
+        let (poisoned, progress, finished, failed) = run_rule("exit 7", "compile");
+        assert!(finished.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert_eq!(progress.get_main().position(), 1);
+        let error = poisoned.take_errors().unwrap().to_string();
+        assert!(error.contains("exit 7"));
+        assert!(error.contains("exited with"));
+    }
+
+    #[test]
+    fn timeout_reports_the_configured_duration_and_command() {
+        let command = "while :; do :; done";
+        let rule = Node::new_rule(1, 1, command.to_owned(), String::new(), String::new(), 1);
+        let progress = TermProgress::new("test");
+        progress.set_main_len(1, "Executing rules");
+        let poisoned = PoisonedState::new(false);
+        let (sender, _receiver) = crossbeam::channel::unbounded();
+        let mut children = Vec::new();
+        execute_rule(&rule, Path::new("."), &sender, &mut children).unwrap();
+        let (finished, failed) = wait_for_children(
+            poisoned.clone(),
+            children.pop().unwrap(),
+            &progress,
+            &Duration::from_millis(50),
+        );
+        assert!(finished.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert_eq!(progress.get_main().position(), 1);
+        let error = poisoned.take_errors().unwrap().to_string();
+        assert!(error.contains("timed out"));
+        assert!(error.contains(command));
+    }
+
+    #[test]
+    fn result_includes_display_command_directory_and_output() {
+        let message = format_rule_result(
+            "compile",
+            "cc file.c\nexit 1",
+            Path::new("src"),
+            "\nstderr:\ncompiler diagnostic",
+            &Err("exited with status 1".to_owned()),
+        );
+        assert!(message.ends_with("Rule failed: exited with status 1"));
+        for expected in ["FAILED compile", "compiler diagnostic", "src", "cc file.c", "status 1"] {
+            assert!(message.contains(expected), "{message}");
+        }
+    }
 }

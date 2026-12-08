@@ -971,31 +971,6 @@ fn insert_link(tx: &TupTransaction, link: &Link, crossref: &mut CrossRefMaps) ->
             let output_id = crossref.get_path_db_id_ok(&out)?;
             let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
 
-            // Enforce unique producer per output (Rule or Task): check if an existing producer exists
-            {
-                let mut stmt = tx
-                    .prepare("SELECT from_id FROM LiveNormalLink WHERE to_id = ?1 AND to_type IN (4, 7) LIMIT 1")
-                    .map_err(|e| eyre!("DB prepare failed while checking producer uniqueness: {}", e))?;
-                let mut rows = stmt.query([output_id.0]).map_err(|e| {
-                    eyre!("DB query failed while checking producer uniqueness: {}", e)
-                })?;
-                if let Some(row) = rows
-                    .next()
-                    .map_err(|e| eyre!("DB row fetch failed: {}", e))?
-                {
-                    let existing_from_id: i64 = row
-                        .get(0)
-                        .map_err(|e| eyre!("DB column get failed: {}", e))?;
-                    if existing_from_id != rule_id.0 {
-                        return Err(eyre!(
-                            "Output (id={}) already has a producer (id={}), cannot also be produced by Rule (id={})",
-                            output_id.0,
-                            existing_from_id,
-                            rule_id.0
-                        ));
-                    }
-                }
-            }
             // Determine actual output node type (GenF or DirGen) for link's to_type.
             // Use fetch_node_by_id_raw (queries RawNode) rather than fetch_node_by_id
             // (queries LiveNode) because the output node may still be in the UnbornList
@@ -1064,6 +1039,19 @@ fn insert_link(tx: &TupTransaction, link: &Link, crossref: &mut CrossRefMaps) ->
                 insert_and_track(d, glob_id.0, true.into(), tup_id, Glob)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_output_producers(tx: &TupTransaction) -> Result<()> {
+    if let Some(conflict) = tx.fetch_output_producer_conflict()? {
+        bail!(
+            "Output {} (id={}) already has a producer (id={}), cannot also be produced by rule (id={})",
+            conflict.output_name,
+            conflict.output_id,
+            conflict.existing_rule_id,
+            conflict.new_rule_id,
+        );
     }
     Ok(())
 }
@@ -1589,6 +1577,7 @@ where
         let mut tx = c.transaction()?;
         let ticker = crossbeam::channel::tick(std::time::Duration::from_millis(500));
         let mut loop_aborted = false;
+        let mut parsed_tupfiles = HashSet::new();
         loop {
             crossbeam::select! {
                 recv(ticker) -> _ => {
@@ -1632,6 +1621,7 @@ where
                     //check_uniqueness_of_parent_rule(&tx.connection(), &rwbufs, &outs, crossref)?;
                     let _ = insert_links(&mut tx, &tup_id, crossref, tup_link_info.get_links())
                         .context(format!("Inserting links for {}", tup_id))?;
+                    parsed_tupfiles.insert(dbid);
                     term_progress.update_pb(&pb_insert);
                 } // end recv of insert_receiver
             } // end select
@@ -1644,9 +1634,11 @@ where
             }
             return Ok(());
         }
-        for tupfile in tupfiles.iter() {
-            tx.delete_links_not_in_present_list(tupfile.get_id())
+        for tupfile_id in parsed_tupfiles {
+            tx.delete_links_not_in_present_list(tupfile_id)
                 .context("Delete obsolete links for tupfile")?;
+            tx.mark_retired_rules(tupfile_id)
+            .context("Mark retired rules and tasks for deletion")?;
         }
         tx.mark_orphans_to_delete()
             .context("Mark outputs left without producers")?; // cascade deletion of orphaned nodes
@@ -1658,6 +1650,8 @@ where
         log::info!("Marked orphaned entries to delete");
         tx.delete_nodes()?; // delete all marked nodes
         tx.prune_delete_list()?; // clean up delete list after deletions
+        // Check the finished graph after obsolete producers have been removed.
+        validate_output_producers(&tx)?;
         log::info!("Deleted marked nodes");
         tx.commit()?;
         pb_insert.finish_and_clear();

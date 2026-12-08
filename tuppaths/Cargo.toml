@@ -9,6 +9,6 @@ parking_lot = "0.13.0"
 tinyset = "0.5.4"
 thiserror = "2.0.21"
 bstr = "1.11.3"
-regex = "1.13.1"
-log = "0.4.34"
+regex = "1.13.2"
+log = "0.4.35"
 tupcompat = {path = "../tupcompat"}

@@ -12,7 +12,15 @@ generate_prepared_statements!("sql/queries.sql");
 fn internal_sqlite_error(e: AnyError) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(ffi::Error::new(21), Some(e.to_string()))
 }
+pub struct OutputProducerConflict {
+    pub output_name: String,
+    pub output_id: i64,
+    pub existing_rule_id: i64,
+    pub new_rule_id: i64,
+}
+
 pub trait LibSqlQueries {
+    fn fetch_output_producer_conflict(&self) -> DbResult<Option<OutputProducerConflict>>;
     /// Fetch a node by its directory and name
     fn fetch_node_by_dir_and_name(&self, dir: i64, name: &str) -> DbResult<Node>;
     /// Fetch a node by its directory and name (including delete-marked rows)
@@ -129,6 +137,22 @@ pub trait LibSqlQueries {
     where F: FnMut(i64) -> DbResult<()>;
 }
 impl LibSqlQueries for rusqlite::Connection {
+    fn fetch_output_producer_conflict(&self) -> DbResult<Option<OutputProducerConflict>> {
+        let conflict = self.fetch_output_producer_conflict_inner(|row| {
+            Ok(OutputProducerConflict {
+                output_name: row.get(0)?,
+                output_id: row.get(1)?,
+                existing_rule_id: row.get(2)?,
+                new_rule_id: row.get(3)?,
+            })
+        });
+        match conflict {
+            Ok(conflict) => Ok(Some(conflict)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn fetch_node_by_dir_and_name(&self, dir: i64, name: &str) -> DbResult<Node> {
         self.fetch_node_by_dir_and_name_inner(dir, name, |row| Ok(make_node(row)?))
             .map_err(Into::into)

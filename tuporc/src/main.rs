@@ -18,7 +18,7 @@ extern crate tupcompat;
 use std::borrow::Cow;
 use std::env::{current_dir, set_current_dir};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, IsTerminal};
 use std::io::BufWriter;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -64,34 +64,15 @@ impl TermProgress {
         self.pb_main.clone()
     }
 
-    pub fn make_progress_bar(&self, msg: &'static str) -> ProgressBar {
-        let pb = ProgressBar::new_spinner();
-        pb.enable_steady_tick(Duration::from_millis(120));
-        pb.set_style(
-            ProgressStyle::with_template("{spinner:.blue} [{elapsed_precise}] {msg}")
-                .unwrap()
-                .tick_strings(&["⢹", "⢺", "⢼", "⣸", "⣇", "⡧", "⡗", "⡏"]),
-        );
-        let pb = self.mb.add(pb);
-        pb.set_message(msg);
-        pb
-    }
-
     pub fn make_child_len_progress_bar(&self, msg: &'static str, len: u64) -> ProgressBar {
-        let pb = ProgressBar::new(len);
-        pb.set_style(
-            ProgressStyle::with_template(
-                "[{elapsed_precise}] [{bar:40.cyan/blue}] {pos:>4}/{len:4} {msg}",
-            )
-            .unwrap()
-            .progress_chars("#>-"),
-        );
-        let pb = self.mb.add(pb);
+        let pb = ProgressBar::hidden();
+        pb.set_length(len);
         pb.set_message(msg);
         pb
     }
 
     pub fn set_main_len(&self, len: u64, msg: &'static str) {
+        self.pb_main.reset();
         self.pb_main.set_length(len);
         self.pb_main.set_style(
             ProgressStyle::with_template(
@@ -150,16 +131,8 @@ impl TermProgress {
     }
 
     pub fn abandon(&self, pb: &ProgressBar, msg: impl Into<Cow<'static, str>>) {
-        {
-            pb.set_style(
-                ProgressStyle::with_template("{spinner:.red} {msg}")
-                    .unwrap()
-                    // For more spinners check out the cli-spinners project:
-                    // https://github.com/sindresorhus/cli-spinners/blob/master/spinners.json
-                    .tick_strings(&["+", "x"]),
-            );
-            pb.abandon_with_message(msg);
-        }
+        self.println(msg.into());
+        pb.finish_and_clear();
     }
     pub fn abandon_main(&self, msg: impl Into<Cow<'static, str>>) {
         self.abandon(&self.pb_main, msg);
@@ -171,8 +144,12 @@ impl TermProgress {
         self.pb_main.set_message(msg);
     }
 
-    pub fn set_main_message(&self, msg: impl Into<Cow<'static, str>>) {
-        self.pb_main.set_message(msg);
+    pub fn println(&self, msg: impl AsRef<str>) {
+        if io::stderr().is_terminal() {
+            self.pb_main.println(msg.as_ref());
+        } else {
+            println!("{}", msg.as_ref());
+        }
     }
 
     pub fn suspend(&self) {
@@ -545,7 +522,7 @@ fn scan_and_get_modified_tupfiles(
         scan::scan_root(root.as_path(), connection_pool.clone(), &term_progress)
             .wrap_err("Scan failed while preparing modified tupfiles list")?;
     }
-    term_progress.clear();
+    term_progress.finish_main("Finished scanning");
 
     let mut conn = connection_pool
         .get()
@@ -570,7 +547,7 @@ fn scan_and_get_all_tupfiles(
         scan::scan_root(root.as_path(), pool.clone(), &term_progress)
             .wrap_err("Scan failed while gathering all tupfiles")?;
     }
-    term_progress.clear();
+    term_progress.finish_main("Finished scanning");
     parse::gather_tupfiles(
         pool.get()
             .wrap_err("Failed to get database connection from pool")?,

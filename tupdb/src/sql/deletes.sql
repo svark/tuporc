@@ -111,6 +111,17 @@ WHERE srcid = :tup_id
 );
 -- <eos>
 
+-- name: mark_retired_rules_inner!
+-- Mark rules and tasks from a reparsed Tupfile that were not reinserted
+-- # Parameters
+-- param: tup_id : i64 - id of the reparsed Tupfile
+INSERT OR REPLACE INTO ChangeList (id, type, change)
+SELECT n.id, n.type, [:DeleteListChangeType:]
+FROM Node n
+WHERE n.srcid = :tup_id AND n.type IN (1, 10)
+  AND NOT EXISTS (SELECT 1 FROM PresentList p WHERE p.id = n.id);
+-- <eos>
+
 -- name: enrich_delete_list_for_missing_dirs_inner!
 -- Add all FILE_SYS nodes whose parent directory id does not exist to ChangeList (change=1)
 -- This captures orphans created when a directory row was deleted without cascading to children.
