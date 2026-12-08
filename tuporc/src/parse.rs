@@ -38,7 +38,7 @@ use tupparser::{
     EnvDescriptor, GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RuleDescriptor,
     RuleRefDescriptor, TaskDescriptor, TupPathDescriptor,
 };
-use tupparser::{ReadWriteBufferObjects, ResolvedRules, TupParser};
+use tupparser::{ParsedTupfile, ReadWriteBufferObjects, ResolvedRules, TupParser};
 use RowType::Group;
 
 pub fn cancel_flag() -> &'static Arc<AtomicBool> {
@@ -580,7 +580,7 @@ fn receive_resolved_statements(ctx: ResolveContext) -> Result<()> {
     while let Ok(to_resolve) = ctx.recv() {
         let tup_desc = to_resolve.get_cur_file_desc().clone();
         log::info!("resolving statements for tupfile {:?}", tup_desc);
-        let (resolved_rules, _) = parser
+        let parsed = parser
             .process_raw_statements(to_resolve)
             .wrap_err(format!(
                 "While processing statements for tupfile {}",
@@ -590,7 +590,7 @@ fn receive_resolved_statements(ctx: ResolveContext) -> Result<()> {
         ctx.progress(&tup_desc)?;
         collect_db_insertions(
             &conn_ref,
-            resolved_rules,
+            parsed,
             &rwbufs,
             ctx.get_sender(),
             ctx.get_poisoned(),
@@ -1320,23 +1320,24 @@ impl TupBuildGraphSnapshot {
 // subroutine to build graph snapshot to insert for a given set of resolved rules
 fn collect_db_insertions(
     conn_ref: &TupConnectionRef,
-    resolved_rules: ResolvedRules,
+    parsed: ParsedTupfile,
     rwbufs: &ReadWriteBufferObjects,
     insert_sender: &Sender<TupBuildGraphSnapshot>,
     poisoned: &Arc<AtomicBool>,
     send_error_reported: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let (envs_to_insert, mut nodes) = collect_nodes_to_insert(&rwbufs, &resolved_rules, poisoned)?;
+    let resolved_rules = &parsed.rules;
+    let (envs_to_insert, mut nodes) = collect_nodes_to_insert(&rwbufs, &parsed, poisoned)?;
 
     for node in nodes.iter_mut() {
         node.force_save_hash(conn_ref, rwbufs.get());
     }
     let mut link_collector = LinkCollector::new();
-    for tupfile_read in resolved_rules.get_tupfiles_read() {
+    for tupfile_read in parsed.get_tupfiles_read() {
         link_collector.add_tupfile_to_tupfile_link(tupfile_read, resolved_rules.get_tupid());
     }
-    collect_links_from_to_globs(&resolved_rules, &mut link_collector, poisoned);
-    add_links_from_to_rules_and_groups(&resolved_rules, &mut link_collector, poisoned);
+    collect_links_from_to_globs(resolved_rules, &mut link_collector, poisoned);
+    add_links_from_to_rules_and_groups(resolved_rules, &mut link_collector, poisoned);
     if poisoned.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -1535,13 +1536,13 @@ where
                         }
                         let path = tupfile_lua.get_name();
                         pb_ref.set_message(format!("Parsing :{}", path));
-                        let (resolved_rules, _) = parser_c
+                        let parsed = parser_c
                             .parse(path)
                             .context(format!("Parsing lua {}", path))?;
                         let conn_ref = conn.as_ref();
                         collect_db_insertions(
                             &conn_ref,
-                            resolved_rules,
+                            parsed,
                             &rwbufs,
                             &insert_sender,
                             &poisoned,
@@ -2343,9 +2344,10 @@ fn insert_nodes(
 
 fn collect_nodes_to_insert(
     read_write_buf: &ReadWriteBufferObjects,
-    resolved_rules: &ResolvedRules,
+    parsed: &ParsedTupfile,
     poisoned: &Arc<AtomicBool>,
 ) -> Result<(HashSet<EnvDescriptor>, Vec<NodeToInsert>)> {
+    let resolved_rules = &parsed.rules;
     let mut envs_to_insert = HashSet::new();
 
     // collect all unadded groups and add them in a single transaction.
@@ -2365,7 +2367,7 @@ fn collect_nodes_to_insert(
             }
         }
 
-        for tupfile in resolved_rules.get_tupfiles_read() {
+        for tupfile in parsed.get_tupfiles_read() {
             collector.add_tupfile(tupfile);
         }
         for rl in resolved_rules.get_resolved_links().iter() {
