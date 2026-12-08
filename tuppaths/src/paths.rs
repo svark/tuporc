@@ -2,7 +2,6 @@
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Formatter};
-use std::fs::FileType;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
@@ -291,8 +290,8 @@ pub enum SelOptions {
 
 impl SelOptions {
     /// Check if selection options allow DirEntries of given type
-    pub fn allows(&self, file_type: FileType) -> bool {
-        match file_type.is_dir() {
+    pub fn allows(&self, is_dir: bool) -> bool {
+        match is_dir {
             true => matches!(self, SelOptions::Dir | SelOptions::Either),
             false => matches!(self, SelOptions::File | SelOptions::Either),
         }
