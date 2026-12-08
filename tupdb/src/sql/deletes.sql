@@ -260,6 +260,6 @@ SELECT id, type, [:DeleteListChangeType:] from orphan_dirgens;
 -- Call this after the dependent rules have been added to the modify list or delete list
 DELETE
 FROM ChangeList
-where type not in (SELECT type_index FROM NodeType WHERE type = 'Rule' or type = 'Task' or type = 'TupF');
+where change = [:ModifyListChangeType:]
+  and type not in (SELECT type_index FROM NodeType WHERE type = 'Rule' or type = 'Task' or type = 'TupF');
 -- <eos>
-

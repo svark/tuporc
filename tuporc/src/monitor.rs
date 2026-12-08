@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::env::{current_dir, current_exe};
+use std::env::current_exe;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -393,11 +393,4 @@ fn apply_changes(
     }
     tx.commit()?;
     Ok(false)
-}
-
-pub(crate) fn is_monitor_running() -> bool {
-    current_dir()
-        .ok()
-        .and_then(|root| locked(&root.join(READY_LOCK)).ok())
-        .unwrap_or(false)
 }

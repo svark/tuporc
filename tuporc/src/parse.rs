@@ -900,10 +900,19 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     root: P,
     keep_going: bool,
 ) -> Result<()> {
-    connection
-        .get()?
-        .schedule_missing_outputs()
-        .context("Schedule missing generated outputs")?;
+    {
+        let mut conn = connection.get()?;
+        let tx = conn.transaction()?;
+        tx.schedule_missing_outputs()
+            .context("Schedule missing generated outputs")?;
+        tx.mark_rules_with_changed_groups()
+            .context("Mark group dependencies")?;
+        tx.mark_rules_with_changed_io()
+            .context("Mark rules with changed I/O")?;
+        tx.keep_only_rules_tasks_and_tupfs()
+            .context("Prune modify list")?;
+        tx.commit()?;
+    }
     if tupfiles.is_empty() {
         log::warn!("No Tupfiles to parse");
         return Ok(());
@@ -921,24 +930,8 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
         tx.commit()?;
         tupdb::db::create_temptables(&conn)?; // for PresentList, TupfileEntries
     }
-    //conn.prune_modified_list_basic()?;
     let db = DbPathSearcher::new(connection.clone(), root.as_ref());
     let parser = TupParser::try_new_from(root.as_ref(), db)?;
-    //let term_progress = term_progress.set_main_with_ticker("Parsing tupfiles");
-    {
-        let dbref = parser.get_searcher();
-        let conn = dbref.conn.get()?;
-        //conn.enrich_modify_list()?;
-        {
-            // mark rules that depend on groups whose input has changed.
-            conn.mark_rules_with_changed_groups().context("Mark group dependencies")?;
-
-            conn.mark_rules_with_changed_io()
-                .context("Mark rules with changed I/O")?;
-
-            conn.keep_only_rules_tasks_and_tupfs().context("Prune modify list")?;
-        }
-    }
     parse_and_add_rules_to_db(
         parser,
         tupfiles.as_slice(),

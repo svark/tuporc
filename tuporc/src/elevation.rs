@@ -42,6 +42,7 @@ mod daemon;
 pub(crate) use daemon::{manage_daemon, trace_daemon, DaemonAction};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const TRACE_DRAIN_TIMEOUT_MS: u32 = 60_000;
 const START_TRACE: u8 = 1;
 const STOP_TRACE: u8 = 2;
 const DAEMON_STATUS: u8 = 3;
@@ -110,14 +111,16 @@ impl TraceSession {
         if let Some(mut control) = self.control.take() {
             let stop = control.write_all(&[STOP_TRACE]);
             drop(control);
-            let read = self
-                .reader
-                .take()
-                .unwrap()
-                .join()
-                .map_err(|_| eyre!("ETW pipe reader panicked"))?;
-            read?;
             stop.wrap_err("Could not stop the ETW helper")?;
+            let reader = self.reader.take().unwrap();
+            let handle = HANDLE(reader.as_raw_handle() as isize);
+            // The trace can fail to drain even after the compiler processes exit.
+            match unsafe { WaitForSingleObject(handle, TRACE_DRAIN_TIMEOUT_MS) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => bail!("Timed out after 60 seconds draining the ETW file I/O trace"),
+                _ => return Err(WinError::from_win32()).wrap_err("Could not wait for the ETW pipe reader"),
+            }
+            reader.join().map_err(|_| eyre!("ETW pipe reader panicked"))??;
         }
         Ok(())
     }

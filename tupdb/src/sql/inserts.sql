@@ -77,12 +77,29 @@ from NormalLink nl
 WHERE nl.to_type IN (SELECT type_index from NodeType where type = 'Rule' or type = 'Task') -- rule or task
   and nl.is_sticky = 1;
 
-INSERT or ignore into ChangeList
-SELECT nl.to_id, nl.to_type, [:ModifyListChangeType:] -- ModifyList non-sticky links trigger only a modify on target rule
-from NormalLink nl
-         JOIN ModifyList cl on cl.id = nl.from_id
-WHERE nl.to_type IN (SELECT type_index FROM NodeType WHERE type = 'Rule' or type = 'Task') -- rule or task type
-  and nl.is_sticky = 0;
+-- Follow outputs of dirty rules so a compile and its consumers run in the same build.
+WITH RECURSIVE affected(id, type) AS (
+    SELECT id, type
+    FROM ModifyList
+    WHERE type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task'))
+    UNION
+    SELECT link.to_id, link.to_type
+    FROM NormalLink link
+    JOIN ModifyList input ON input.id = link.from_id
+    WHERE link.is_sticky = 0
+      AND link.to_type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task'))
+      AND NOT EXISTS (SELECT 1 FROM DeleteList WHERE id = link.to_id)
+    UNION
+    SELECT link.to_id, link.to_type
+    FROM affected
+    JOIN NormalLink link ON link.from_id = affected.id
+    WHERE link.to_type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task', 'GenF', 'DirGen', 'Group'))
+      AND NOT EXISTS (SELECT 1 FROM DeleteList WHERE id = link.to_id)
+)
+INSERT OR IGNORE INTO ChangeList (id, type, change)
+SELECT id, type, [:ModifyListChangeType:]
+FROM affected
+WHERE type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task'));
 -- COMMIT ;
 -- <eos>
 

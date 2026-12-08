@@ -127,6 +127,10 @@ pub trait LibSqlQueries {
     where
         F: FnMut(i32, i32) -> DbResult<()>;
 
+    fn for_each_link_with_origin<F>(&self, f: F) -> DbResult<()>
+    where
+        F: FnMut(i32, i32, bool) -> DbResult<()>;
+
     fn fetch_flags(&self, rule_id: i64) -> DbResult<String>;
 
     fn fetch_monitored_files(&self, gen_id: i64) -> DbResult<Vec<(String, bool)>>;
@@ -491,23 +495,12 @@ impl LibSqlQueries for rusqlite::Connection {
     }
 
     fn fetch_io(&self, proc_id: i32) -> DbResult<Vec<(String, u8)>> {
-        let mut lgen = 0;
-        let mut vs = Vec::new();
-        self.fetch_io_entries(proc_id as _, |r| {
-            let s: String = r.get(0)?;
-            let gen: u32 = r.get(1)?;
-            let ty: u8 = r.get(2)?;
-            if lgen != gen {
-                //  keep only the latest generation's io
-                vs.clear();
-            }
-            if !s.is_empty() {
-                vs.push((s, ty));
-            }
-            lgen = gen;
+        let mut events = Vec::new();
+        self.fetch_io_entries(proc_id, |row| {
+            events.push((row.get(0)?, row.get(1)?));
             Ok(())
         })?;
-        Ok(vs)
+        Ok(events)
     }
 
     fn fetch_node_id_by_dir_and_name(&self, dir: i64, name: &str) -> DbResult<i64> {
@@ -573,10 +566,18 @@ impl LibSqlQueries for rusqlite::Connection {
     where
         F: FnMut(i32, i32) -> DbResult<()>,
     {
+        self.for_each_link_with_origin(|from, to, _| f(from, to))
+    }
+
+    fn for_each_link_with_origin<F>(&self, mut f: F) -> DbResult<()>
+    where
+        F: FnMut(i32, i32, bool) -> DbResult<()>,
+    {
         self.for_each_link_inner(|row| {
             let from: i32 = row.get(0)?;
             let to: i32 = row.get(1)?;
-            f(from, to).map_err(internal_sqlite_error)?;
+            let observed: bool = row.get(2)?;
+            f(from, to, observed).map_err(internal_sqlite_error)?;
             Ok(())
         })?;
         Ok(())

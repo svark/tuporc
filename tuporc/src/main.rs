@@ -383,7 +383,6 @@ fn main() -> Result<()> {
                     .wrap_err("Parse action: could not establish connection to .tup/db")?;
                 let tupfiles = {
                     let term_progress = TermProgress::new("Scanning ");
-                    let skip_scan = skip_scan || monitor::is_monitor_running();
                     let tupfiles = scan_and_get_modified_tupfiles(
                         &root,
                         pool.clone(),
@@ -425,36 +424,41 @@ fn main() -> Result<()> {
                         tx.set_run_status("update", "in_progress", now)?;
                         tx.commit()?;
                     }
-                    let skip_scan = monitor::is_monitor_running() || skip_scan;
-                    let tupfiles = scan_and_get_modified_tupfiles(
-                        &root,
-                        connection_pool.clone(),
-                        &term_progress,
-                        skip_scan,
-                        &target,
-                    )?;
-                    parse_tupfiles_in_db(connection_pool, tupfiles, root.as_path(), keep_going)?;
-                    let term_progress = TermProgress::new("Executing ");
-                    let exec_options = execute::ExecOptions {
-                        keep_going,
-                        verbose: args.verbose,
-                        num_jobs,
-                        term_progress: term_progress.clone(),
-                        timeout: Duration::from_secs(timeout)
-                    };
-                    let connection_pool = start_tup_connection(db_pool_size)?;
-                    execute::execute_targets(&connection_pool, &target, root, &exec_options)?;
-                    // Mark run success
-                    {
-                        let mut conn = connection_pool.get()?;
-                        let tx = conn.transaction()?;
-                        let now = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs() as i64;
-                        tx.set_run_status("update", "success", now)?;
-                        tx.commit()?;
+                    let result = (|| -> Result<()> {
+                        let tupfiles = scan_and_get_modified_tupfiles(
+                            &root,
+                            connection_pool.clone(),
+                            &term_progress,
+                            skip_scan,
+                            &target,
+                        )?;
+                        parse_tupfiles_in_db(connection_pool.clone(), tupfiles, &root, keep_going)?;
+                        let exec_options = execute::ExecOptions {
+                            keep_going,
+                            verbose: args.verbose,
+                            num_jobs,
+                            term_progress: TermProgress::new("Executing "),
+                            timeout: Duration::from_secs(timeout),
+                        };
+                        execute::execute_targets(&connection_pool, &target, root, &exec_options)
+                    })();
+
+                    let status = if result.is_ok() { "success" } else { "failed" };
+                    let now = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    let status_result = connection_pool
+                        .get()
+                        .map_err(eyre::Report::from)
+                        .and_then(|conn| conn.set_run_status("update", status, now).map_err(Into::into));
+                    if let Err(error) = result {
+                        if let Err(status_error) = status_result {
+                            log::warn!("Could not record build failure: {status_error}");
+                        }
+                        return Err(error);
                     }
+                    status_result?;
                 }
 
                 // receive events from subprocesses.
@@ -563,7 +567,6 @@ fn scan_and_get_modified_tupfiles(
     skip_scan: bool,
     targets: &Vec<String>,
 ) -> Result<Vec<Node>> {
-    // if the monitor is running avoid scanning
     if !skip_scan {
         scan::scan_root(root.as_path(), connection_pool.clone(), &term_progress)
             .wrap_err("Scan failed while preparing modified tupfiles list")?;
@@ -588,7 +591,6 @@ fn scan_and_get_all_tupfiles(
     let _scan_lock = lock_for_build(root)?;
     // Apply an exclusive lock
 
-    // if the monitor is running avoid scanning
     if !skip_scan {
         scan::scan_root(root.as_path(), pool.clone(), &term_progress)
             .wrap_err("Scan failed while gathering all tupfiles")?;

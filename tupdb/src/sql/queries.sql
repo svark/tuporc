@@ -271,13 +271,14 @@ WHERE pid = :pid AND typ = :typ
   AND gen = (SELECT MAX(gen) FROM DynIO WHERE pid = :pid);
 -- <eos>
 
--- name: fetch_io_entries?
--- Fetch the io entries
+-- name: fetch_io_entries&
+-- Fetch every I/O event from the latest process generation
 -- # Parameters
 -- param: pid : i32 - process id
-SELECT path, gen, typ
-from DynIO
-where pid = :pid;
+SELECT path, typ
+FROM DynIO
+WHERE pid = :pid AND gen = (SELECT MAX(gen) FROM DynIO WHERE pid = :pid)
+  AND path <> '';
 -- <eos>
 
 -- name: fetch_env_value?
@@ -380,9 +381,9 @@ LIMIT 1;
 -- <eos>
 
 -- name: for_each_link_inner&
--- Fetch the links
-SELECT from_id, to_id
-from LiveNormalLink;
+-- Fetch links and distinguish inputs observed during execution from declared edges.
+SELECT from_id, to_id, CASE WHEN srcid IS NULL AND is_sticky = 0 AND to_type IN (1, 10) THEN 1 ELSE 0 END AS observed
+FROM LiveNormalLink;
 -- <eos>
 
 -- name: fetch_maybe_changed_globs_inner&

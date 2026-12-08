@@ -232,31 +232,52 @@ fn prepare_for_execution(
     let mut unique_node_ids = HashMap::new();
     term_progress.clear();
     term_progress.set_message("Preparing for execution");
-    let conn = connection_pool.get()?;
+    let mut conn = connection_pool.get()?;
     let pbar = term_progress.get_main();
+    let mut observed_edges = Vec::new();
+    let mut cyclic_edges = Vec::new();
     {
-        let add_edge = |x, y| -> std::result::Result<(), AnyError> {
-            let node1 = unique_node_ids
-                .entry(x)
-                .or_insert_with(|| dag.add_node())
-                .clone();
-            let node2 = unique_node_ids
-                .entry(y)
-                .or_insert_with(|| dag.add_node())
-                .clone();
-            dag.add_dependency(node1, node2).map_err(|_| {
+        let mut add_edge = |x, y, observed| -> std::result::Result<(), AnyError> {
+            let from = *unique_node_ids.entry(x).or_insert_with(|| dag.add_node());
+            let to = *unique_node_ids.entry(y).or_insert_with(|| dag.add_node());
+            if dag.add_dependency(from, to).is_err() {
+                if observed {
+                    cyclic_edges.push((x, y));
+                    return Ok(());
+                }
                 term_progress.abandon(&pbar, "Cyclic dependency detected!");
-                let bimap = BiHashMap::<i32, incremental_topo::Node>::from_iter(
-                    unique_node_ids.iter().map(|(x, n)| (*x, n.clone())),
-                );
-                let err = print_cycle_on_failure(&dag, node1, node2, bimap);
-                AnyError::from(err)
-            })?;
+                let bimap = BiHashMap::from_iter(unique_node_ids.iter().map(|(&id, &node)| (id, node)));
+                return Err(AnyError::from(print_cycle_on_failure(&dag, from, to, bimap)));
+            }
             term_progress.progress(&pbar);
             Ok(())
         };
 
-        conn.for_each_link(add_edge)?
+        conn.for_each_link_with_origin(|from, to, observed| {
+            if observed {
+                observed_edges.push((from, to));
+                Ok(())
+            } else {
+                add_edge(from, to, false)
+            }
+        })?;
+        for (from, to) in observed_edges {
+            add_edge(from, to, true)?;
+        }
+    }
+    if !cyclic_edges.is_empty() {
+        let tx = conn.transaction()?;
+        for (from, to) in &cyclic_edges {
+            tx.execute(
+                "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2
+                 AND srcid IS NULL AND is_sticky = 0 AND to_type IN (1, 10)",
+                (from, to),
+            )?;
+        }
+        tx.commit()?;
+        for (from, to) in cyclic_edges {
+            log::warn!("Discarded observed input {from} -> {to} because it would create a dependency cycle");
+        }
     }
     Ok((
         dag,
@@ -442,14 +463,17 @@ impl ProcReceivers {
             debug!("no more trace events expected");
             end = true;
         }) {
-            let process_id = evt_header.get_process_id();
-            let event_type = evt_header.get_event_type();
-            if event_type == EventType::ProcessDeletion as _ {
-                deleted_child_procs.insert(process_id);
+            let batch = std::iter::once(evt_header).chain(r.try_iter().take(511));
+            let tx = io_conn.conn.unchecked_transaction()
+                .wrap_err("Could not start an I/O trace batch")?;
+            for event in batch {
+                if event.get_event_type() == EventType::ProcessDeletion {
+                    deleted_child_procs.insert(event.get_process_id());
+                }
+                io_conn.insert_trace(root, &event)
+                    .wrap_err("Could not record file I/O")?;
             }
-            io_conn
-                .insert_trace(root, &evt_header)
-                .expect("Failed to insert trace");
+            tx.commit().wrap_err("Could not commit the I/O trace batch")?;
         }
         Ok(end)
     }
@@ -508,7 +532,10 @@ impl ProcReceivers {
                 sel,
             );
 
-            while let Ok(operation) = sel.try_select() {
+            for _ in 0..32 {
+                let Ok(operation) = sel.try_select() else {
+                    break;
+                };
                 match operation.index() {
                     i if i == index_child_ids => {
                         self.end_completed_child_ids =
@@ -1098,11 +1125,6 @@ impl<'a> ProcessIOChecker<'a> {
         })?;
         Ok(nodes)
     }
-    fn fetch_srcid(&mut self, rule_id: i32) -> Result<i64> {
-        let srcid = self.conn.fetch_node_srcid(rule_id as _)?;
-        Ok(srcid)
-    }
-
     fn fetch_outputs(&mut self, rule_id: i32) -> Result<Vec<Node>> {
         //let fetch_outputs = self.fetch_rule_outputs(rule_id)?;
         let mut nodes = Vec::new();
@@ -1118,26 +1140,32 @@ impl<'a> ProcessIOChecker<'a> {
         Ok(flags)
     }
 
-    fn fetch_dirid<P: AsRef<Path>>(&mut self, node_path: P) -> Result<i64> {
-        let dirid = self.conn.fetch_dirid_by_path(node_path)?;
-        Ok(dirid)
-    }
-    fn fetch_node_id(&mut self, node_name: &str, dirid: i64) -> Result<i64> {
-        let nodeid = self.conn.fetch_node_id_by_dir_and_name(dirid, node_name)?;
-        Ok(nodeid)
-    }
-
     fn mark_rule_succeeded(&mut self, rule_id: i64) -> Result<()> {
         self.conn.mark_rule_succeeded(rule_id)?;
         Ok(())
     }
 
-    fn insert_link(&mut self, from_id: i64, to_id: i64, tup_id: i64, is_output: bool) -> Result<()> {
+    fn record_observed_input(&self, rule: &Node, path: &str, event_type: u8) -> Result<()> {
+        let input = match self.conn.fetch_node_by_path(path) {
+            Ok(node) => node,
+            Err(error) if error.is_query_returned_no_rows() => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        // Opening another rule's output can be a probe without reading it.
+        if !input.is_file()
+            || (input.get_type().is_generated() && event_type != EventType::Read as u8)
+        {
+            return Ok(());
+        }
+        // Keep declared edges, and leave observed edges outside Tupfile reparse cleanup.
         self.conn
-            .insert_link(from_id, to_id, is_output.into(), tup_id, RowType::Rule)?;
+            .prepare_cached(
+                "INSERT OR IGNORE INTO NormalLink (from_id, to_id, is_sticky, to_type)
+                 VALUES (?1, ?2, 0, ?3)",
+            )?
+            .execute((input.get_id(), rule.get_id(), *rule.get_type() as u8))?;
         Ok(())
     }
-
 }
 
 impl<'b> IoConn<'b> {
@@ -1147,15 +1175,14 @@ impl<'b> IoConn<'b> {
     }
 
     fn fetch_io(&mut self, child_id: u32) -> Result<Option<Vec<(String, u8)>>> {
-        match self.conn.fetch_io(child_id as _) {
-            Err(error) if error.is_query_returned_no_rows() => Ok(None),
-            result => result
-                .map(Some)
-                .wrap_err_with(|| format!("Could not read the I/O trace for process {child_id}")),
-        }
+        let events = self
+            .conn
+            .fetch_io(child_id as _)
+            .wrap_err_with(|| format!("Could not read the I/O trace for process {child_id}"))?;
+        Ok((!events.is_empty()).then_some(events))
     }
 
-    fn insert_trace(&mut self, root: &Path, evt_header: &EventHeader) -> Result<()> {
+    fn insert_trace(&self, root: &Path, evt_header: &EventHeader) -> Result<()> {
         let file_path = evt_header.get_file_path();
         let process_id = evt_header.get_process_id();
         let process_gen = evt_header.get_process_gen();
@@ -1164,7 +1191,7 @@ impl<'b> IoConn<'b> {
         let child_cnt = evt_header.get_child_cnt() as i32;
         match event_type {
             EventType::ProcessCreation | EventType::ProcessDeletion => {
-                if process_id == 0 || file_path.as_str().trim().is_empty() {
+                if process_id == 0 {
                     return Ok(());
                 }
                 self.conn.insert_trace(
@@ -1233,6 +1260,7 @@ fn listen_to_processes(
     let mut io_conn = IoConn::new(&mut io_conn)?;
     let mut waiting_for_trace = Vec::new();
     let mut children = std::collections::BTreeSet::new();
+    let mut draining_trace = false;
     loop {
         proc_receivers.process_sel(
             &mut process_checker,
@@ -1244,11 +1272,25 @@ fn listen_to_processes(
             &poisoned,
         )?;
         thread::sleep(std::time::Duration::from_nanos(100));
+        if proc_receivers.should_stop_trace() && !draining_trace {
+            term_progress.println("Commands finished. Draining the file I/O trace...");
+            term_progress.set_message("Draining file I/O");
+            draining_trace = true;
+        }
+        if draining_trace && !proc_receivers.end_trace {
+            term_progress.set_message(format!(
+                "Draining file I/O ({} events queued)",
+                proc_receivers.trace_receiver.len()
+            ));
+        }
         if poisoned.should_stop() || proc_receivers.should_stop_trace() || proc_receivers.end_trace {
             tracker.try_stop()?;
         }
         // Process exit can arrive before buffered file events.
         if proc_receivers.end_trace {
+            if draining_trace {
+                term_progress.set_message("Verifying rule file I/O");
+            }
             rules_to_verify.to_verify.append(&mut waiting_for_trace);
         }
         if !rules_to_verify.is_empty() {
@@ -1305,24 +1347,41 @@ fn verify_node_io(
     process_checker: &mut ProcessIOChecker,
     trace_drained: bool,
 ) -> Result<bool> {
-    let io_vec = io_conn.fetch_io(ch_id)?;
-    if io_vec.is_none() && !trace_drained {
+    // A write or process exit can arrive before the buffered header reads.
+    if !trace_drained {
         return Ok(false);
     }
+    let io_vec = io_conn.fetch_io(ch_id)?;
     let node_id = node.get_id();
     let outs = process_checker
         .fetch_outputs(node_id as _)
         .wrap_err("Could not load declared outputs")?;
     let Some(io_vec) = io_vec else {
+        let saw_process: bool = io_conn.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM DynIO WHERE pid = ?1 AND typ IN (?2, ?3))",
+            (ch_id, EventType::ProcessCreation as u8, EventType::ProcessDeletion as u8),
+            |row| row.get(0),
+        ).wrap_err("Could not look up process lifetime in the I/O trace")?;
+        let coverage = if saw_process {
+            "The trace saw the process lifetime but captured no workspace file operations."
+        } else {
+            "The trace also contains no process start or exit event for this PID."
+        };
         let mut message = format!(
-            "No workspace file I/O was recorded for process {ch_id} after the trace was drained. \
-             The trace may have missed events, or the command may have accessed only files outside the workspace."
+            "No workspace file I/O was recorded for process {ch_id} after the trace was drained. {coverage}"
         );
         if !outs.is_empty() {
             message.push_str("\nDeclared outputs:");
             for output in outs {
                 message.push_str("\n  ");
                 message.push_str(output.get_name());
+                let state = match std::fs::metadata(output.get_name()).map(|metadata| metadata.is_file()) {
+                    Ok(true) => " (exists on disk)",
+                    Ok(false) => " (not a file on disk)",
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound => " (missing on disk)",
+                    Err(_) => "",
+                };
+                message.push_str(state);
             }
         }
         return Err(eyre!(message));
@@ -1336,12 +1395,6 @@ fn verify_node_io(
     } else {
         Vec::new()
     };
-    if !trace_drained && !unwritten_outputs.is_empty() {
-        return Ok(false);
-    }
-    let tup_id = process_checker
-        .fetch_srcid(node_id as _)
-        .wrap_err("Could not look up the rule's source Tupfile ID")?;
     let inps = process_checker
         .fetch_inputs(node_id as _)
         .wrap_err("Could not load declared inputs")?;
@@ -1357,7 +1410,7 @@ fn verify_node_io(
             if input_matches_declared(&inps, &outs, file_node) {
                 continue;
             }
-            link_file_to_node(node_id, tup_id, process_checker, file_node)
+            process_checker.record_observed_input(node, file_node, *ty)
                 .wrap_err_with(|| format!("Could not record the observed input {file_node}"))?;
         } else if *ty == EventType::Write as u8 {
             // Tasks do not declare outputs. Any observed write from a Task is ignored
@@ -1405,7 +1458,9 @@ fn same_workspace_path(left: &str, right: &str) -> bool {
 
 fn declared_matches_input(io_vec: &Vec<(String, u8)>, name: &str) -> bool {
     for (node, ty) in io_vec.iter() {
-        if ty == &(EventType::Read as u8) || ty == &(EventType::Open as u8) && node == name {
+        if (*ty == EventType::Read as u8 || *ty == EventType::Open as u8)
+            && same_workspace_path(node, name)
+        {
             return true;
         }
     }
@@ -1428,26 +1483,6 @@ fn output_matches_declared(outs: &Vec<Node>, file_node_name: &String) -> bool {
     false
 }
 
-fn link_file_to_node(
-    rule_id: i64,
-    tup_id: i64,
-    process_checker: &mut ProcessIOChecker,
-    file_node: &str,
-) -> Result<()> {
-    if let Ok(dirid) = process_checker.fetch_dirid(file_node) {
-        let p = Path::new(file_node);
-        if let Some(name) = p.file_name() {
-            if let Ok(from_id) =
-                process_checker.fetch_node_id(name.to_string_lossy().as_ref(), dirid)
-            {
-                process_checker.insert_link(from_id, rule_id, tup_id, false)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-
 fn input_matches_declared(inps: &Vec<Node>, outs: &Vec<Node>, file_node: &String) -> bool {
     for inp in inps.iter().chain(outs.iter()) {
         if *inp.get_type() == RowType::Dir
@@ -1457,7 +1492,7 @@ fn input_matches_declared(inps: &Vec<Node>, outs: &Vec<Node>, file_node: &String
         {
             continue;
         }
-        if inp.get_name() == file_node {
+        if same_workspace_path(inp.get_name(), file_node) {
             return true;
         }
     }
@@ -1552,7 +1587,65 @@ mod execution_progress_tests {
     }
 
     #[test]
-    fn missing_rule_trace_is_retried_after_drain() {
+    fn cyclic_observations_are_discarded_but_declared_cycles_fail() {
+        let pool = TupConnectionPool::new(":memory:", 1);
+        pool.get().unwrap().execute_batch(
+            "CREATE TABLE NormalLink (
+                from_id INTEGER, to_id INTEGER, is_sticky INTEGER, to_type INTEGER, srcid INTEGER
+             );
+             CREATE VIEW LiveNormalLink AS SELECT * FROM NormalLink;
+             INSERT INTO NormalLink VALUES (1, 2, 1, 4, 99), (3, 4, 1, 4, 99),
+                                           (2, 3, 0, 1, 99), (4, 1, 0, 1, NULL),
+                                           (5, 3, 0, 1, NULL);",
+        ).unwrap();
+
+        let progress = TermProgress::new("test");
+        let (graph, ids) = prepare_for_execution(pool.clone(), &progress).unwrap();
+        assert!(graph.contains_transitive_dependency(ids.get_by_left(&1).unwrap(), ids.get_by_left(&4).unwrap()));
+        assert!(graph.contains_dependency(ids.get_by_left(&5).unwrap(), ids.get_by_left(&3).unwrap()));
+        let conn = pool.get().unwrap();
+        let stale_exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=4 AND to_id=1)",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(!stale_exists);
+        conn.execute("INSERT INTO NormalLink VALUES (4, 1, 0, 1, 99)", []).unwrap();
+        drop(conn);
+
+        let error = prepare_for_execution(pool, &progress).unwrap_err();
+        assert!(error.to_string().contains("would form a cycle"));
+    }
+
+    #[test]
+    fn trace_ingest_commits_a_bounded_batch() {
+        let pool = TupConnectionPool::new(":memory:", 1);
+        let mut trace_db = pool.get().unwrap();
+        trace_db.execute_batch(
+            "CREATE TABLE DynIO (path TEXT, pid INTEGER, gen INTEGER, typ INTEGER, childcnt INTEGER);",
+        ).unwrap();
+        let mut io = IoConn::new(&mut trace_db).unwrap();
+        let (sender, receiver) = crossbeam::channel::unbounded();
+        let proc = ProcReceivers::new(crossbeam::channel::never(), receiver, crossbeam::channel::never());
+        let root = std::env::temp_dir();
+        let path = root.join("sample.h").to_string_lossy().into_owned();
+        let id = 1234_i64 << 32;
+        for _ in 0..600 {
+            sender.send(EventHeader::new(id, id, EventType::Read, path.clone(), 0)).unwrap();
+        }
+        let mut deleted = std::collections::BTreeSet::new();
+        for (stored, pending) in [(512, 88), (600, 0)] {
+            let mut select = Select::new();
+            select.recv(&proc.trace_receiver);
+            assert!(!proc.handle_trace(select.select(), &root, &mut deleted, &mut io).unwrap());
+            assert_eq!(io.conn.fetch_io(1234).unwrap().len(), stored);
+            assert_eq!(proc.trace_receiver.len(), pending);
+            assert!(io.conn.is_autocommit());
+        }
+    }
+
+    #[test]
+    fn rule_trace_records_late_header_read_after_drain() {
         let pool = TupConnectionPool::new(":memory:", 2);
         let mut trace_db = pool.get().unwrap();
         trace_db
@@ -1561,16 +1654,22 @@ mod execution_progress_tests {
         let mut rule_db = pool.get().unwrap();
         let gen_file = RowType::GenF as u8;
         let rule_type = RowType::Rule as u8;
+        let file_type = RowType::File as u8;
         rule_db
             .execute_batch(&format!(
                 "CREATE TABLE LiveNode (id INTEGER, dir INTEGER, type INTEGER, name TEXT, mtime_ns INTEGER, srcid INTEGER, flags TEXT);
                  CREATE TABLE DirPathBuf (id INTEGER, name TEXT);
                  CREATE TABLE NodeType (type_index INTEGER, type TEXT, class TEXT);
                  CREATE TABLE LiveNormalLink (from_id INTEGER, to_id INTEGER);
+                 CREATE TABLE NormalLink (from_id INTEGER, to_id INTEGER, is_sticky INTEGER, to_type INTEGER, srcid INTEGER, UNIQUE(from_id, to_id));
+                 CREATE TABLE LinkPresentList (from_id INTEGER, to_id INTEGER, srcid INTEGER);
+                 INSERT INTO NodeType VALUES ({file_type}, 'File', 'FILE_SYS');
                  INSERT INTO NodeType VALUES ({gen_file}, 'GenF', 'FILE_SYS');
                  INSERT INTO DirPathBuf VALUES (1, './lib');
                  INSERT INTO LiveNode VALUES (42, 1, {rule_type}, 'link', 0, 1, '');
-                 INSERT INTO LiveNode VALUES (43, 1, {gen_file}, 'sample.lib', 0, 42, '');"
+                 INSERT INTO LiveNode VALUES (43, 1, {gen_file}, 'sample.lib', 0, 42, '');
+                 INSERT INTO LiveNode VALUES (44, 1, {file_type}, 'sample.h', 0, NULL, '');
+                 INSERT INTO LiveNode VALUES (45, 1, {gen_file}, 'other.lib', 0, 99, '');"
             ))
             .unwrap();
         let rule = Node::new_rule(42, 1, "link".into(), "Link library".into(), String::new(), 1);
@@ -1585,6 +1684,15 @@ mod execution_progress_tests {
         assert!(error.contains("No workspace file I/O was recorded for process 1234"));
         assert!(error.contains("after the trace was drained"));
         assert!(error.contains("Declared outputs:\n  ./lib/sample.lib"));
+        assert!(error.contains("no process start or exit event"));
+
+        io_conn.conn.execute(
+            "INSERT INTO DynIO VALUES ('', 1234, 0, ?)",
+            [EventType::ProcessCreation as u8],
+        ).unwrap();
+        let error = verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, true)
+            .unwrap_err().to_string();
+        assert!(error.contains("saw the process lifetime"));
 
         io_conn
             .conn
@@ -1593,7 +1701,43 @@ mod execution_progress_tests {
                 [EventType::Write as u8],
             )
             .unwrap();
+        assert!(!verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, false).unwrap());
+        #[cfg(windows)]
+        let header = r"lib\sample.h";
+        #[cfg(not(windows))]
+        let header = "lib/sample.h";
+        io_conn
+            .conn
+            .execute(
+                "INSERT INTO DynIO VALUES (?, 1234, 0, ?)",
+                (header, EventType::Read as u8),
+            )
+            .unwrap();
         assert!(verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, true).unwrap());
+        checker.record_observed_input(&rule, "./lib/other.lib", EventType::Open as u8).unwrap();
+        let generated_link: bool = checker.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(!generated_link);
+        checker.conn.delete_links_not_in_present_list(1).unwrap();
+        let dependency = checker
+            .conn
+            .query_row(
+                "SELECT from_id, to_id, srcid FROM NormalLink",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?)),
+            )
+            .unwrap();
+        assert_eq!(dependency, (44, 42, None));
+        checker.record_observed_input(&rule, "./lib/other.lib", EventType::Read as u8).unwrap();
+        let generated_link: bool = checker.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(generated_link);
     }
 
     #[test]

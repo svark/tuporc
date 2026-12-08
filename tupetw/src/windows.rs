@@ -15,9 +15,26 @@ use std::path::PathBuf;
 struct FileIoPaths {
     names: HashMap<u64, PathBuf>,
     opened: HashMap<u64, PathBuf>,
+    open_paths: HashMap<String, PathBuf>,
 }
 
 impl FileIoPaths {
+    fn remember_open(&mut self, file_object: u64, name: String) -> Option<PathBuf> {
+        let path = match self.open_paths.get(&name) {
+            Some(path) => path.clone(),
+            None => {
+                let Some(path) = workspace_comparable_path(PathBuf::from(&name)) else {
+                    self.opened.remove(&file_object);
+                    return None;
+                };
+                self.open_paths.insert(name, path.clone());
+                path
+            }
+        };
+        self.opened.insert(file_object, path.clone());
+        Some(path)
+    }
+
     fn resolve(&mut self, file_object: u64, file_key: Option<u64>) -> Option<&std::path::Path> {
         if let Some(path) = file_key.and_then(|key| self.names.get_mut(&key)) {
             if path.to_string_lossy().starts_with(r"\Device\") {
@@ -274,13 +291,9 @@ impl DynDepTracker {
                     let Ok(path) = parser.try_parse::<String>("OpenPath") else {
                         return;
                     };
-                    let Some(path) = workspace_comparable_path(PathBuf::from(path))
-                        .filter(|path| path.is_file())
-                    else {
-                        file_paths.opened.remove(&file_object);
+                    let Some(path) = file_paths.remember_open(file_object, path) else {
                         return;
                     };
-                    file_paths.opened.insert(file_object, path.clone());
                     (EventType::Open, path)
                 } else {
                     let kind = match opcode {
@@ -333,7 +346,13 @@ impl DynDepTracker {
         if self.process_provider.is_none() || self.file_init_io_provider.is_none() {
             return Err(TraceError::AlreadyRunning);
         }
+        // Process and file events arrive in bursts during parallel builds.
         let b = builder
+            .set_trace_properties(TraceProperties {
+                buffer_size: 64,
+                max_buffer: 256,
+                ..TraceProperties::default()
+            })
             .enable(self.process_provider.take().unwrap())
             .enable(self.file_init_io_provider.take().unwrap());
         let o = b.start();
