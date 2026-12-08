@@ -18,9 +18,10 @@ use tupparser::buffers::{BufferObjects, PathBuffers};
 
 use crate::parse::{cancel_flag, insert_path, remove_path_tx, CrossRefMaps};
 use crate::scan::{build_ignore, scan_root};
-use crate::{TermProgress, BUILD_LOCK_PATH};
+use crate::TermProgress;
 
 const MONITOR_LOCK: &str = ".tup/mon_lock";
+const WORKSPACE_LOCK: &str = ".tup/workspace_lock";
 const READY_LOCK: &str = ".tup/mon_ready";
 const CONTROL_LOCK: &str = ".tup/mon_control";
 const MONITOR_LOG: &str = ".tup/monitor.log";
@@ -63,6 +64,10 @@ fn open_lock(root: &Path, name: &str) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(root.join(name))
+}
+
+pub(crate) fn open_workspace_lock(root: &Path) -> io::Result<File> {
+    open_lock(root, WORKSPACE_LOCK)
 }
 
 fn acquire(file: &File) -> io::Result<bool> {
@@ -213,7 +218,7 @@ fn run(root: &Path, pool_size: u32) -> Result<()> {
         bail!("A monitor already owns this workspace");
     }
 
-    let build_lock = open_lock(root, BUILD_LOCK_PATH)?;
+    let workspace_lock = open_workspace_lock(root)?;
     let pool = start_tup_connection(pool_size)?;
     let mut conn = pool.get()?;
     let mut ignore = build_ignore(root)?;
@@ -226,7 +231,7 @@ fn run(root: &Path, pool_size: u32) -> Result<()> {
     )?;
     watcher.watch(root, RecursiveMode::Recursive)?;
 
-    while !acquire(&build_lock)? {
+    while !acquire(&workspace_lock)? {
         if should_stop(&conn)? {
             return Ok(());
         }
@@ -242,7 +247,7 @@ fn run(root: &Path, pool_size: u32) -> Result<()> {
     create_dirpathbuf_temptable(&mut conn)?;
     let ready = open_lock(root, READY_LOCK)?;
     ready.lock()?;
-    build_lock.unlock()?;
+    workspace_lock.unlock()?;
     println!("Monitoring {}", root.display());
 
     let buffer = BufferObjects::new(root.to_path_buf());
@@ -271,7 +276,7 @@ fn run(root: &Path, pool_size: u32) -> Result<()> {
         if pending.is_empty() && !rescan {
             continue;
         }
-        if !acquire(&build_lock)? {
+        if !acquire(&workspace_lock)? {
             thread::sleep(POLL);
             continue;
         }
@@ -288,7 +293,7 @@ fn run(root: &Path, pool_size: u32) -> Result<()> {
         }
         pending.clear();
         rescan = false;
-        build_lock.unlock()?;
+        workspace_lock.unlock()?;
     }
     Ok(())
 }

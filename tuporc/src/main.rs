@@ -20,7 +20,7 @@ use std::env::{current_dir, set_current_dir};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal};
 use std::io::BufWriter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Parser;
@@ -378,7 +378,7 @@ fn main() -> Result<()> {
                     );
                 }
 
-                let _ = lock(&root)?;
+                let _parse_lock = lock_for_build(&root)?;
                 let pool = start_tup_connection(args.db_pool_size)
                     .wrap_err("Parse action: could not establish connection to .tup/db")?;
                 let tupfiles = {
@@ -408,7 +408,7 @@ fn main() -> Result<()> {
                 #[cfg(windows)]
                 elevation::require_unelevated()?;
                 let root = change_root_update_targets(&mut target)?;
-                let _build_lock = lock(&root)?;
+                let _build_lock = lock_for_build(&root)?;
                 println!("Updating db {}", target.join(" "));
                 let term_progress = TermProgress::new("Building ");
                 {
@@ -585,7 +585,7 @@ fn scan_and_get_all_tupfiles(
     skip_scan: bool,
 ) -> Result<Vec<Node>> {
 
-    let _ = lock(root)?;
+    let _scan_lock = lock_for_build(root)?;
     // Apply an exclusive lock
 
     // if the monitor is running avoid scanning
@@ -602,11 +602,12 @@ fn scan_and_get_all_tupfiles(
 
 const BUILD_LOCK_PATH: &str = ".tup/build_lock";
 
-fn lock(root: &PathBuf) -> Result<File> {
+fn lock_for_build(root: &Path) -> Result<(File, File)> {
     let lock_file_path = root.join(BUILD_LOCK_PATH);
     let file = OpenOptions::new()
         .write(true)
-        .create(true) // Create the file if it doesn't exist
+        .create(true)
+        .truncate(false)
         .open(&lock_file_path)
         .wrap_err_with(|| {
             format!(
@@ -623,5 +624,11 @@ fn lock(root: &PathBuf) -> Result<File> {
             return Err(error).wrap_err("Failed to acquire the workspace build lock");
         }
     }
-    Ok(file)
+    // Only foreground commands claim the build lock. Wait for any monitor write
+    // to finish before using the workspace database.
+    let workspace = monitor::open_workspace_lock(root)?;
+    workspace
+        .lock()
+        .wrap_err("Failed to acquire the workspace database lock")?;
+    Ok((file, workspace))
 }

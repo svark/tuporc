@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tupdb::db::TupConnectionPool;
 use tupdb::inserts::LibSqlInserts;
 use tupdb::queries::LibSqlQueries;
@@ -59,8 +60,41 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
     assert!(stderr.contains("Another Tup build is active"), "{stderr}");
     assert_eq!(conn.fetch_io(42).unwrap(), [("stale.obj".to_owned(), 2)]);
 
-    drop(lock);
-    assert_success(update());
+    lock.unlock().unwrap();
+    let workspace_lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(fixture.0.join(".tup/workspace_lock"))
+        .unwrap();
+    workspace_lock.lock().unwrap();
+    let mut waiting = tuporc()
+        .arg("upd")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            waiting.try_wait().unwrap().is_none(),
+            "Build exited while the monitor owned the workspace lock"
+        );
+        match lock.try_lock() {
+            Ok(()) => lock.unlock().unwrap(),
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(error) => panic!("Could not check build lock: {error}"),
+        }
+        assert!(Instant::now() < deadline, "Build lock was never acquired");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(conn.fetch_io(42).unwrap(), [("stale.obj".to_owned(), 2)]);
+
+    // Give a build that ignores the workspace lock time to reach the database.
+    thread::sleep(Duration::from_millis(750));
+    assert_eq!(conn.fetch_io(42).unwrap(), [("stale.obj".to_owned(), 2)]);
+    workspace_lock.unlock().unwrap();
+    assert_success(waiting.wait_with_output().unwrap());
 
     conn.insert_trace("current.obj", 42, 0, 2, 0).unwrap();
     assert_eq!(conn.fetch_io(42).unwrap(), [("current.obj".to_owned(), 2)]);
