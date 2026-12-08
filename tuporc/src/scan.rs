@@ -279,7 +279,7 @@ fn walkdir_from(
     dir_entry_sender: Sender<DirChildren>,
     ign: &Gitignore,
     follow_links: bool,
-) {
+) -> Result<(), eyre::Error> {
     let mut children = Vec::new();
     WalkDir::new(root.as_ref())
         .follow_links(follow_links)
@@ -303,8 +303,8 @@ fn walkdir_from(
         });
 
     dir_entry_sender
-        .send(DirChildren::new(root.clone(), children))
-        .unwrap();
+        .send(DirChildren::new(root.clone(), children))?;
+    Ok(())
 }
 
 // prepare node for insertion into db
@@ -412,12 +412,20 @@ fn insert_direntries(
                     let n1 = never();
                     let n2 = never();
                     let mut receiver_cnt = 2;
+
+                    let  c = cancelled.clone();
                     let send_children = move |dir_children: DirChildren, id| {
                         let (pp, children) = dir_children.get();
                         for p in children {
-                            dire_sender.send(ProtoNode::new(p, id)).unwrap_or_else(|_| {
-                                panic!("unable to send directory entry under:{:?}", pp)
-                            })
+                            if let Err(crossbeam::channel::SendError(_)) = dire_sender.send(ProtoNode::new(p, id))
+                            {
+                                c.store(true, Ordering::SeqCst);
+                                log::error!(
+                                    "unable to send directory entry under:{:?}",
+                                    pp.get_path().as_path().display()
+                                );
+                                break;
+                            }
                         }
                     };
                     while receiver_cnt != 0 {
@@ -492,6 +500,9 @@ fn insert_direntries(
                             };
                             let node_at_path =
                                 prepare_node_at_path(dirid, file_name, hashed_path, metadata, &rtype, -1);
+                            if cancelled.load(Ordering::SeqCst) {
+                                break;
+                            }
                             ns.send(node_at_path).expect("Failed to send prepared node");
                         }
                         drop(ns);
@@ -548,7 +559,8 @@ fn insert_direntries(
                 let dir_child_sender = dir_child_sender.clone();
                 let wg = wg.clone();
                 let ign = ign.clone();
-                //let cancelled = cancelled.clone();
+                let cancelled = cancelled.clone();
+                let error = error.clone();
                 s.spawn(move |_| {
                     // walkdir over the children and send the children for insertion into db using the sender for DirChildren.
                     // This is a sort of recursive, but instead of calling itself, it creates and sends a new DirSender for subdirectories within it.
@@ -557,13 +569,23 @@ fn insert_direntries(
 
                     for dir_sender in dir_receiver.iter() {
                         let follow_links = dir_sender.parent_path.get_hash().eq(&root_hash_path_hash);
-                        walkdir_from(
+                        if cancelled.load(Ordering::SeqCst) {
+                            log::debug!("recvd user interrupt");
+                            break;
+                        }
+                        if let Err(e) = walkdir_from(
                             dir_sender.parent_path(),
                             dir_sender.sender(),
                             dir_child_sender.clone(),
                             &ign,
                             follow_links
-                        );
+                        ) {
+                            let mut e_ = error.lock();
+                            log::error!("Error walking directory: {:?}", e);
+                            cancelled.store(true, Ordering::SeqCst);
+                            *e_ = Err(e);
+                            break;
+                        }
                     }
                     drop(dir_receiver);
                     drop(dir_child_sender);

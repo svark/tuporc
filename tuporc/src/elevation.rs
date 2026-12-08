@@ -2,47 +2,50 @@ use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::ptr::{null, null_mut};
+
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::{bounded, unbounded, Sender};
 use eyre::{bail, eyre, Context, Report, Result};
 use tupetw::{DynDepTracker, EventHeader, EventType};
-use windows_sys::Win32::Foundation::{
+use windows::core::{w, Error as WinError, Owned, HRESULT, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_OUTBOUND,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
-};
-use windows_sys::Win32::System::Pipes::{
+use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
     SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, PIPE_WAIT,
 };
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, OpenProcessToken,
-    WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+    CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
 };
-use windows_sys::Win32::UI::Shell::{
+use windows::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+mod daemon;
+pub(crate) use daemon::{manage_daemon, trace_daemon, DaemonAction};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TRACE: u8 = 1;
 const STOP_TRACE: u8 = 2;
+const DAEMON_STATUS: u8 = 3;
+const STOP_DAEMON: u8 = 4;
 const TUPORC_TRACE_PREFIX: &str = "n4r1b-tuporc-";
 const PLA_E_DCS_NOT_FOUND: i32 = -2144337918;
 
@@ -57,20 +60,24 @@ impl TraceSession {
         let pid = std::process::id();
         let events = create_pipe(pid, "events", PIPE_ACCESS_DUPLEX)?;
         let control = create_pipe(pid, "control", PIPE_ACCESS_OUTBOUND)?;
-        let helper = launch_elevated(&format!("--trace-helper {pid}"))
-            .wrap_err("Could not start the elevated ETW helper")?;
-        Self::connect(sender, events, control, &helper)
+        let (session, _) =
+            daemon::with_peer(Some(daemon::DEFAULT_IDLE_TIMEOUT), |peer_pid, helper| {
+                Self::connect(sender, events, control, peer_pid, helper)
+            })?
+            .ok_or_else(|| eyre!("ETW daemon did not start"))?;
+        Ok(session)
     }
 
     fn connect(
         sender: Sender<EventHeader>,
         events: File,
         mut control: File,
-        helper: &OwnedHandle,
+        peer_pid: u32,
+        launched_process: Option<&Owned<HANDLE>>,
     ) -> Result<Self> {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
-        connect_pipe(&events, helper, deadline)?;
-        connect_pipe(&control, helper, deadline)?;
+        connect_pipe(&events, peer_pid, launched_process, deadline)?;
+        connect_pipe(&control, peer_pid, launched_process, deadline)?;
 
         let (ready_tx, ready_rx) = bounded(1);
         let reader = thread::spawn(move || {
@@ -116,16 +123,26 @@ impl TraceSession {
     }
 }
 
-pub(crate) fn trace_helper(pid: u32) -> Result<()> {
+fn trace_helper(pid: u32, connection: Option<File>, shutdown: &daemon::Shutdown) -> Result<()> {
     let events = open_pipe(pid, "events", true)?;
     let mut control = open_pipe(pid, "control", false)?;
     let mut command = [0];
     control.read_exact(&mut command)?;
-    if command[0] != START_TRACE {
-        bail!("Invalid ETW start request");
-    }
-
+    drop(connection);
     let mut events = BufWriter::new(events);
+    if command[0] != START_TRACE || shutdown.requested() {
+        let reply = match command[0] {
+            STOP_DAEMON => shutdown
+                .request_stop()
+                .map(|()| None)
+                .map_err(|err| err.to_string()),
+            DAEMON_STATUS if !shutdown.requested() => Ok(None),
+            DAEMON_STATUS | START_TRACE => Err("The ETW daemon is stopping".into()),
+            _ => Err("Invalid ETW daemon request".into()),
+        };
+        write_message(&mut events, reply)?;
+        return events.flush().map_err(Into::into);
+    }
     let (tx, rx) = unbounded();
     let mut tracker = DynDepTracker::build(pid, tx);
     if let Err(error) = tracker.start_and_process_named(trace_name(pid)) {
@@ -164,56 +181,59 @@ fn pipe_name(pid: u32, purpose: &str) -> String {
     format!(r"\\.\pipe\tuporc-etw-{pid}-{purpose}")
 }
 
-fn create_pipe(pid: u32, purpose: &str, direction: u32) -> io::Result<File> {
-    let name: Vec<_> = pipe_name(pid, purpose).encode_utf16().chain([0]).collect();
+fn create_pipe(pid: u32, purpose: &str, direction: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
+    let name = HSTRING::from(pipe_name(pid, purpose));
     // The default pipe DACL allows the creator and elevated administrators to connect.
     let handle = unsafe {
         CreateNamedPipeW(
-            name.as_ptr(),
+            &name,
             direction | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             64 * 1024,
             64 * 1024,
             0,
-            null(),
+            None,
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+    if handle.is_invalid() {
+        return Err(WinError::from_win32().into());
     }
-    Ok(unsafe { File::from_raw_handle(handle) })
+    Ok(unsafe { File::from_raw_handle(handle.0 as _) })
 }
 
-fn connect_pipe(pipe: &File, helper: &OwnedHandle, deadline: Instant) -> Result<()> {
-    let handle = pipe.as_raw_handle();
+fn connect_pipe(
+    pipe: &File,
+    peer_pid: u32,
+    launched_process: Option<&Owned<HANDLE>>,
+    deadline: Instant,
+) -> Result<()> {
+    let handle = HANDLE(pipe.as_raw_handle() as isize);
     loop {
-        if unsafe { ConnectNamedPipe(handle, null_mut()) } != 0 {
-            break;
+        match unsafe { ConnectNamedPipe(handle, None) } {
+            Ok(()) => break,
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_PIPE_CONNECTED.0) => break,
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_PIPE_LISTENING.0) => {}
+            Err(error) => return Err(error).wrap_err("Could not connect to the ETW helper"),
         }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error().map(|code| code as u32) {
-            Some(ERROR_PIPE_CONNECTED) => break,
-            Some(ERROR_PIPE_LISTENING) => {}
-            _ => return Err(error).wrap_err("Could not connect to the ETW helper"),
+        if Instant::now() >= deadline {
+            bail!("Timed out connecting to the ETW daemon");
         }
-        match unsafe { WaitForSingleObject(helper.as_raw_handle(), 20) } {
-            WAIT_TIMEOUT if Instant::now() < deadline => {}
-            WAIT_TIMEOUT => bail!("Timed out connecting to the ETW helper"),
-            _ => bail!("ETW helper exited before connecting"),
+        if let Some(process) = launched_process {
+            if unsafe { WaitForSingleObject(**process, 20) } != WAIT_TIMEOUT {
+                bail!("ETW daemon exited before connecting");
+            }
+        } else {
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
     let mut client_pid = 0;
-    if unsafe { GetNamedPipeClientProcessId(handle, &mut client_pid) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    if client_pid == 0 || client_pid != unsafe { GetProcessId(helper.as_raw_handle()) } {
+    unsafe { GetNamedPipeClientProcessId(handle, &mut client_pid)? };
+    if client_pid == 0 || client_pid != peer_pid {
         bail!("Unexpected process connected to the ETW pipe");
     }
-    if unsafe { SetNamedPipeHandleState(handle, &PIPE_WAIT, null(), null()) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    unsafe { SetNamedPipeHandleState(handle, Some(&PIPE_WAIT), None, None)? };
     Ok(())
 }
 
@@ -222,49 +242,38 @@ fn open_pipe(pid: u32, purpose: &str, write: bool) -> Result<File> {
         .read(!write)
         .write(write)
         // The build process may identify the peer but cannot impersonate its elevated token.
-        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .security_qos_flags((SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION).0)
         .open(pipe_name(pid, purpose))?;
     let mut server_pid = 0;
-    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_pid) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle() as isize), &mut server_pid)? };
     if server_pid != pid {
         bail!("Unexpected server for the ETW pipe");
     }
     Ok(pipe)
 }
 
-fn launch_elevated(arguments: &str) -> io::Result<OwnedHandle> {
+fn launch_elevated(arguments: &str) -> io::Result<Owned<HANDLE>> {
     let exe = env::current_exe()?;
-    let directory: Vec<_> = exe
-        .parent()
-        .unwrap()
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect();
-    let exe: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
-    let verb: Vec<_> = "runas".encode_utf16().chain([0]).collect();
-    let args: Vec<_> = arguments.encode_utf16().chain([0]).collect();
+    let directory = HSTRING::from(exe.parent().unwrap().as_os_str());
+    let exe = HSTRING::from(exe.as_os_str());
+    let args = HSTRING::from(arguments);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: verb.as_ptr(),
-        lpFile: exe.as_ptr(),
-        lpParameters: args.as_ptr(),
-        lpDirectory: directory.as_ptr(),
-        nShow: SW_HIDE,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        lpDirectory: PCWSTR(directory.as_ptr()),
+        nShow: SW_HIDE.0,
         ..Default::default()
     };
-    if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.hProcess.is_null() {
+    unsafe { ShellExecuteExW(&mut info)? };
+    if info.hProcess.is_invalid() {
         return Err(io::Error::other(
             "Windows did not return the elevated Tuporc process handle",
         ));
     }
-    Ok(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })
+    Ok(unsafe { Owned::new(info.hProcess) })
 }
 
 fn trace_name(pid: u32) -> String {
@@ -279,35 +288,36 @@ fn trace_owner(list_row: &str) -> Option<u32> {
 }
 
 fn build_has_exited(pid: u32) -> Result<bool> {
-    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error().map(|code| code as u32) {
-            Some(ERROR_INVALID_PARAMETER) => Ok(true),
-            Some(ERROR_ACCESS_DENIED) => Ok(false),
-            _ => Err(error).wrap_err_with(|| format!("Could not check build process {pid}")),
-        };
-    }
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+    let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) => unsafe { Owned::new(handle) },
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => {
+            return Ok(true)
+        }
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => {
+            return Ok(false)
+        }
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("Could not check build process {pid}"))
+        }
+    };
+    match unsafe { WaitForSingleObject(*handle, 0) } {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
-        _ => Err(io::Error::last_os_error())
+        _ => Err(WinError::from_win32())
             .wrap_err_with(|| format!("Could not check build process {pid}")),
     }
 }
 
 fn logman(arguments: &[&str]) -> Result<Output> {
     let mut system_dir = [0; 260];
-    let length =
-        unsafe { GetSystemDirectoryW(system_dir.as_mut_ptr(), system_dir.len() as u32) } as usize;
+    let length = unsafe { GetSystemDirectoryW(Some(&mut system_dir)) } as usize;
     if length == 0 || length >= system_dir.len() {
         bail!("Could not locate the Windows system directory");
     }
     let directory = PathBuf::from(String::from_utf16(&system_dir[..length])?);
     Command::new(directory.join("logman.exe"))
         .args(arguments)
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .output()
         .wrap_err("Could not run logman.exe")
 }
@@ -323,6 +333,24 @@ fn logman_error(action: &str, result: &Output) -> Report {
     )
 }
 
+fn elevated_trace_cleanup(build_pid: Option<u32>) -> Result<()> {
+    let arguments = match build_pid {
+        Some(pid) => format!("stop-traces --build-pid {pid}"),
+        None => "stop-traces".to_owned(),
+    };
+    let helper = launch_elevated(&arguments).wrap_err("Could not start elevated ETW cleanup")?;
+    let mut exit_code = 0;
+    if unsafe { WaitForSingleObject(*helper, INFINITE) } != WAIT_OBJECT_0 {
+        return Err(WinError::from_win32()).wrap_err("Could not wait for ETW cleanup");
+    }
+    unsafe { GetExitCodeProcess(*helper, &mut exit_code) }
+        .wrap_err("Could not get the ETW cleanup result")?;
+    if exit_code != 0 {
+        bail!("Elevated ETW cleanup exited with code {exit_code}");
+    }
+    Ok(())
+}
+
 pub(crate) fn stop_traces(build_pid: Option<u32>) -> Result<()> {
     if let Some(pid) = build_pid {
         if pid == 0 || !build_has_exited(pid)? {
@@ -330,35 +358,12 @@ pub(crate) fn stop_traces(build_pid: Option<u32>) -> Result<()> {
         }
     }
 
-    if !is_elevated()? {
-        if let Some(pid) = build_pid {
-            let query = logman(&["query", &trace_name(pid), "-ets"])?;
-            if query.status.code() == Some(PLA_E_DCS_NOT_FOUND) {
-                return Ok(());
-            }
-        }
-        let arguments = match build_pid {
-            Some(pid) => format!("stop-traces --build-pid {pid}"),
-            None => "stop-traces".to_owned(),
-        };
-        let helper =
-            launch_elevated(&arguments).wrap_err("Could not start elevated ETW cleanup")?;
-        let mut exit_code = 0;
-        if unsafe { WaitForSingleObject(helper.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
-            || unsafe { GetExitCodeProcess(helper.as_raw_handle(), &mut exit_code) } == 0
-        {
-            return Err(io::Error::last_os_error())
-                .wrap_err("Could not get the ETW cleanup result");
-        }
-        if exit_code != 0 {
-            bail!("Elevated ETW cleanup exited with code {exit_code}");
-        }
-        return Ok(());
-    }
-
     let pids = if let Some(pid) = build_pid {
         vec![pid]
     } else {
+        if !is_elevated()? {
+            return elevated_trace_cleanup(None);
+        }
         let query = logman(&["query", "-ets"])?;
         if !query.status.success() {
             return Err(logman_error("Listing ETW sessions", &query));
@@ -379,6 +384,13 @@ pub(crate) fn stop_traces(build_pid: Option<u32>) -> Result<()> {
         if result.status.success() {
             println!("Stopped ETW trace {name}");
         } else if result.status.code() != Some(PLA_E_DCS_NOT_FOUND) {
+            let access_denied = HRESULT::from_win32(ERROR_ACCESS_DENIED.0).0;
+            if build_pid.is_some()
+                && matches!(result.status.code(), Some(code) if code == access_denied || code == ERROR_ACCESS_DENIED.0 as i32)
+                && !is_elevated()?
+            {
+                return elevated_trace_cleanup(build_pid);
+            }
             failures.push(logman_error(&format!("Stopping ETW trace {name}"), &result).to_string());
         }
     }
@@ -395,25 +407,26 @@ pub(crate) fn require_unelevated() -> Result<()> {
     Ok(())
 }
 
-fn is_elevated() -> io::Result<bool> {
-    let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
+fn process_token(process: HANDLE) -> windows::core::Result<Owned<HANDLE>> {
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+        Ok(Owned::new(token))
     }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+}
+
+fn is_elevated() -> io::Result<bool> {
+    let token = process_token(unsafe { GetCurrentProcess() })?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut size = 0;
-    if unsafe {
+    unsafe {
         GetTokenInformation(
-            token.as_raw_handle(),
+            *token,
             TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            Some(std::ptr::from_mut(&mut elevation).cast()),
             size_of::<TOKEN_ELEVATION>() as u32,
             &mut size,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+        )?;
     }
     Ok(elevation.TokenIsElevated != 0)
 }
@@ -469,7 +482,7 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<EventHeader>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
     #[test]
     fn cleanup_recognizes_only_tuporc_sessions_and_skips_live_builds() {
@@ -489,12 +502,12 @@ mod tests {
         let process = unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
+                false,
                 pid,
             )
-        };
-        assert!(!process.is_null(), "{}", io::Error::last_os_error());
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        }
+        .unwrap();
+        let process = unsafe { Owned::new(process) };
 
         let peer = thread::spawn(move || -> Result<()> {
             let mut events = open_pipe(pid, "events", true)?;
@@ -510,11 +523,47 @@ mod tests {
         });
 
         let (sender, receiver) = unbounded();
-        let mut session = TraceSession::connect(sender, events, control, &process).unwrap();
+        let mut session =
+            TraceSession::connect(sender, events, control, pid, Some(&process)).unwrap();
         session.try_stop().unwrap();
         assert_eq!(receiver.recv().unwrap().get_file_path(), "file");
         assert!(receiver.recv().is_err());
         peer.join().unwrap().unwrap();
+        daemon_control_commands_respond_without_starting_etw();
+    }
+
+    fn daemon_control_commands_respond_without_starting_etw() {
+        let pid = std::process::id();
+        let shutdown = daemon::Shutdown::default();
+        for command in [DAEMON_STATUS, STOP_DAEMON, DAEMON_STATUS, START_TRACE] {
+            let events = create_pipe(pid, "events", PIPE_ACCESS_DUPLEX).unwrap();
+            let mut control = create_pipe(pid, "control", PIPE_ACCESS_OUTBOUND).unwrap();
+            thread::scope(|scope| {
+                let peer = scope.spawn(|| trace_helper(pid, None, &shutdown));
+                if command == STOP_DAEMON {
+                    scope.spawn(|| {
+                        while !shutdown.requested() {
+                            thread::yield_now();
+                        }
+                        shutdown.listener_closed();
+                    });
+                }
+                let deadline = Instant::now() + STARTUP_TIMEOUT;
+                connect_pipe(&events, pid, None, deadline).unwrap();
+                connect_pipe(&control, pid, None, deadline).unwrap();
+                control.write_all(&[command]).unwrap();
+                let reply = read_message(&mut BufReader::new(events));
+                if matches!(command, DAEMON_STATUS | START_TRACE) && shutdown.requested() {
+                    assert!(reply.unwrap_err().to_string().contains("stopping"));
+                } else {
+                    assert!(reply.unwrap().is_none());
+                }
+                peer.join().unwrap().unwrap();
+            });
+            if command == STOP_DAEMON {
+                assert!(shutdown.requested());
+            }
+        }
     }
 
     #[test]

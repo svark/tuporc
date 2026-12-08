@@ -2,7 +2,8 @@ use crate::{EventHeader, EventType, TraceError};
 use dunce::canonicalize;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::kernel_providers::{
-    KernelProvider, FILE_INIT_IO_PROVIDER, PROCESS_PROVIDER,
+    KernelProvider, DISK_FILE_IO_PROVIDER, DISK_IO_PROVIDER, FILE_INIT_IO_PROVIDER,
+    FILE_IO_PROVIDER, PROCESS_PROVIDER,
 };
 use ferrisetw::provider::Provider;
 use ferrisetw::trace;
@@ -10,6 +11,39 @@ use ferrisetw::trace::*;
 use log::debug;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[derive(Default)]
+struct FileIoPaths {
+    names: HashMap<u64, PathBuf>,
+    opened: HashMap<u64, PathBuf>,
+}
+
+impl FileIoPaths {
+    fn resolve(&mut self, file_object: u64, file_key: Option<u64>) -> Option<&std::path::Path> {
+        if let Some(path) = file_key.and_then(|key| self.names.get_mut(&key)) {
+            if path.to_string_lossy().starts_with(r"\Device\") {
+                if let Some(resolved) = workspace_comparable_path(path.clone()) {
+                    *path = resolved;
+                    return Some(path);
+                }
+            } else if path.is_absolute() {
+                return Some(path);
+            }
+        }
+        self.opened.get(&file_object).map(PathBuf::as_path)
+    }
+}
+
+fn workspace_comparable_path(path: PathBuf) -> Option<PathBuf> {
+    let name = path.to_string_lossy();
+    if name.starts_with(r"\Device\") {
+        canonicalize(format!(r"\\?\GLOBALROOT{name}")).ok()
+    } else if path.is_absolute() {
+        Some(canonicalize(&path).unwrap_or(path))
+    } else {
+        None
+    }
+}
+
 pub struct DynDepTracker {
     //kernel_trace_builder: TraceBuilder<KernelTrace>,
     process_provider: Option<Provider>,
@@ -24,7 +58,6 @@ impl DynDepTracker {
         tracer: crossbeam_channel::Sender<EventHeader>,
     ) -> DynDepTracker {
         let kernel_provider_process = &PROCESS_PROVIDER;
-        let kernel_provider_file_io = &FILE_INIT_IO_PROVIDER;
 
         let provider_builder = Provider::kernel(kernel_provider_process);
         let mut active_processtreeids = HashSet::new();
@@ -153,17 +186,19 @@ impl DynDepTracker {
             })
             .build();
 
-        // Include both file-name initialization events and file operation
-        // events. SetInfo/Delete are emitted under FILE_IO, while FILE_IO_INIT
-        // supplies the file-object-to-path names used to resolve them.
-        const FILE_IO_AND_INIT_FLAGS: u32 = 0x0200_0000 | 0x0400_0000;
-        let file_io_and_init_provider =
-            KernelProvider::new(kernel_provider_file_io.guid, FILE_IO_AND_INIT_FLAGS);
+        // FileIo_Name uses the File I/O GUID and needs both disk I/O flags.
+        let file_io_and_init_provider = KernelProvider::new(
+            FILE_IO_PROVIDER.guid,
+            FILE_IO_PROVIDER.flags
+                | FILE_INIT_IO_PROVIDER.flags
+                | DISK_IO_PROVIDER.flags
+                | DISK_FILE_IO_PROVIDER.flags,
+        );
         let provider_builder = Provider::kernel(&file_io_and_init_provider);
         let ctx_io = tracer.clone();
         let mut parent_ids = HashMap::new();
         let mut proc_generations = HashMap::new();
-        let mut fileobject_to_file_path = HashMap::new();
+        let mut file_paths = FileIoPaths::default();
         let provider_disc_io = provider_builder
             .add_callback(move |event, schema_locator| {
                 while let Ok((id, op)) = rx.try_recv() {
@@ -194,105 +229,88 @@ impl DynDepTracker {
                     cur_id
                 };
 
-                if event.process_id() == root_process_id || event.process_id() == 0 {
+                let opcode = event.opcode();
+                let process_id = event.process_id();
+                let tracked =
+                    process_id != root_process_id && processtreeids_disc_io.contains(&process_id);
+                if !matches!(opcode, 0 | 32 | 35 | 36 | 66)
+                    && !(tracked && matches!(opcode, 64 | 67..=70))
+                {
                     return;
                 }
-                if processtreeids_disc_io.contains(&event.process_id()) {
-                    if let Ok(sch) = schema_locator.event_schema(event) {
-                        let parser = Parser::create(event, &sch);
-                        let opname = sch.opcode_name();
-                        if event.opcode() == 64 {
-                            if let Ok(open_path) = parser.try_parse::<String>("OpenPath") {
-                                let open_path_buf = if open_path
-                                    .starts_with("\\Device\\HarddiskVolume")
-                                {
-                                    PathBuf::from(open_path.replacen("\\Device\\", "\\\\?\\", 1))
-                                } else {
-                                    PathBuf::from(open_path.as_str())
-                                };
-                                let open_path =
-                                    canonicalize(open_path_buf).unwrap_or(PathBuf::from(open_path));
-                                // print!("Open path: {:?}: ", &open_path);
-                                if open_path.is_file() {
-                                    //print!("CreateOptions:{}", parser.try_parse::<u32>("CreateOptions").unwrap());
-                                    let fo = parser.try_parse::<u64>("FileObject").unwrap_or(0);
-                                    let pid = gen_proc(event.process_id());
-                                    let parent_process_id = *parent_ids.get(&pid).unwrap_or(&0);
-                                    //log::debug!("Opcode: {} code:{} for open_path:{} parentid:{}", opname, event.opcode(), open_path.as_path().display(), parent_process_id);
-                                    ctx_io
-                                        .send(EventHeader {
-                                            process_id: pid,
-                                            parent_process_id,
-                                            event_type: EventType::Open,
-                                            file_path: open_path.to_str().unwrap_or("").to_string(),
-                                            child_count: 0,
-                                            native_path: None,
-                                        })
-                                        .unwrap();
-                                    fileobject_to_file_path.insert(fo, open_path);
-                                }
-                            }
-                        } else if event.opcode() == 65 {
-                            /*debug!("Opcode: {} code:{}", opname, event.opcode());
-                            if let Ok(ofile) = parser.try_parse::<String>("FileKey") {
-                                println!("CreateOptions:{}", parser.try_parse::<u32>("CreateOptions").unwrap());
-                            } */
-                        } else if event.opcode() == 67 || event.opcode() == 68 {
-                            // FileIo/Read and FileIo/Write.
-                            if let Ok(open_path_fo) = parser.try_parse::<u64>("FileObject") {
-                                debug!("Write Opcode: {} code:{}", opname, event.opcode());
-                                debug!("Open path file object: {}: ", open_path_fo);
-
-                                let pid = gen_proc(event.process_id());
-                                let file_path = fileobject_to_file_path
-                                    .get(&open_path_fo)
-                                    .unwrap_or(&PathBuf::new())
-                                    .clone();
-                                if file_path.is_file() {
-                                    ctx_io
-                                        .send(EventHeader {
-                                            process_id: pid,
-                                            parent_process_id: *parent_ids.get(&pid).unwrap_or(&0),
-                                            event_type: if event.opcode() == 67 {
-                                                EventType::Read
-                                            } else {
-                                                EventType::Write
-                                            },
-                                            file_path: file_path.to_string_lossy().to_string(),
-                                            child_count: 0,
-                                            native_path: None,
-                                        })
-                                        .unwrap();
-                                }
-                            }
-                        } else if event.opcode() == 70
-                            || (event.opcode() == 69
-                                && matches!(parser.try_parse::<u32>("InfoClass"), Ok(13 | 64))
-                                && parser
-                                    .try_parse::<u32>("ExtraInfo")
-                                    .is_ok_and(|disposition| disposition & 1 != 0))
-                        {
-                            // FileIo/Delete (70), or SetInfo (69) requesting
-                            // FileDispositionInformation{,Ex} with DELETE set.
-                            // Keep the cached path: it may no longer exist on disk.
-                            if let Ok(file_object) = parser.try_parse::<u64>("FileObject") {
-                                if let Some(file_path) = fileobject_to_file_path.get(&file_object) {
-                                    let pid = gen_proc(event.process_id());
-                                    ctx_io
-                                        .send(EventHeader {
-                                            process_id: pid,
-                                            parent_process_id: *parent_ids.get(&pid).unwrap_or(&0),
-                                            event_type: EventType::Delete,
-                                            file_path: file_path.to_string_lossy().to_string(),
-                                            child_count: 0,
-                                            native_path: None,
-                                        })
-                                        .unwrap();
-                                }
-                            }
-                        }
-                    }
+                let Ok(schema) = schema_locator.event_schema(event) else {
+                    return;
+                };
+                let parser = Parser::create(event, &schema);
+                let file_object = parser.try_parse::<u64>("FileObject").unwrap_or(0);
+                if file_object == 0 && matches!(opcode, 0 | 32 | 35 | 36 | 64 | 66) {
+                    return;
                 }
+
+                // Name events can be emitted outside the rule's process tree.
+                match opcode {
+                    0 | 32 | 36 => {
+                        if let Ok(name) = parser.try_parse::<String>("FileName") {
+                            file_paths.names.insert(file_object, PathBuf::from(name));
+                        }
+                        return;
+                    }
+                    35 => {
+                        file_paths.names.remove(&file_object);
+                        return;
+                    }
+                    66 => {
+                        file_paths.opened.remove(&file_object);
+                        return;
+                    }
+                    _ => {}
+                }
+
+                let pid = gen_proc(process_id);
+                let Some(&parent_process_id) = parent_ids.get(&pid) else {
+                    return;
+                };
+                let (event_type, path) = if opcode == 64 {
+                    let Ok(path) = parser.try_parse::<String>("OpenPath") else {
+                        return;
+                    };
+                    let Some(path) = workspace_comparable_path(PathBuf::from(path))
+                        .filter(|path| path.is_file())
+                    else {
+                        file_paths.opened.remove(&file_object);
+                        return;
+                    };
+                    file_paths.opened.insert(file_object, path.clone());
+                    (EventType::Open, path)
+                } else {
+                    let kind = match opcode {
+                        67 => EventType::Read,
+                        68 => EventType::Write,
+                        70 => EventType::Delete,
+                        69 if matches!(parser.try_parse::<u32>("InfoClass"), Ok(13 | 64))
+                            && parser
+                                .try_parse::<u32>("ExtraInfo")
+                                .is_ok_and(|flags| flags & 1 != 0) =>
+                        {
+                            EventType::Delete
+                        }
+                        _ => return,
+                    };
+                    let file_key = parser.try_parse::<u64>("FileKey").ok();
+                    let Some(path) = file_paths.resolve(file_object, file_key) else {
+                        return;
+                    };
+                    (kind, path.to_owned())
+                };
+                ctx_io
+                    .send(EventHeader::new(
+                        pid,
+                        parent_process_id,
+                        event_type,
+                        path.to_string_lossy().into_owned(),
+                        0,
+                    ))
+                    .unwrap();
             })
             .build();
         DynDepTracker {
@@ -369,6 +387,29 @@ impl Drop for DynDepTracker {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn it_works() {}
+    fn operations_resolve_file_names_through_file_keys_and_open_objects() {
+        let mut paths = FileIoPaths::default();
+        paths
+            .names
+            .insert(27, PathBuf::from(r"C:\build\sample.obj"));
+        paths.opened.insert(46, PathBuf::from(r"C:\build\old.obj"));
+
+        assert_eq!(
+            paths.resolve(45, Some(27)),
+            Some(std::path::Path::new(r"C:\build\sample.obj"))
+        );
+        assert_eq!(
+            paths.resolve(46, Some(27)),
+            Some(std::path::Path::new(r"C:\build\sample.obj"))
+        );
+        assert_eq!(
+            paths.resolve(46, Some(28)),
+            Some(std::path::Path::new(r"C:\build\old.obj"))
+        );
+        paths.opened.remove(&46);
+        assert_eq!(paths.resolve(46, Some(28)), None);
+    }
 }

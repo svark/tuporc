@@ -207,7 +207,7 @@ struct Args {
 
     #[cfg(windows)]
     #[clap(long, hide = true, exclusive = true)]
-    trace_helper: Option<u32>,
+    trace_helper: Option<String>,
 }
 
 #[derive(clap::Subcommand)]
@@ -260,16 +260,24 @@ enum Action {
         timeout: u64
     },
     #[cfg(windows)]
+    #[clap(about = "Manage the per-sign-in ETW daemon")]
+    TraceDaemon {
+        #[command(subcommand)]
+        action: elevation::DaemonAction,
+    },
+    #[cfg(windows)]
     #[clap(about = "Stop ETW traces left by exited Tuporc builds")]
     StopTraces {
         /// Check only the trace belonging to this exited build process
         #[arg(long)]
         build_pid: Option<u32>,
     },
-    #[clap(about = "Monitor the filesystem for changes")]
+    #[clap(about = "Monitor the filesystem for changes", args_conflicts_with_subcommands = true)]
     Monitor {
-        #[clap(short = 's', long = "stop", default_value = "false")]
+        #[clap(short = 's', long = "stop")]
         stop: bool,
+        #[command(subcommand)]
+        action: Option<monitor::MonitorAction>,
     },
     #[clap(about = "Dump variables assigned in tupfiles")]
     DumpVars {
@@ -287,8 +295,8 @@ fn is_tupfile<S: AsRef<str>>(s: S) -> bool {
 fn main() -> Result<()> {
     let args = Args::parse();
     #[cfg(windows)]
-    if let Some(pid) = args.trace_helper {
-        return elevation::trace_helper(pid);
+    if let Some(bootstrap) = args.trace_helper {
+        return elevation::trace_daemon(&bootstrap);
     }
     env_logger::init();
     log_sqlite_version();
@@ -456,17 +464,17 @@ fn main() -> Result<()> {
                 // and the tupfiles in the filesystem.
             }
             #[cfg(windows)]
+            Action::TraceDaemon { action } => return elevation::manage_daemon(action),
+            #[cfg(windows)]
             Action::StopTraces { build_pid } => return elevation::stop_traces(build_pid),
-            Action::Monitor { stop } => {
+            Action::Monitor { stop, action } => {
                 change_root()?;
-                let cwd = current_dir()?;
-                let ign = scan::build_ignore(cwd.as_path())?;
-                if !stop {
-                    monitor::WatchObject::new(cwd, ign).start()?;
+                let action = action.unwrap_or(if stop {
+                    monitor::MonitorAction::Stop
                 } else {
-                    println!("Stopping monitor");
-                    monitor::WatchObject::new(cwd, ign).stop()?;
-                }
+                    monitor::MonitorAction::Start
+                });
+                return monitor::dispatch(&current_dir()?, db_pool_size, action);
             }
             Action::DumpVars { var, skip_scan, .. } => {
                 change_root()?;

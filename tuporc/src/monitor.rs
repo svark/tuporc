@@ -1,366 +1,398 @@
+use std::collections::BTreeSet;
 use std::env::{current_dir, current_exe};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::thread::sleep;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::parse::{cancel_flag, CrossRefMaps};
-use crate::scan::scan_root;
-use crate::{TermProgress, BUILD_LOCK_PATH};
-use crossbeam::channel::Receiver;
-use eyre::{Report, Result};
-use tupdb::db::{start_tup_connection, start_io_connection, RowType, TupConnection, TupTransaction};
-//use fs2::FileExt;
+use crossbeam::channel::unbounded;
+use eyre::{bail, Context, Result};
 use ignore::gitignore::Gitignore;
-use indicatif::ProgressBar;
-use notify::{event, Config, Event, EventKind, RecursiveMode, Watcher};
-use tupdb::inserts::LibSqlInserts;
+use notify::{Config, Event, EventKind, RecursiveMode, Watcher};
+use tupdb::db::{create_dirpathbuf_temptable, start_tup_connection, RowType, TupConnection};
 use tupdb::queries::LibSqlQueries;
 use tupparser::buffers::{BufferObjects, PathBuffers};
 
-pub(crate) struct WatchObject {
-    root: PathBuf,
-    ign: Gitignore,
-    db_pool_size: u32
+use crate::parse::{cancel_flag, insert_path, remove_path_tx, CrossRefMaps};
+use crate::scan::{build_ignore, scan_root};
+use crate::{TermProgress, BUILD_LOCK_PATH};
+
+const MONITOR_LOCK: &str = ".tup/mon_lock";
+const READY_LOCK: &str = ".tup/mon_ready";
+const CONTROL_LOCK: &str = ".tup/mon_control";
+const MONITOR_LOG: &str = ".tup/monitor.log";
+const POLL: Duration = Duration::from_millis(250);
+
+#[derive(clap::Subcommand)]
+pub(crate) enum MonitorAction {
+    /// Start the monitor in the background.
+    Start,
+    /// Show the monitor status for this workspace.
+    Status,
+    /// Stop the monitor for this workspace.
+    Stop,
+    #[command(hide = true)]
+    Run,
 }
 
-impl WatchObject {
-    pub fn new(root: PathBuf, ign: Gitignore) -> Self {
-        WatchObject {
-            root: root.clone(),
-            ign,
-            db_pool_size: tupdb::db::MAX_CONNECTIONS,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum State {
+    Stopped,
+    Starting,
+    Running,
+}
+
+pub(crate) fn dispatch(root: &Path, pool_size: u32, action: MonitorAction) -> Result<()> {
+    match action {
+        MonitorAction::Start => start(root, pool_size),
+        MonitorAction::Status => {
+            print_state(root, state(root)?);
+            Ok(())
         }
-    }
-    pub fn start(&mut self) -> Result<()> {
-        monitor(&self.root, self.ign.clone(), self.db_pool_size)?;
-        Ok(())
-    }
-    pub fn stop(&mut self) -> Result<()> {
-        stop_monitor()?;
-        Ok(())
+        MonitorAction::Stop => stop(root),
+        MonitorAction::Run => run(root, pool_size).inspect_err(|err| eprintln!("Monitor: {err:#}")),
     }
 }
 
-fn fetch_latest_id(conn: &TupConnection, table: &str, id: &str) -> Result<i64> {
-    let sql = format!("SELECT MAX({}) from {}", id, table);
-    let mut stmt = conn.prepare(sql.as_str())?;
-    let mut rows = stmt.query([])?;
-    let row = rows.next()?.expect("no rows returned");
-    let id: i64 = row.get(0)?;
-    Ok(id)
-}
-
-fn fetch_latest_ids(
-    conn: &TupConnection,
-    table: &str,
-    id: &str,
-    current_id: i64,
-) -> Result<Vec<i64>> {
-    let sql = format!("SELECT {id} from {table} where {id} > {current_id}");
-    let mut stmt = conn.prepare(sql.as_str())?;
-    let mut rows = stmt.query([])?;
-    let mut ids = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        ids.push(id);
-        //Ok(id)
-    }
-    Ok(ids)
-}
-
-fn fetch_message(conn: &TupConnection, message_id: i64) -> Result<String> {
-    let message: String = conn.query_row(
-        "SELECT message from Messages where id = ? ",
-        [message_id],
-        |r| Ok(r.get(0)?),
-    )?;
-    Ok(message)
-}
-
-fn is_file_locked_for_write<P: AsRef<Path>>(path: P) -> Result<bool> {
-    let file = OpenOptions::new().write(true).open(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
-fn monitor(root: &Path, ign: Gitignore, db_pool_size: u32) -> Result<()> {
-    let config = Config::default().with_poll_interval(Duration::from_millis(1000));
-    let lock_file_path = root.join(".tup/mon_lock");
-    let mut file = OpenOptions::new()
+fn open_lock(root: &Path, name: &str) -> io::Result<File> {
+    OpenOptions::new()
         .write(true)
-        .create(true) // Create the file if it doesn't exist
-        .open(lock_file_path)?;
-    // Apply an exclusive lock
-    file.try_lock().map_err(|e| {
-        println!("Monitor was already started");
-        e
-    })?;
-    let (path_sender, path_receiver) = crossbeam::channel::unbounded();
-    // Write to the file
-    writeln!(
-        file,
-        "Exclusive write access by process :{}",
-        current_exe().unwrap().display()
-    )?;
-    println!(
-        "Monitoring filesystem for changes at tup root: {}",
-        current_dir()?.display()
-    );
-    let root = current_dir()?;
-    let root_sz = root.components().count();
-    let watch_handler = move |e: notify::Result<Event>| {
-        if let Ok(event) = e {
-            match event.kind {
-                EventKind::Modify(_) | EventKind::Create(event::CreateKind::File) => {
-                    for path in event.paths.into_iter() {
-                        if path
-                            .file_name()
-                            .iter()
-                            .find(|&&item| item.eq(std::ffi::OsStr::new("db-wal")))
-                            .is_some()
-                        {
-                            continue;
-                        }
-                        if !is_ignorable(&path, &ign, false) {
-                            log::debug!("File added to list: {:?}", path);
-                            path_sender
-                                .send((path.into_iter().skip(root_sz).collect::<PathBuf>(), 1))
-                                .unwrap();
-                        }
-                    }
-                }
-                EventKind::Remove(event::RemoveKind::File) => {
-                    for path in event.paths.into_iter() {
-                        if !is_ignorable(&path, &ign, false) {
-                            log::debug!("File removed to list: {:?}", path);
-                            path_sender
-                                .send((path.into_iter().skip(root_sz).collect::<PathBuf>(), 0))
-                                .unwrap();
-                        }
-                    }
-                }
-                EventKind::Remove(event::RemoveKind::Folder) => {
-                    for path in event.paths.into_iter() {
-                        if !is_ignorable(&path, &ign, true) {
-                            log::debug!("File removed to list: {:?}", path);
-                            path_sender
-                                .send((path.into_iter().skip(root_sz).collect::<PathBuf>(), 0))
-                                .unwrap();
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            log::warn!("error in event: {:?}", e.err().unwrap());
-        }
-    };
-    let cancelled = cancel_flag().clone();
-    let (stop_sender, stop_receiver) = crossbeam::channel::bounded(0);
-    let stop_sender_clone = stop_sender.clone();
-    {
-        let cancelled = cancelled.clone();
-        let stop_sender_clone = stop_sender_clone.clone();
-        std::thread::spawn(move || {
-            while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                sleep(Duration::from_millis(100));
-            }
-            let _ = stop_sender_clone.send(());
-        });
+        .create(true)
+        .truncate(false)
+        .open(root.join(name))
+}
+
+fn acquire(file: &File) -> io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error),
     }
-    let connection_pool = start_tup_connection(db_pool_size)?;
-    let term_progress = TermProgress::new("Full scan underway..");
-    scan_root(root.as_path(), connection_pool.clone(), &term_progress)?;
-    crossbeam::scope(|s| -> Result<()> {
-        let mut watcher = notify::RecommendedWatcher::new(watch_handler, config)
-            .expect("Failed to create watcher");
-        watcher.watch(root.as_path(), RecursiveMode::Recursive)?;
-        let custom_spawn_handler = |thread_builder: rayon::ThreadBuilder| {
-            // Spawn a thread with a custom name and execute the logic
-            let builder = s.builder();
-            let builder = if let Some(name) = thread_builder.name() {
-                builder.name(name.to_string())
-            } else {
-                builder
-            };
-            let builder = if let Some(stack_size) = thread_builder.stack_size() {
-                builder.stack_size(stack_size)
-            } else {
-                builder
-            };
+}
 
-            builder
-                .spawn(|_| {
-                    thread_builder.run() // Execute the thread's main logic
-                })
-                .map(|_| ())
+fn locked(path: &Path) -> io::Result<bool> {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(file) => Ok(!acquire(&file)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn state(root: &Path) -> Result<State> {
+    if locked(&root.join(READY_LOCK))? {
+        return Ok(State::Running);
+    }
+    if locked(&root.join(MONITOR_LOCK))? {
+        return Ok(State::Starting);
+    }
+    Ok(State::Stopped)
+}
+
+fn print_state(root: &Path, state: State) {
+    let status = match state {
+        State::Stopped => "stopped",
+        State::Starting => "starting",
+        State::Running => "running",
+    };
+    println!("Workspace monitor is {status} in {}", root.display());
+}
+
+fn start(root: &Path, pool_size: u32) -> Result<()> {
+    #[cfg(windows)]
+    crate::elevation::require_unelevated()?;
+    let control = open_lock(root, CONTROL_LOCK)?;
+    control.lock()?;
+    let current = state(root)?;
+    if current != State::Stopped {
+        print_state(root, current);
+        return Ok(());
+    }
+
+    start_tup_connection(1)?
+        .get()?
+        .execute("DELETE FROM MESSAGES WHERE message = 'QUIT'", [])?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(MONITOR_LOG))?;
+    let mut command = Command::new(current_exe()?);
+    command
+        .args(["--db-pool-size", &pool_size.to_string(), "monitor", "run"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::Foundation::{
+            SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
         };
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-        let thread_builder = rayon::ThreadPoolBuilder::new()
-            .spawn_handler(custom_spawn_handler)
-            .thread_name(|i| format!("tup-monitor-thread-{}", i));
-        let thread_pool = thread_builder.build().unwrap();
-        let pb_main = term_progress.get_main();
-        {
-            let connection_pool = connection_pool.clone();
-            let path_receiver = path_receiver.clone();
-            let term_progress = term_progress.clone();
-            let stop_receiver = stop_receiver.clone();
-            let pb_main = pb_main.clone();
-            let root = root.clone();
-            thread_pool.spawn(move || {
-                let mut conn = connection_pool.get().expect("failed to get connection");
-                let generation_id =
-                    fetch_latest_id(&conn, "MONITORED_FILES", "generation_id").unwrap_or(1);
-                run_monitor(
-                    path_receiver,
-                    root,
-                    &mut conn,
-                    term_progress,
-                    stop_receiver,
-                    generation_id,
-                    //    end_watch,
-                    pb_main,
-                )
-                .expect("failed to run monitor");
-            })
-        }
-        let stop_receiver = stop_receiver.clone();
-        let term_progress = term_progress.clone();
-        thread_pool.spawn(move || loop {
-            sleep(Duration::from_secs(1));
-            if let Ok(()) = stop_receiver.try_recv() {
-                term_progress.abandon(&pb_main, "Ctrl-c received");
-                watcher.unwatch(root.as_path()).unwrap();
+        // Only the redirected files should reach the detached child, even if
+        // the terminal or test harness made our own standard handles inheritable.
+        for handle in [
+            io::stdin().as_raw_handle(),
+            io::stdout().as_raw_handle(),
+            io::stderr().as_raw_handle(),
+        ] {
+            let handle = HANDLE(handle as isize);
+            if !handle.is_invalid() {
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))? };
             }
-        });
-        Ok(())
-    })
-    .expect("failed to spawn thread")?;
+        }
+        command.creation_flags(CREATE_NO_WINDOW.0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = command
+        .spawn()
+        .wrap_err("Could not launch the workspace monitor")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("Workspace monitor exited during startup ({status}). See {MONITOR_LOG}.");
+        }
+        let current = state(root)?;
+        if current == State::Running || (current == State::Starting && Instant::now() >= deadline) {
+            print_state(root, current);
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("Workspace monitor did not acquire its lock. See {MONITOR_LOG}.");
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn stop(root: &Path) -> Result<()> {
+    let control = open_lock(root, CONTROL_LOCK)?;
+    control.lock()?;
+    if state(root)? != State::Stopped {
+        start_tup_connection(1)?
+            .get()?
+            .execute("INSERT INTO MESSAGES (message) VALUES ('QUIT')", [])?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while state(root)? != State::Stopped {
+            if Instant::now() >= deadline {
+                bail!("Stop requested, but the workspace monitor is still exiting. See {MONITOR_LOG}.");
+            }
+            thread::sleep(POLL);
+        }
+    }
+    print_state(root, State::Stopped);
     Ok(())
 }
 
-fn run_monitor(
-    path_receiver: Receiver<(PathBuf, i32)>,
-    root: PathBuf,
-    conn: &mut TupConnection,
-    term_progress: TermProgress,
-    stop_receiver: Receiver<()>,
-    mut generation_id: i64,
-    // mut watcher: ReadDirectoryChangesWatcher,
-    pb_main: ProgressBar,
-) -> Result<()> {
-    let current_id: i64 = 0;
-    let mut build_in_progess = false;
-    pb_main.println("Full scan complete");
-    let pb = term_progress.pb_main.clone();
-    let pb = pb.with_message("Monitoring filesystem for changes");
-    tupdb::db::create_dirpathbuf_temptable(conn)?;
-    let bo = BufferObjects::new(root);
-    let mut cross_ref_maps = CrossRefMaps::default();
-    let mut update_nodes = |tx: &TupTransaction, path: &Path, added: bool| -> Result<()> {
-        if added {
-            let pd = bo
-                .add_abs(path)
-                .expect("failed to add path to buffer objects");
-            crate::parse::insert_path(tx, &bo, &pd, &mut cross_ref_maps, RowType::File, -1)?;
-        } else {
-            crate::parse::remove_path_tx(tx, &path)?;
+fn should_stop(conn: &TupConnection) -> Result<bool> {
+    let quit: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM MESSAGES WHERE message = 'QUIT')",
+        [],
+        |row| row.get(0),
+    )?;
+    if quit {
+        conn.execute("DELETE FROM MESSAGES WHERE message = 'QUIT'", [])?;
+    }
+    Ok(quit || cancel_flag().load(Ordering::Relaxed))
+}
+
+fn run(root: &Path, pool_size: u32) -> Result<()> {
+    #[cfg(windows)]
+    crate::elevation::require_unelevated()?;
+    let active = open_lock(root, MONITOR_LOCK)?;
+    if !acquire(&active)? {
+        bail!("A monitor already owns this workspace");
+    }
+
+    let build_lock = open_lock(root, BUILD_LOCK_PATH)?;
+    let pool = start_tup_connection(pool_size)?;
+    let mut conn = pool.get()?;
+    let mut ignore = build_ignore(root)?;
+    let (send, events) = unbounded();
+    let mut watcher = notify::RecommendedWatcher::new(
+        move |event| {
+            let _ = send.send(event);
+        },
+        Config::default(),
+    )?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+
+    while !acquire(&build_lock)? {
+        if should_stop(&conn)? {
+            return Ok(());
         }
-        Ok(())
-    };
-    loop {
-        sleep(Duration::from_secs(5));
-        pb.tick();
-        let end_watch = if let Ok(()) = stop_receiver.try_recv() {
-            term_progress.abandon(&pb, "Ctrl-c received");
-            true
-        } else {
-            poll_for_new_messages(conn, &term_progress, current_id, &pb)?
-        };
-        if end_watch {
-            break;
-        }
-        let build_in_progess_new_stat =
-            is_file_locked_for_write(BUILD_LOCK_PATH).unwrap_or(false);
-        if build_in_progess != build_in_progess_new_stat {
-            if !build_in_progess_new_stat {
-                let tx = conn.transaction()?;
-                let monitored_files = tx.fetch_monitored_files(generation_id)?;
-                tx.execute("DELETE from MONITORED_FILES", ())?;
-                for (path, added) in monitored_files {
-                    update_nodes(&tx, &Path::new(path.as_str()), added)?;
-                }
-                tx.commit()?;
+        thread::sleep(POLL);
+    }
+    if should_stop(&conn)? {
+        return Ok(());
+    }
+    drop(conn);
+    let progress = TermProgress::new("Scanning workspace for monitor");
+    scan_root(root, pool.clone(), &progress)?;
+    conn = pool.get()?;
+    create_dirpathbuf_temptable(&mut conn)?;
+    let ready = open_lock(root, READY_LOCK)?;
+    ready.lock()?;
+    build_lock.unlock()?;
+    println!("Monitoring {}", root.display());
+
+    let buffer = BufferObjects::new(root.to_path_buf());
+    let mut pending = BTreeSet::new();
+    let mut rescan = false;
+    while !should_stop(&conn)? {
+        loop {
+            let event = if pending.is_empty() && !rescan {
+                events.recv_timeout(POLL).ok()
+            } else {
+                events.try_recv().ok()
+            };
+            let Some(event) = event else { break };
+            collect_changes(event, root, &ignore, &mut pending, &mut rescan);
+            // A continuously active workspace must not delay a stop request.
+            if !pending.is_empty() || rescan {
+                break;
             }
-            generation_id += 1;
-            build_in_progess = build_in_progess_new_stat;
+            if should_stop(&conn)? {
+                return Ok(());
+            }
         }
-        let mut pending = Vec::new();
-        while let Ok((path, added)) = path_receiver.try_recv() {
-            pending.push((path, added));
+        for event in events.try_iter().take(1024) {
+            collect_changes(event, root, &ignore, &mut pending, &mut rescan);
         }
-        if pending.is_empty() {
+        if pending.is_empty() && !rescan {
             continue;
         }
-        let tx = conn.transaction()?;
-        for (path, added) in pending {
-            if build_in_progess_new_stat {
-                tx.insert_monitored(
-                    path.as_path().to_string_lossy().as_ref(),
-                    generation_id,
-                    added as _,
-                )
-                .expect("failed to add monitored file to db");
-            } else {
-                update_nodes(&tx, &path, added == 1)?;
-            }
+        if !acquire(&build_lock)? {
+            thread::sleep(POLL);
+            continue;
         }
-        tx.commit()?;
+
+        if !rescan {
+            rescan = apply_changes(&mut conn, root, &buffer, &pending)?;
+        }
+        if rescan {
+            ignore = build_ignore(root)?;
+            drop(conn);
+            scan_root(root, pool.clone(), &progress)?;
+            conn = pool.get()?;
+            create_dirpathbuf_temptable(&mut conn)?;
+        }
+        pending.clear();
+        rescan = false;
+        build_lock.unlock()?;
     }
     Ok(())
 }
 
-fn poll_for_new_messages(
-    conn: &TupConnection,
-    term_progress: &TermProgress,
-    mut current_id: i64,
-    pb: &ProgressBar,
-) -> Result<bool, Report> {
-    let mut end_watch = false;
-    let latest_ids = fetch_latest_ids(&conn, "MESSAGES", "id", current_id).unwrap_or(Vec::new());
-    for latest_id in latest_ids.iter() {
-        current_id = *latest_id;
-        let latest_message = fetch_message(&conn, current_id)?;
-        if latest_message.eq("QUIT") {
-            end_watch = true;
-            term_progress.abandon(&pb, "Quit message received");
-            break;
+fn collect_changes(
+    event: notify::Result<Event>,
+    root: &Path,
+    ignore: &Gitignore,
+    pending: &mut BTreeSet<PathBuf>,
+    rescan: &mut bool,
+) {
+    let event = match event {
+        Ok(event) => event,
+        Err(error) => {
+            log::warn!("Workspace watch failed: {error}");
+            *rescan = true;
+            return;
+        }
+    };
+    if event.need_rescan() {
+        *rescan = true;
+    }
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        return;
+    }
+    for path in event.paths {
+        let Ok(path) = path.strip_prefix(root) else {
+            continue;
+        };
+        if path == Path::new(".tupignore") {
+            *rescan = true;
+        } else if !path.as_os_str().is_empty()
+            && !path.starts_with(".tup")
+            && !ignore
+                .matched_path_or_any_parents(path, root.join(path).is_dir())
+                .is_ignore()
+        {
+            pending.insert(Path::new(".").join(path));
         }
     }
-    if !latest_ids.is_empty() {
-        conn.execute("DELETE from messages", ())?;
+}
+
+fn apply_changes(
+    conn: &mut TupConnection,
+    root: &Path,
+    buffer: &BufferObjects,
+    pending: &BTreeSet<PathBuf>,
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let mut paths = CrossRefMaps::default();
+    for path in pending {
+        let existing = match tx.fetch_node_by_path(path) {
+            Ok(node) => Some(node),
+            Err(error) if error.is_query_returned_no_rows() => None,
+            Err(error) => return Err(error.into()),
+        };
+        let absolute = root.join(path);
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        // Let the existing scanner reconcile directory subtrees and missing generated outputs.
+        if metadata.as_ref().is_some_and(|metadata| metadata.is_dir())
+            || existing
+                .as_ref()
+                .is_some_and(|node| matches!(node.get_type(), RowType::Dir | RowType::DirGen))
+            || (metadata.is_none()
+                && existing
+                    .as_ref()
+                    .is_some_and(|node| node.get_type().is_generated()))
+        {
+            return Ok(true);
+        }
+        if metadata.is_some() {
+            let (kind, source) = match existing {
+                Some(node) if node.get_type().is_generated() => {
+                    (*node.get_type(), tx.fetch_node_srcid(node.get_id())?)
+                }
+                Some(node) => (*node.get_type(), -1),
+                None if path
+                    .file_name()
+                    .is_some_and(|name| crate::is_tupfile(name.to_string_lossy())) =>
+                {
+                    (RowType::TupF, -1)
+                }
+                None => (RowType::File, -1),
+            };
+            let descriptor = buffer.add_abs(&absolute)?;
+            insert_path(&tx, buffer, &descriptor, &mut paths, kind, source)?;
+        } else if existing.is_some() {
+            remove_path_tx(&tx, path)?;
+        }
     }
-    Ok(end_watch)
-}
-
-fn is_ignorable<P: AsRef<Path>>(path: P, ign: &Gitignore, is_dir: bool) -> bool {
-    ign.matched(path.as_ref(), is_dir).is_ignore()
-}
-
-fn stop_monitor() -> Result<()> {
-    let conn = start_io_connection(1)?;
-    conn.get()?
-        .execute("INSERT INTO messages (message) VALUES ('QUIT')", [])?;
-    Ok(())
+    tx.commit()?;
+    Ok(false)
 }
 
 pub(crate) fn is_monitor_running() -> bool {
-    let lock_file_path = current_dir().unwrap().join(".tup/mon_lock");
-    is_file_locked_for_write(lock_file_path).unwrap_or(false)
+    current_dir()
+        .ok()
+        .and_then(|root| locked(&root.join(READY_LOCK)).ok())
+        .unwrap_or(false)
 }

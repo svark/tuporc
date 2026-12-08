@@ -618,10 +618,10 @@ fn execute_rule(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
         // A rule must not change the console mode while indicatif is drawing.
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW.0);
     }
 
     let mut ch = cmd.spawn().wrap_err("Failed to start rule")?;
@@ -1146,13 +1146,11 @@ impl<'b> IoConn<'b> {
         Ok(s)
     }
 
-    fn fetch_io(&mut self, child_id: u32) -> Result<Vec<(String, u8)>> {
+    fn fetch_io(&mut self, child_id: u32) -> Result<Option<Vec<(String, u8)>>> {
         match self.conn.fetch_io(child_id as _) {
-            Err(error) if error.is_query_returned_no_rows() => Err(eyre!(
-                "No workspace file I/O was recorded for process {child_id}. \
-                 The trace may be incomplete, or the command may have accessed only files outside the workspace."
-            )),
+            Err(error) if error.is_query_returned_no_rows() => Ok(None),
             result => result
+                .map(Some)
                 .wrap_err_with(|| format!("Could not read the I/O trace for process {child_id}")),
         }
     }
@@ -1201,7 +1199,7 @@ impl<'b> IoConn<'b> {
                         self.conn.insert_trace(
                             &rel_path.as_path().to_string_lossy().to_string(),
                             parent_process_id as _,
-                            process_gen as _,
+                            evt_header.get_parent_process_gen() as _,
                             event_type as u8,
                             child_cnt as _,
                         )?;
@@ -1233,6 +1231,7 @@ fn listen_to_processes(
         to_verify: Vec::new(),
     };
     let mut io_conn = IoConn::new(&mut io_conn)?;
+    let mut waiting_for_trace = Vec::new();
     let mut children = std::collections::BTreeSet::new();
     loop {
         proc_receivers.process_sel(
@@ -1248,36 +1247,38 @@ fn listen_to_processes(
         if poisoned.should_stop() || proc_receivers.should_stop_trace() || proc_receivers.end_trace {
             tracker.try_stop()?;
         }
+        // Process exit can arrive before buffered file events.
+        if proc_receivers.end_trace {
+            rules_to_verify.to_verify.append(&mut waiting_for_trace);
+        }
         if !rules_to_verify.is_empty() {
             let mut re_verify = Vec::new();
             for (child_id, rule_id, rule_name) in rules_to_verify.iter() {
-                if !deleted_child_procs.contains(&child_id) {
+                if !proc_receivers.end_trace && !deleted_child_procs.contains(child_id) {
                     re_verify.push((*child_id, *rule_id, rule_name.clone()));
                     continue;
                 }
                 deleted_child_procs.remove(&child_id);
                 let node = process_checker.fetch_node_by_id(*rule_id)?;
-                if let Err(e) = verify_node_io(
-                    *child_id, &node, rule_name, &mut io_conn, &mut process_checker,
+                match verify_node_io(
+                    *child_id,
+                    &node,
+                    rule_name,
+                    &mut io_conn,
+                    &mut process_checker,
+                    proc_receivers.end_trace,
                 ) {
-                    poisoned.record_rule_failure(
+                    Ok(false) => waiting_for_trace.push((*child_id, *rule_id, rule_name.clone())),
+                    Ok(true) => process_checker
+                        .mark_rule_succeeded(*rule_id)
+                        .wrap_err_with(|| format!("Could not mark rule {rule_id} ({rule_name}) as succeeded"))?,
+                    Err(error) => poisoned.record_rule_failure(
                         term_progress,
                         rule_name,
                         &format!(
-                            "\nCommand exited successfully. Tuporc could not verify file I/O for rule {rule_id}, process {child_id}.\n{e:#}"
+                            "\nCommand exited successfully. Tuporc could not verify file I/O for rule {rule_id}, process {child_id}.\n{error:#}"
                         ),
-                    );
-                } else {
-                    process_checker
-                        .mark_rule_succeeded(*rule_id as _)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "Could not write success of rule {} with id :{} to db, \n {}",
-                                rule_name,
-                                rule_id,
-                                e.to_string()
-                            )
-                        });
+                    ),
                 }
             }
             rules_to_verify.verify_again(re_verify);
@@ -1302,23 +1303,42 @@ fn verify_node_io(
     node_name: &str,
     io_conn: &mut IoConn,
     process_checker: &mut ProcessIOChecker,
-) -> Result<()> {
+    trace_drained: bool,
+) -> Result<bool> {
+    let io_vec = io_conn.fetch_io(ch_id)?;
+    if io_vec.is_none() && !trace_drained {
+        return Ok(false);
+    }
     let node_id = node.get_id();
     let outs = process_checker
         .fetch_outputs(node_id as _)
         .wrap_err("Could not load declared outputs")?;
-    let io_vec = io_conn.fetch_io(ch_id).map_err(|error| {
-        if outs.is_empty() {
-            error
-        } else {
-            let outputs = outs
-                .iter()
-                .map(|node| node.get_name())
-                .collect::<Vec<_>>()
-                .join("\n  ");
-            eyre!("{error:#}\nDeclared outputs:\n  {outputs}")
+    let Some(io_vec) = io_vec else {
+        let mut message = format!(
+            "No workspace file I/O was recorded for process {ch_id} after the trace was drained. \
+             The trace may have missed events, or the command may have accessed only files outside the workspace."
+        );
+        if !outs.is_empty() {
+            message.push_str("\nDeclared outputs:");
+            for output in outs {
+                message.push_str("\n  ");
+                message.push_str(output.get_name());
+            }
         }
-    })?;
+        return Err(eyre!(message));
+    };
+    let unwritten_outputs = if node.get_type() == &RowType::Rule && !outs.is_empty() {
+        let writes = io_conn.conn.fetch_io_paths(ch_id as i32, EventType::Write as u8)
+            .wrap_err("Could not read the rule's output writes")?;
+        outs.iter()
+            .filter(|out| !writes.iter().any(|path| same_workspace_path(path, out.get_name())))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    if !trace_drained && !unwritten_outputs.is_empty() {
+        return Ok(false);
+    }
     let tup_id = process_checker
         .fetch_srcid(node_id as _)
         .wrap_err("Could not look up the rule's source Tupfile ID")?;
@@ -1368,33 +1388,19 @@ fn verify_node_io(
             );
         }
     }
-    if node.get_type() == &RowType::Rule {
-        for out in outs.iter() {
-            let fname = match declared_matches_output(&io_vec, out) {
-                Some(value) => value,
-                None => continue,
-            };
-            eprintln!(
-                "Proc:{} File {} was not written by rule {}",
-                ch_id, fname, node_name
-            );
-            //return Err(eyre!("File {} was not written by rule {}",fname,rule_name));
-        }
+    for output in unwritten_outputs {
+        eprintln!(
+            "Proc:{ch_id} No write was recorded for {} by rule {node_name}",
+            output.get_name()
+        );
     }
-    Ok(())
+    Ok(true)
 }
 
-fn declared_matches_output<'a, 'b>(
-    io_vec: &'a Vec<(String, u8)>,
-    out: &'b Node,
-) -> Option<&'b str> {
-    let fname = out.get_name();
-    for (node, ty) in io_vec.iter() {
-        if ty == &(EventType::Write as u8) && node == fname {
-            return None;
-        }
-    }
-    Some(fname)
+fn same_workspace_path(left: &str, right: &str) -> bool {
+    let left = Path::new(left);
+    let right = Path::new(right);
+    left.strip_prefix(".").unwrap_or(left) == right.strip_prefix(".").unwrap_or(right)
 }
 
 fn declared_matches_input(io_vec: &Vec<(String, u8)>, name: &str) -> bool {
@@ -1415,7 +1421,7 @@ fn output_matches_declared(outs: &Vec<Node>, file_node_name: &String) -> bool {
                 return true;
             }
         }
-        if out.get_name() == file_node_name {
+        if same_workspace_path(out.get_name(), file_node_name) {
             return true;
         }
     }
@@ -1546,7 +1552,7 @@ mod execution_progress_tests {
     }
 
     #[test]
-    fn missing_rule_trace_explains_the_failure_and_names_the_expected_output() {
+    fn missing_rule_trace_is_retried_after_drain() {
         let pool = TupConnectionPool::new(":memory:", 2);
         let mut trace_db = pool.get().unwrap();
         trace_db
@@ -1554,27 +1560,62 @@ mod execution_progress_tests {
             .unwrap();
         let mut rule_db = pool.get().unwrap();
         let gen_file = RowType::GenF as u8;
+        let rule_type = RowType::Rule as u8;
         rule_db
             .execute_batch(&format!(
-                "CREATE TABLE LiveNode (id INTEGER, dir INTEGER, type INTEGER, name TEXT, mtime_ns INTEGER, srcid INTEGER);
+                "CREATE TABLE LiveNode (id INTEGER, dir INTEGER, type INTEGER, name TEXT, mtime_ns INTEGER, srcid INTEGER, flags TEXT);
                  CREATE TABLE DirPathBuf (id INTEGER, name TEXT);
-                 CREATE TABLE NodeType (type_index INTEGER, type TEXT);
-                 INSERT INTO NodeType VALUES ({gen_file}, 'GenF');
+                 CREATE TABLE NodeType (type_index INTEGER, type TEXT, class TEXT);
+                 CREATE TABLE LiveNormalLink (from_id INTEGER, to_id INTEGER);
+                 INSERT INTO NodeType VALUES ({gen_file}, 'GenF', 'FILE_SYS');
                  INSERT INTO DirPathBuf VALUES (1, './lib');
-                 INSERT INTO LiveNode VALUES (43, 1, {gen_file}, 'sample.lib', 0, 42);"
+                 INSERT INTO LiveNode VALUES (42, 1, {rule_type}, 'link', 0, 1, '');
+                 INSERT INTO LiveNode VALUES (43, 1, {gen_file}, 'sample.lib', 0, 42, '');"
             ))
             .unwrap();
         let rule = Node::new_rule(42, 1, "link".into(), "Link library".into(), String::new(), 1);
         let mut io_conn = IoConn::new(&mut trace_db).unwrap();
         let mut checker = ProcessIOChecker::new(&mut rule_db).unwrap();
 
-        let error = verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker)
+        assert!(!verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, false).unwrap());
+        let error = verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, true)
             .unwrap_err()
             .to_string();
 
         assert!(error.contains("No workspace file I/O was recorded for process 1234"));
-        assert!(error.contains("The trace may be incomplete"));
+        assert!(error.contains("after the trace was drained"));
         assert!(error.contains("Declared outputs:\n  ./lib/sample.lib"));
+
+        io_conn
+            .conn
+            .execute(
+                "INSERT INTO DynIO VALUES ('./lib/sample.lib', 1234, 0, ?)",
+                [EventType::Write as u8],
+            )
+            .unwrap();
+        assert!(verify_node_io(1234, &rule, "Link library", &mut io_conn, &mut checker, true).unwrap());
+    }
+
+    #[test]
+    fn output_write_lookup_reads_past_open_records_and_normalizes_paths() {
+        let pool = TupConnectionPool::new(":memory:", 1);
+        let trace_db = pool.get().unwrap();
+        #[cfg(windows)]
+        let output = r"lib\sample.obj";
+        #[cfg(not(windows))]
+        let output = "lib/sample.obj";
+        trace_db.execute_batch("CREATE TABLE DynIO (path TEXT, pid INTEGER, gen INTEGER, typ INTEGER);").unwrap();
+        for (path, gen, kind) in [
+            ("stale.obj", 0, EventType::Write),
+            (output, 1, EventType::Open),
+            (output, 1, EventType::Write),
+            (output, 1, EventType::Write),
+        ] {
+            trace_db.execute("INSERT INTO DynIO VALUES (?, 1234, ?, ?)", (path, gen, kind as u8)).unwrap();
+        }
+        let paths = trace_db.fetch_io_paths(1234, EventType::Write as u8).unwrap();
+        assert_eq!(paths, [output]);
+        assert!(same_workspace_path(&paths[0], "./lib/sample.obj"));
     }
 
     #[test]

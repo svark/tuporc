@@ -260,6 +260,17 @@ LIMIT 1;
 -- <eos>
 
 -- Other table queries
+-- name: fetch_io_paths_by_type&
+-- Fetch the paths for an I/O event type in the most recent process generation
+-- # Parameters
+-- param: pid : i32 - process id
+-- param: typ : u8 - I/O event type
+SELECT DISTINCT path
+FROM DynIO
+WHERE pid = :pid AND typ = :typ
+  AND gen = (SELECT MAX(gen) FROM DynIO WHERE pid = :pid);
+-- <eos>
+
 -- name: fetch_io_entries?
 -- Fetch the io entries
 -- # Parameters

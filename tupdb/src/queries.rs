@@ -105,6 +105,7 @@ pub trait LibSqlQueries {
     fn fetch_modified_globs(&self) -> DbResult<Vec<(i64, String)>>;
 
     fn fetch_io(&self, proc_id: i32) -> DbResult<Vec<(String, u8)>>;
+    fn fetch_io_paths(&self, proc_id: i32, event_type: u8) -> DbResult<Vec<String>>;
 
     fn fetch_node_id_by_dir_and_name(&self, dir: i64, name: &str) -> DbResult<i64>;
     /// Fetch the id of a node (including delete-marked rows)
@@ -480,6 +481,15 @@ impl LibSqlQueries for rusqlite::Connection {
         })?;
         Ok(modified_glob_ids)
     }
+    fn fetch_io_paths(&self, proc_id: i32, event_type: u8) -> DbResult<Vec<String>> {
+        let mut paths = Vec::new();
+        self.fetch_io_paths_by_type(proc_id, event_type, |row| {
+            paths.push(row.get(0)?);
+            Ok(())
+        })?;
+        Ok(paths)
+    }
+
     fn fetch_io(&self, proc_id: i32) -> DbResult<Vec<(String, u8)>> {
         let mut lgen = 0;
         let mut vs = Vec::new();

@@ -1887,7 +1887,7 @@ fn insert_node_in_dir(
         &rtype,
         srcid,
     );
-    if rtype.eq(&File) || rtype.eq(&TupF) && missing_metadata {
+    if (rtype.eq(&File) || rtype.eq(&TupF)) && missing_metadata {
         return Err(eyre!(
             "Cannot insert file or tupfile node for missing path: {}",
             path.display()
