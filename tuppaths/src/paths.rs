@@ -24,26 +24,16 @@ const GLOB_PATTERN_CHARACTERS: &str = "*?[";
 
 /// return the non pattern prefix of a glob path and a boolean indicating if the path has a glob pattern
 pub fn get_non_pattern_prefix(glob_path: &PathDescriptor) -> (PathDescriptor, bool) {
-    let mut prefix = PathDescriptor::default();
-    let mut has_glob = false;
-    let glob_pattern_characters: &OsStr = "*?[".as_ref();
-    for component in glob_path.ancestors() {
-        let component_str = component.as_ref().get_os_str();
-
-        if glob_pattern_characters
-            .as_encoded_bytes()
-            .iter().any(|c| component_str.as_encoded_bytes().contains(c))
+    for component in glob_path.components() {
+        let name = component.as_ref().get_os_str().as_encoded_bytes();
+        if GLOB_PATTERN_CHARACTERS
+            .bytes()
+            .any(|character| name.contains(&character))
         {
-            has_glob = true;
-            prefix = component.get_parent_descriptor();
-            break;
+            return (component.get_parent_descriptor(), true);
         }
     }
-    if has_glob {
-        (prefix, true)
-    } else {
-        (glob_path.get_parent_descriptor(), false)
-    }
+    (glob_path.get_parent_descriptor(), false)
 }
 
 impl Display for NormalPath {
