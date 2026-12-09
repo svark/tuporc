@@ -1165,16 +1165,32 @@ fn rule_label(rule: &Node) -> Cow<'_, str> {
         return Cow::Borrowed(display);
     }
 
-    const PREVIEW_CHARS: usize = 40;
-    let command = rule.get_name().trim();
-    let first_line = command.lines().next().unwrap_or_default();
-    let end = first_line.char_indices().nth(PREVIEW_CHARS)
-        .map_or(first_line.len(), |(index, _)| index);
-    if end < command.len() {
-        Cow::Owned(format!("{}...", &command[..end]))
-    } else {
-        Cow::Borrowed(command)
+    const MAX_WORD_CHARS: usize = 24;
+    let mut words = rule.get_name().split_whitespace();
+    let Some(first) = words.next() else {
+        return Cow::Borrowed("");
+    };
+    let mut last = words.by_ref().rev().take(3).collect::<Vec<_>>();
+    let mut preview = String::new();
+    let mut append_word = |word: &str| {
+        if !preview.is_empty() {
+            preview.push(' ');
+        }
+        if let Some((end, _)) = word.char_indices().nth(MAX_WORD_CHARS) {
+            preview.push_str(&word[..end]);
+            preview.push_str("...");
+        } else {
+            preview.push_str(word);
+        }
+    };
+    append_word(first);
+    if words.next().is_some() {
+        append_word("...");
     }
+    while let Some(word) = last.pop() {
+        append_word(word);
+    }
+    Cow::Owned(preview)
 }
 
 fn rule_command_output(rule: &Node, verbose: bool) -> String {
@@ -1756,7 +1772,7 @@ mod execution_progress_tests {
         assert_eq!(progress.get_main().position(), 1);
         let error = poisoned.take_errors().unwrap().to_string();
         assert!(error.contains("timed out"));
-        assert!(error.contains("while :; do :; done # a command long eno... Fail"));
+        assert!(error.contains("while ... to be truncated Fail"));
         assert!(!error.contains(command));
     }
 
