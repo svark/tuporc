@@ -783,7 +783,7 @@ fn execute_rule(
 
     children.push(Arc::new(Mutex::new(RunningChild {
         child: ch,
-        display: rule_label(rule_node).to_owned(),
+        display: rule_label(rule_node).into_owned(),
         command_output: rule_command_output(rule_node, verbose),
         directory: dirpath.to_owned(),
         required_outputs,
@@ -846,7 +846,7 @@ fn exec_nodes_to_run(
                     })
                     .expect(&*format!(
                         "unable to sort rules to run from {}",
-                        r.get_name()
+                        rule_label(r)
                     ));
                 Ok(())
             });
@@ -876,7 +876,7 @@ fn exec_nodes_to_run(
                 AnyError::from(format!(
                     "unable to fetch dirpath {} for rule: {}",
                     r.get_dir(),
-                    r.get_name()
+                    rule_label(r)
                 ))
             })?;
             let mut declared_outputs = Vec::new();
@@ -886,7 +886,7 @@ fn exec_nodes_to_run(
                 }
                 Ok(())
             })
-            .wrap_err_with(|| format!("Could not load declared outputs for {}", r.get_name()))?;
+            .wrap_err_with(|| format!("Could not load declared outputs for {}", rule_label(r)))?;
             rule_paths.push((path, declared_outputs));
         }
     }
@@ -1003,7 +1003,7 @@ fn exec_nodes_to_run(
                             &rule_command_output(rule_node, verbose),
                             &format!("{e:#}"),
                         );
-                        poisoned.record_rule_failure(term_progress, rule_label(rule_node), &details);
+                        poisoned.record_rule_failure(term_progress, &rule_label(rule_node), &details);
                         term_progress.update_main();
                         if poisoned.should_stop() {
                             break;
@@ -1017,7 +1017,7 @@ fn exec_nodes_to_run(
                         let id = child.lock().child.id();
                         rule_for_child_id
                             .write()
-                            .insert(id, (rule_node.get_id(), rule_label(rule_node).to_owned()));
+                            .insert(id, (rule_node.get_id(), rule_label(rule_node).into_owned()));
                         child_to_wait_tx.send(child).unwrap();
                     }
                 }
@@ -1159,18 +1159,18 @@ fn check_required_outputs(paths: &[String]) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn rule_label(rule: &Node) -> &str {
+fn rule_label(rule: &Node) -> Cow<'_, str> {
     let display = rule.get_display_str().trim();
     if display.is_empty() {
-        rule.get_name()
+        Cow::Owned(format!("Rule {}", rule.get_id()))
     } else {
-        display
+        Cow::Borrowed(display)
     }
 }
 
 fn rule_command_output(rule: &Node, verbose: bool) -> String {
     let command = rule.get_name();
-    if verbose && rule_label(rule) != command {
+    if verbose {
         format!("\nCommand:\n{command}")
     } else {
         String::new()
@@ -1727,7 +1727,7 @@ mod execution_progress_tests {
     }
 
     #[test]
-    fn timeout_reports_the_configured_duration_and_command() {
+    fn timeout_reports_the_rule_id_when_display_text_is_missing() {
         let command = "while :; do :; done";
         let rule = Node::new_rule(1, 1, command.to_owned(), String::new(), String::new(), 1);
         let progress = TermProgress::new("test");
@@ -1747,7 +1747,8 @@ mod execution_progress_tests {
         assert_eq!(progress.get_main().position(), 1);
         let error = poisoned.take_errors().unwrap().to_string();
         assert!(error.contains("timed out"));
-        assert!(error.contains(command));
+        assert!(error.contains("Rule 1 Fail"));
+        assert!(!error.contains(command));
     }
 
     #[test]
