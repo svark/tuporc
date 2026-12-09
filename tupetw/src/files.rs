@@ -55,7 +55,7 @@ impl FileAccesses {
 /// Stop also runs on drop. Descendants still running at `finish` are detached
 /// from tracing; callers must wait for relevant background work themselves.
 pub struct FileAccessTracker {
-    tracker: DynDepTracker,
+    stop: Option<Box<dyn FnOnce() -> Result<(), TraceError> + Send>>,
     events: crossbeam_channel::Receiver<EventHeader>,
     #[cfg(windows)]
     _guard: std::sync::MutexGuard<'static, ()>,
@@ -64,15 +64,28 @@ pub struct FileAccessTracker {
 impl FileAccessTracker {
     /// Trace descendants of `root_process_id`, usually `std::process::id()`.
     pub fn start(root_process_id: u32) -> Result<Self, TraceError> {
+        Self::start_with(|sender| {
+            let mut tracker = DynDepTracker::build(root_process_id, sender);
+            tracker.start_and_process()?;
+            Ok(move || tracker.try_stop())
+        })
+    }
+
+    /// Start a tracing backend that sends events and returns a stop-and-drain callback.
+    pub fn start_with<S>(
+        start: impl FnOnce(crossbeam_channel::Sender<EventHeader>) -> Result<S, TraceError>,
+    ) -> Result<Self, TraceError>
+    where
+        S: FnOnce() -> Result<(), TraceError> + Send + 'static,
+    {
         #[cfg(windows)]
         static SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
         #[cfg(windows)]
         let guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let (sender, events) = crossbeam_channel::unbounded();
-        let mut tracker = DynDepTracker::build(root_process_id, sender);
-        tracker.start_and_process()?;
+        let stop = start(sender)?;
         Ok(Self {
-            tracker,
+            stop: Some(Box::new(stop)),
             events,
             #[cfg(windows)]
             _guard: guard,
@@ -88,7 +101,7 @@ impl FileAccessTracker {
         child_id: Option<u32>,
         root: &Path,
     ) -> Result<FileAccesses, TraceError> {
-        self.tracker.try_stop()?;
+        self.stop.take().unwrap()()?;
         let root = dunce::canonicalize(root)?;
         Ok(FileAccesses::collect(
             self.events.try_iter(),
@@ -114,7 +127,7 @@ mod tests {
 
     #[test]
     fn isolates_commands_and_keeps_descendant_accesses_under_root() {
-        let root = std::env::temp_dir().join("tupetw-access-test");
+        let root = dunce::canonicalize(std::env::temp_dir()).unwrap();
         let input = root.join("input");
         let output = root.join("output");
         let events = vec![
@@ -131,7 +144,16 @@ mod tests {
                 root.parent().unwrap().join("outside"),
             ),
         ];
-        let accesses = FileAccesses::collect(events, Some(10), &root);
+        let tracker = FileAccessTracker::start_with(|sender| {
+            Ok(move || {
+                for event in events {
+                    sender.send(event).unwrap();
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+        let accesses = tracker.finish(Some(10), &root).unwrap();
         assert_eq!(accesses.reads, BTreeSet::from([PathBuf::from("input")]));
         assert_eq!(
             accesses.writes,
@@ -154,6 +176,10 @@ mod tests {
 
 impl Drop for FileAccessTracker {
     fn drop(&mut self) {
-        self.tracker.stop();
+        if let Some(stop) = self.stop.take() {
+            if let Err(error) = stop() {
+                log::error!("Unable to stop file access tracker: {error}");
+            }
+        }
     }
 }

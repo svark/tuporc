@@ -261,5 +261,10 @@ SELECT id, type, [:DeleteListChangeType:] from orphan_dirgens;
 DELETE
 FROM ChangeList
 where change = [:ModifyListChangeType:]
-  and type not in (SELECT type_index FROM NodeType WHERE type = 'Rule' or type = 'Task' or type = 'TupF');
+  AND type NOT IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task'))
+  AND NOT EXISTS (
+      SELECT 1 FROM Node
+      WHERE id = ChangeList.id
+        AND type = (SELECT type_index FROM NodeType WHERE type = 'TupF')
+  );
 -- <eos>

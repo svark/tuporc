@@ -42,7 +42,7 @@ use windows::Win32::System::Threading::{
     INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
-pub(super) const DEFAULT_IDLE_TIMEOUT: u32 = 30 * 60;
+pub(super) const DEFAULT_IDLE_TIMEOUT: u32 = 2 * 60 * 60;
 const MAX_ACTIVE_CLIENTS: usize = 8;
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const STOP_REQUESTED: u8 = 1;
@@ -295,7 +295,7 @@ pub(crate) enum DaemonAction {
     Stop,
     /// Start the daemon before a build needs tracing.
     Start {
-        /// Idle timeout in seconds for a newly started daemon (default: 1800).
+        /// Idle timeout in seconds for a newly started daemon (default: 7200).
         #[arg(long)]
         idle_timeout: Option<NonZeroU32>,
     },

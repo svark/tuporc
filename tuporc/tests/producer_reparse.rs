@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tupdb::db::TupConnectionPool;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tupdb::db::{MiscStatements, TupConnectionPool};
 use tupdb::deletes::LibSqlDeletes;
 use tupdb::queries::LibSqlQueries;
 
@@ -28,6 +28,45 @@ fn assert_success(output: Output) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn imported_environment_values_are_available_during_parse() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-import-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    fs::write(root.0.join("input.txt"), "source").unwrap();
+    fs::write(
+        root.0.join("tup.config"),
+        "import TUP_TEST_IMPORT_VALUE=fallback\n",
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        "import TUP_TEST_ABSENT=from_default\n: input.txt |> echo $(TUP_TEST_IMPORT_VALUE) $(TUP_TEST_ABSENT) > %o |> out.txt\n",
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    let output = Command::new(env!("CARGO_BIN_EXE_tuporc"))
+        .arg("parse")
+        .current_dir(&root.0)
+        .env("TUP_TEST_IMPORT_VALUE", "from_env")
+        .env_remove("TUP_TEST_ABSENT")
+        .output()
+        .unwrap();
+    assert_success(output);
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let out = conn.fetch_node_by_path("./out.txt").unwrap();
+    let producer = conn.fetch_parent_rule(out.get_id()).unwrap();
+    let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
+    assert_eq!(rule.get_name(), "echo from_env from_default > out.txt");
 }
 
 #[test]
@@ -110,7 +149,13 @@ fn missing_output_schedules_producer_and_consumers_without_reparsing() {
     )
     .unwrap();
     fs::write(root.0.join("tup.config"), "").unwrap();
-    for path in ["input.txt", "build.o", "linked.dll", "packaged.dll", "unrelated.txt"] {
+    for path in [
+        "input.txt",
+        "build.o",
+        "linked.dll",
+        "packaged.dll",
+        "unrelated.txt",
+    ] {
         fs::write(root.0.join(path), path).unwrap();
     }
     assert_success(tuporc(&root.0, &["init"]));
@@ -143,4 +188,266 @@ fn missing_output_schedules_producer_and_consumers_without_reparsing() {
             "echo package > packaged.dll"
         ]
     );
+}
+
+fn sibling_workspace() -> Fixture {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-sibling-producer-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir_all(root.0.join("app")).unwrap();
+    fs::create_dir(root.0.join("lib")).unwrap();
+    fs::write(root.0.join("lib/input.txt"), "source").unwrap();
+    fs::write(root.0.join("lib/lib.o"), "prebuilt archive").unwrap();
+    fs::write(root.0.join("app/app.o"), "prebuilt app").unwrap();
+    fs::write(
+        root.0.join("lib/Tupfile"),
+        ": input.txt |> echo old-library > %o |> lib.o\n",
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("app/Tupfile"),
+        ": ../lib/lib.o |> echo link-app > %o |> app.o\n",
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    root
+}
+
+#[test]
+fn fresh_targeted_update_parses_a_sibling_library_producer() {
+    let root = sibling_workspace();
+    fs::remove_file(root.0.join("lib/lib.o")).unwrap();
+    fs::write(
+        root.0.join("lib/Tupfile"),
+        ": input.txt |> echo old-library > %o |> lib.o ../<sibling_libs>\n",
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("app/Tupfile"),
+        ": ../<sibling_libs> |> echo link-app > %o |> app.o\n",
+    )
+    .unwrap();
+    // The missing second target stops execution after parsing without starting tracing.
+    let update = tuporc(&root.0, &["upd", "app", "missing-target"]);
+    let stderr = String::from_utf8_lossy(&update.stderr);
+    assert!(
+        !update.status.success() && stderr.contains("Target not found: missing-target"),
+        "{stderr}"
+    );
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let producer_to_consumer: bool = conn
+        .query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM LiveNormalLink output
+                 JOIN Node producer ON producer.id = output.from_id
+                 JOIN Node artifact ON artifact.id = output.to_id
+                 JOIN LiveNormalLink member ON member.from_id = artifact.id
+                 JOIN LiveNormalLink input ON input.from_id = member.to_id
+                 JOIN Node consumer ON consumer.id = input.to_id
+                 WHERE producer.name = 'echo old-library > lib.o'
+                   AND artifact.name = 'lib.o'
+                   AND consumer.name LIKE 'echo link-app %'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        producer_to_consumer,
+        "app is missing its sibling library's producer"
+    );
+}
+
+#[test]
+fn scoped_parse_keeps_sibling_tupfile_dirty_until_reparsed() {
+    let root = sibling_workspace();
+    assert_success(tuporc(&root.0, &["parse"]));
+    for (file, rule) in [
+        (
+            "lib/Tupfile",
+            ": input.txt |> echo new-library > %o |> lib.o\n",
+        ),
+        (
+            "app/Tupfile",
+            ": ../lib/lib.o |> echo relink-app > %o |> app.o\n",
+        ),
+    ] {
+        let path = root.0.join(file);
+        let previous = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, rule).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(previous + Duration::from_millis(250)))
+            .unwrap();
+    }
+    let output = tuporc(&root.0, &["parse", "app"]);
+    let progress = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
+    assert_success(output);
+    assert_eq!(
+        progress
+            .lines()
+            .filter(|line| line.starts_with("Parsing ") && line.ends_with("app/Tupfile"))
+            .count(),
+        1,
+        "{progress}"
+    );
+    assert!(!progress.contains('\x1b'), "{progress}");
+    assert!(!progress.contains("Starting.."), "{progress}");
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let lib_tupfile = conn.fetch_node_by_path("./lib/Tupfile").unwrap();
+    let is_dirty = || {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM ModifyList WHERE id = ?)",
+            [lib_tupfile.get_id()],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(
+        is_dirty(),
+        "scoped parsing cleared the sibling's dirty marker"
+    );
+
+    assert_success(tuporc(&root.0, &["parse", "--skip-scan"]));
+    let library = conn.fetch_node_by_path("./lib/lib.o").unwrap();
+    let producer = conn.fetch_parent_rule(library.get_id()).unwrap();
+    assert_eq!(
+        conn.fetch_node_by_id(producer).unwrap().unwrap().get_name(),
+        "echo new-library > lib.o"
+    );
+    assert!(!is_dirty());
+}
+
+
+#[test]
+fn parser_panic_preserves_the_previous_graph() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-parse-rollback-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir_all(root.0.join("broken")).unwrap();
+    let good = root.0.join("Tupfile");
+    fs::write(root.0.join("out.txt"), "existing output").unwrap();
+    fs::write(root.0.join("input.txt"), "input").unwrap();
+    let broken = root.0.join("broken/Tupfile");
+    fs::write(&good, ": input.txt |> echo original > %o |> out.txt\n").unwrap();
+    fs::write(&broken, "# Initially valid\n").unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    fs::write(&good, ": input.txt |> echo replacement > %o |> out.txt\n").unwrap();
+    fs::write(&broken, "INVALID := $(wildcard /outside-workspace/*.cpp)\n").unwrap();
+    let result = tuporc(&root.0, &["parse"]);
+    assert!(!result.status.success());
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    assert!(diagnostic.contains("Tupfile parser panicked"), "{diagnostic}");
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let out = conn.fetch_node_by_path("./out.txt").unwrap();
+    let producer = conn.fetch_parent_rule(out.get_id()).unwrap();
+    let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
+    assert!(rule.get_name().contains("original"));
+    let (_, status, _) = conn.get_run_status().unwrap().unwrap();
+    assert_eq!(status, "failed");
+    drop(conn);
+    drop(pool);
+
+    fs::write(&broken, "include missing.tup\n").unwrap();
+    let result = tuporc(&root.0, &["parse", "-k"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("broken/Tupfile"));
+
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let out = conn.fetch_node_by_path("./out.txt").unwrap();
+    let producer = conn.fetch_parent_rule(out.get_id()).unwrap();
+    let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
+    assert!(rule.get_name().contains("replacement"));
+    let mut dirty_tupfiles = Vec::new();
+    conn.for_each_modified_tupfile(|tupfile| {
+        dirty_tupfiles.push(tupfile.get_name().to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(dirty_tupfiles, ["./broken/Tupfile"]);
+    drop(conn);
+    drop(pool);
+
+    fs::write(&broken, "# Fixed\n").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let out = conn.fetch_node_by_path("./out.txt").unwrap();
+    let producer = conn.fetch_parent_rule(out.get_id()).unwrap();
+    let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
+    assert!(rule.get_name().contains("replacement"));
+}
+
+#[test]
+fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-lua-group-inputs-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir_all(root.0.join("producer")).unwrap();
+    fs::create_dir(root.0.join("consumer")).unwrap();
+    fs::write(root.0.join("consumer/linked.dll"), "existing output").unwrap();
+    fs::write(
+        root.0.join("producer/Tupfile"),
+        ": |> echo a > %o |> a.lib ../<a_lib>\n\
+         : |> echo b > %o |> b.lib ../<b_lib>\n",
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("consumer/Tupfile"),
+        "DLIBS += $(formatpath ../<%B_lib>, ../producer/a.lib ../producer/b.lib)\n\
+         include link.lua\n",
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("consumer/link.lua"),
+        "tup:rule({extra_inputs = DLIBS}, [[echo '$$(wildcard $(PWD)/_private/!g' > %o]], {'linked.dll'})\n",
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let out = conn.fetch_node_by_path("./consumer/linked.dll").unwrap();
+    let linker = conn.fetch_parent_rule(out.get_id()).unwrap();
+    let rule = conn.fetch_node_by_id(linker).unwrap().unwrap();
+    assert!(rule.get_name().contains("$$(wildcard"));
+    let mut groups = Vec::new();
+    conn.for_each_link(|source, target| {
+        if i64::from(target) == linker {
+            if let Some(node) = conn.fetch_node_by_id(i64::from(source))? {
+                if *node.get_type() == tupdb::db::RowType::Group {
+                    groups.push(node.get_name().to_owned());
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    groups.sort();
+    assert_eq!(groups, ["a_lib", "b_lib"]);
 }

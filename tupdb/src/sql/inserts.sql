@@ -362,11 +362,19 @@ where nl.from_id = :glob_id
 -- <eos>
 
 -- name: prune_modifylist_of_non_rules_inner!
--- Prune the modify list of non-rules
+-- Parsed Tupfiles are unmarked individually. Keep deferred Tupfiles dirty.
 DELETE
 FROM ChangeList
 WHERE type NOT IN
-      (SELECT type_index FROM NodeType WHERE type = 'Rule' or type = 'Task');
+      (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task'))
+  AND NOT (
+      change = [:ModifyListChangeType:]
+      AND EXISTS (
+          SELECT 1 FROM Node
+          WHERE id = ChangeList.id
+            AND type = (SELECT type_index FROM NodeType WHERE type = 'TupF')
+      )
+  );
 -- <eos>
 -- name: mark_rules_depending_on_modified_groups_inner!
 -- Enrich the modify list with all rules that depend on modified groups

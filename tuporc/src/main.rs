@@ -68,6 +68,13 @@ impl TermProgress {
         TermProgress { mb, pb_main }.set_main_with_ticker(msg)
     }
 
+    pub fn plain() -> Self {
+        Self {
+            mb: MultiProgress::with_draw_target(ProgressDrawTarget::hidden()),
+            pb_main: ProgressBar::hidden(),
+        }
+    }
+
     pub fn get_main(&self) -> ProgressBar {
         self.pb_main.clone()
     }
@@ -179,12 +186,6 @@ impl TermProgress {
         }
         let status = style.apply_to(status);
         self.println(format!("\n{headline} {status}{details}"));
-    }
-
-    pub fn suspend(&self) {
-        self.mb.suspend(|| {
-            // no-op
-        });
     }
 
     pub fn clear(&self) {
@@ -427,12 +428,13 @@ fn main() -> Result<()> {
                         tx.commit()?;
                     }
                     let result = (|| -> Result<()> {
+                        // Refresh producers outside the requested targets before selecting rules.
                         let tupfiles = scan_and_get_modified_tupfiles(
                             &root,
                             connection_pool.clone(),
                             &term_progress,
                             skip_scan,
-                            &target,
+                            &[],
                         )?;
                         parse_tupfiles_in_db(connection_pool.clone(), tupfiles, &root, keep_going)?;
                         let exec_options = execute::ExecOptions {
@@ -567,7 +569,7 @@ fn scan_and_get_modified_tupfiles(
     connection_pool: TupConnectionPool,
     term_progress: &TermProgress,
     skip_scan: bool,
-    targets: &Vec<String>,
+    targets: &[String],
 ) -> Result<Vec<Node>> {
     if !skip_scan {
         scan::scan_root(root.as_path(), connection_pool.clone(), &term_progress)
