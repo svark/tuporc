@@ -79,7 +79,7 @@ pub enum SrcId {
 }
 #[derive(Debug, Clone)]
 pub(crate) enum NodeToInsert {
-    Rule(RuleDescriptor),
+    Rule(RuleDescriptor, Option<PathDescriptor>),
     #[allow(dead_code)]
     Tup(TupPathDescriptor),
     Group(GroupPathDescriptor),
@@ -111,7 +111,7 @@ impl NodeToInsert {
     /// get the name of the node to insert in the database
     pub fn get_name(&self, read_write_buffer_objects: &ReadWriteBufferObjects) -> String {
         match self {
-            NodeToInsert::Rule(r) => read_write_buffer_objects.get_rule(r).get_rule_str(),
+            NodeToInsert::Rule(r, _) => read_write_buffer_objects.get_rule(r).get_rule_str(),
             NodeToInsert::Tup(t) => read_write_buffer_objects
                 .get_tup_path(t)
                 .file_name()
@@ -144,7 +144,7 @@ impl NodeToInsert {
 
     pub fn get_id(&self) -> i64 {
         match self {
-            NodeToInsert::Rule(r) => r.to_u64() as i64,
+            NodeToInsert::Rule(r, _) => r.to_u64() as i64,
             NodeToInsert::Tup(t) => t.to_u64() as i64,
             NodeToInsert::Group(g) => g.to_u64() as i64,
             NodeToInsert::GeneratedFile(p, _, _) => p.to_u64() as i64,
@@ -160,7 +160,7 @@ impl NodeToInsert {
 
     pub fn get_row_type(&self) -> RowType {
         match self {
-            NodeToInsert::Rule(_) => Rule,
+            NodeToInsert::Rule(..) => Rule,
             NodeToInsert::Tup(_) => TupF,
             NodeToInsert::Group(_) => Group,
             NodeToInsert::GeneratedFile(_, _, _) => GenF,
@@ -186,7 +186,7 @@ impl NodeToInsert {
         read_write_buffer_objects: &ReadWriteBufferObjects,
     ) -> Result<i64> {
         match self {
-            NodeToInsert::Rule(r) => {
+            NodeToInsert::Rule(r, _) => {
                 let tup_id = read_write_buffer_objects.get_rule(r).get_tup_file_desc();
                 cross_ref_maps
                     .get_tup_db_id(&tup_id)
@@ -227,7 +227,15 @@ impl NodeToInsert {
     }
     pub fn get_display_str(&self, read_write_buffer_objects: &ReadWriteBufferObjects) -> String {
         match self {
-            NodeToInsert::Rule(r) => read_write_buffer_objects.get_rule(r).get_display_str(),
+            NodeToInsert::Rule(r, primary_target) => {
+                let display = read_write_buffer_objects.get_rule(r).get_display_str();
+                if display.trim().is_empty() {
+                    if let Some(target) = primary_target {
+                        return read_write_buffer_objects.get_path(target).file_name().to_string();
+                    }
+                }
+                display
+            }
             NodeToInsert::Env(e) => read_write_buffer_objects.get_env_value(e),
             NodeToInsert::Glob(g, _, _) => read_write_buffer_objects.get_recursive_glob_str(g),
             _ => "".to_string(),
@@ -235,7 +243,7 @@ impl NodeToInsert {
     }
     fn get_flags(&self, read_write_buffer_objects: &ReadWriteBufferObjects) -> String {
         match self {
-            NodeToInsert::Rule(r) => read_write_buffer_objects
+            NodeToInsert::Rule(r, _) => read_write_buffer_objects
                 .get_rule(r)
                 .get_flags()
                 .to_string(),
@@ -247,7 +255,7 @@ impl NodeToInsert {
         read_write_buffer_objects: &ReadWriteBufferObjects,
     ) -> PathDescriptor {
         match self {
-            NodeToInsert::Rule(r) => read_write_buffer_objects.get_rule(r).get_parent_id(),
+            NodeToInsert::Rule(r, _) => read_write_buffer_objects.get_rule(r).get_parent_id(),
             NodeToInsert::Tup(t) => read_write_buffer_objects.get_tup_parent_id(t),
             NodeToInsert::Group(g) => read_write_buffer_objects.get_group_parent_id(g),
             NodeToInsert::GeneratedFile(p, _, _) => read_write_buffer_objects.get_parent_id(p),
@@ -401,7 +409,7 @@ impl NodeToInsert {
 
     pub fn update_crossref(&self, crossref: &mut CrossRefMaps, id: i64, parid: i64) {
         match self {
-            NodeToInsert::Rule(r) => {
+            NodeToInsert::Rule(r, _) => {
                 crossref.add_rule_xref(r.clone(), id, parid);
             }
             NodeToInsert::Tup(td) => {
@@ -2262,8 +2270,8 @@ impl Collector {
         }
     }
 
-    fn collect_rule(&mut self, p: &RuleDescriptor, _hash: Option<String>) {
-        self.nodes_to_insert.push(NodeToInsert::Rule(p.clone()));
+    fn collect_rule(&mut self, p: &RuleDescriptor, primary_target: Option<&PathDescriptor>) {
+        self.nodes_to_insert.push(NodeToInsert::Rule(p.clone(), primary_target.cloned()));
     }
     fn collect_task(&mut self, p: &TaskDescriptor, _hash: Option<String>) {
         self.nodes_to_insert.push(NodeToInsert::Task(p.clone()));
@@ -2321,7 +2329,7 @@ impl Collector {
             );
         }
     }
-    fn add_rule_node(&mut self, rule_desc: &RuleDescriptor, hash: Option<String>) {
+    fn add_rule_node(&mut self, rule_desc: &RuleDescriptor, primary_target: Option<&PathDescriptor>) {
         let rule_formula = self.read_write_buffer_objects.get_rule(rule_desc);
         let name = rule_formula.get_rule_str();
         let ref ph = self.read_write_buffer_objects;
@@ -2339,7 +2347,7 @@ impl Collector {
                     rule_ref
                 );
             }
-            self.collect_rule(rule_desc, hash);
+            self.collect_rule(rule_desc, primary_target);
         }
     }
     pub(crate) fn add_group(&mut self, p0: Option<GroupPathDescriptor>) {
@@ -2466,7 +2474,7 @@ fn collect_nodes_to_insert(
             let rule_ref = rl.get_rule_ref();
             let tup_desc = rule_ref.get_tupfile_desc();
             //let dir = get_dir(&tup_desc, &crossref)?;
-            collector.add_rule_node(rd, None);
+            collector.add_rule_node(rd, rl.first_primary_target());
             for p in rl.get_targets() {
                 collector.add_output(p, SrcId::RuleId(rl.get_rule_desc().clone()))?
             }

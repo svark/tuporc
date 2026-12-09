@@ -67,6 +67,10 @@ fn imported_environment_values_are_available_during_parse() {
     let producer = conn.fetch_parent_rule(out.get_id()).unwrap();
     let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
     assert_eq!(rule.get_name(), "echo from_env from_default > bin/layout/out.txt");
+    let display: String = conn
+        .query_row("SELECT display_str FROM LiveNode WHERE id = ?1", [producer], |row| row.get(0))
+        .unwrap();
+    assert_eq!(display, "out.txt");
     let mut outputs = Vec::new();
     conn.for_each_rule_output(producer, |output| {
         outputs.push(output.get_name().to_owned());

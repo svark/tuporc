@@ -1161,10 +1161,19 @@ fn check_required_outputs(paths: &[String]) -> std::result::Result<(), String> {
 
 fn rule_label(rule: &Node) -> Cow<'_, str> {
     let display = rule.get_display_str().trim();
-    if display.is_empty() {
-        Cow::Owned(format!("Rule {}", rule.get_id()))
+    if !display.is_empty() {
+        return Cow::Borrowed(display);
+    }
+
+    const PREVIEW_CHARS: usize = 40;
+    let command = rule.get_name().trim();
+    let first_line = command.lines().next().unwrap_or_default();
+    let end = first_line.char_indices().nth(PREVIEW_CHARS)
+        .map_or(first_line.len(), |(index, _)| index);
+    if end < command.len() {
+        Cow::Owned(format!("{}...", &command[..end]))
     } else {
-        Cow::Borrowed(display)
+        Cow::Borrowed(command)
     }
 }
 
@@ -1727,8 +1736,8 @@ mod execution_progress_tests {
     }
 
     #[test]
-    fn timeout_reports_the_rule_id_when_display_text_is_missing() {
-        let command = "while :; do :; done";
+    fn timeout_reports_a_short_command_preview_when_display_text_is_missing() {
+        let command = "while :; do :; done # a command long enough to be truncated";
         let rule = Node::new_rule(1, 1, command.to_owned(), String::new(), String::new(), 1);
         let progress = TermProgress::new("test");
         progress.set_main_len(1, "Executing rules");
@@ -1747,7 +1756,7 @@ mod execution_progress_tests {
         assert_eq!(progress.get_main().position(), 1);
         let error = poisoned.take_errors().unwrap().to_string();
         assert!(error.contains("timed out"));
-        assert!(error.contains("Rule 1 Fail"));
+        assert!(error.contains("while :; do :; done # a command long eno... Fail"));
         assert!(!error.contains(command));
     }
 
