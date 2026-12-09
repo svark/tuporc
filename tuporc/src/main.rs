@@ -39,6 +39,7 @@ use tupparser::buffers::NormalPath;
 use tupparser::locate_file;
 #[cfg(windows)]
 mod elevation;
+mod build_log;
 mod execute;
 mod monitor;
 mod parse;
@@ -167,6 +168,7 @@ impl TermProgress {
     }
 
     pub fn println(&self, msg: impl AsRef<str>) {
+        build_log::line(format_args!("{}", msg.as_ref()));
         if self.mb.is_hidden() {
             println!("{}", msg.as_ref());
         } else {
@@ -258,7 +260,11 @@ enum Action {
         skip_scan: bool,
         
         #[clap(short = 't', long = "timeout", default_value = "3600")]
-        timeout: u64
+        timeout: u64,
+
+        /// Write build messages to this path relative to the workspace root.
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
     #[cfg(windows)]
     #[clap(about = "Manage the per-sign-in ETW daemon")]
@@ -294,12 +300,20 @@ fn is_tupfile<S: AsRef<str>>(s: S) -> bool {
 }
 
 fn main() -> Result<()> {
+    run().inspect_err(|error| build_log::line(format_args!("Error: {error:?}")))
+}
+
+fn run() -> Result<()> {
     let args = Args::parse();
     #[cfg(windows)]
     if let Some(bootstrap) = args.trace_helper {
         return elevation::trace_daemon(&bootstrap);
     }
-    env_logger::init();
+    let mut logger = env_logger::Builder::from_default_env();
+    if matches!(&args.command, Some(Action::Upd { log_file: Some(_), .. })) {
+        logger.target(env_logger::Target::Pipe(Box::new(build_log::LogStderr)));
+    }
+    logger.init();
     log_sqlite_version();
     let db_pool_size = args.db_pool_size;
     if let Some(act) = args.command.or_else(|| {
@@ -309,6 +323,7 @@ fn main() -> Result<()> {
             num_jobs: num_cpus::get(),
             skip_scan: false,
             timeout: 3600,
+            log_file: None,
         })
     }) {
         match act {
@@ -406,12 +421,18 @@ fn main() -> Result<()> {
                 num_jobs,
                 skip_scan,
                 timeout,
+                log_file,
             } => {
                 #[cfg(windows)]
                 elevation::require_unelevated()?;
                 let root = change_root_update_targets(&mut target)?;
                 let _build_lock = lock_for_build(&root)?;
-                println!("Updating db {}", target.join(" "));
+                if let Some(path) = log_file {
+                    let path = root.join(path);
+                    build_log::start(&path)
+                        .wrap_err_with(|| format!("Could not open build log {}", path.display()))?;
+                }
+                build_log::stdout(format_args!("Updating db {}", target.join(" ")));
                 let term_progress = TermProgress::new("Building ");
                 {
                     let connection_pool = start_tup_connection(args.db_pool_size)
@@ -524,7 +545,7 @@ fn main() -> Result<()> {
             }
         }
     }
-    println!("Done");
+    build_log::stdout(format_args!("Done"));
     Ok(())
 }
 

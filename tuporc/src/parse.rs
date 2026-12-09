@@ -47,7 +47,7 @@ pub fn cancel_flag() -> &'static Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         let handler_flag = flag.clone();
         if let Err(e) = ctrlc::try_set_handler(move || {
-            eprintln!("Ctrl-C pressed, cancelling...");
+            crate::build_log::stderr(format_args!("Ctrl-C pressed, cancelling..."));
             handler_flag.store(true, Ordering::SeqCst)
         }) {
             log::warn!("Ctrl-C handler already set: {}", e);
@@ -844,7 +844,7 @@ impl PathSearcher for DbPathSearcher {
             for tupr in tuprs {
                 if let Ok((dirid_, name)) = conn
                     .fetch_closest_parent(tupr, dirid)
-                    .inspect_err(|e| eprintln!("Error while looking for TupRules: {}", e))
+                    .inspect_err(|error| crate::build_log::stderr(format_args!("Error while looking for TupRules: {error}")))
                 {
                     debug!("tup rules node  : {} dir:{}", name, dirid_);
                     let node_dir = conn.fetch_dirpath(dirid_)

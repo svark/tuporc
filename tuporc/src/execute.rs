@@ -361,7 +361,7 @@ pub(crate) fn execute_targets(
         .collect::<DbResult<Vec<Node>>>()?;
     if rule_nodes.is_empty() {
         exec_options.term_progress.finish_main("Nothing to do");
-        println!("Nothing to do");
+        crate::build_log::stdout(format_args!("Nothing to do"));
         return Ok(());
     }
     if !target.is_empty() && target_ids.is_empty() {
@@ -817,7 +817,7 @@ fn exec_nodes_to_run(
     let mut valid_rules = rule_nodes;
     valid_rules.retain(|rule| rule_is_requested(rule.get_id(), target_ids, fwd_refs, dag));
     if valid_rules.is_empty() {
-        println!("No rules to run!");
+        crate::build_log::stdout(format_args!("No rules to run!"));
         return Ok(());
     }
     let mut topo_order = HashMap::new();
@@ -1614,7 +1614,7 @@ fn verify_node_io(
         for inp in &inps {
             let path = inp.get_name();
             if !observed_inputs.contains(workspace_path(path)) {
-                eprintln!("Proc:{ch_id} file {path} was not read by rule {node_name}");
+                crate::build_log::stderr(format_args!("Proc:{ch_id} file {path} was not read by rule {node_name}"));
             }
         }
     }
@@ -1623,9 +1623,9 @@ fn verify_node_io(
         if io_vec.iter().any(|(mapped_path, kind)| {
             *kind == EventType::MapFile as u8 && same_workspace_path(mapped_path, path)
         }) {
-            eprintln!("Proc:{ch_id} Rule {node_name} mapped {path}, but no write was recorded");
+            crate::build_log::stderr(format_args!("Proc:{ch_id} Rule {node_name} mapped {path}, but no write was recorded"));
         } else {
-            eprintln!("Proc:{ch_id} No write was recorded for {path} by rule {node_name}");
+            crate::build_log::stderr(format_args!("Proc:{ch_id} No write was recorded for {path} by rule {node_name}"));
         }
     }
     Ok(())
