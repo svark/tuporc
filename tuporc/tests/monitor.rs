@@ -181,3 +181,54 @@ fn monitored_header_schedules_compile_and_link_without_reparsing() {
     commands.sort_unstable();
     assert_eq!(commands, ["echo compile > out.o", "echo link > out.lib"]);
 }
+
+#[test]
+fn reinit_requires_an_idle_workspace_and_keeps_outputs_with_g() {
+    let workspace = Workspace::new();
+    let root = &workspace.0;
+    let generated = root.join("generated.o");
+    fs::write(&generated, "prebuilt").unwrap();
+    fs::write(root.join("input.txt"), "source").unwrap();
+    fs::write(
+        root.join("Tupfile"),
+        ": input.txt |> echo build > %o |> generated.o\n",
+    )
+    .unwrap();
+    workspace.run(root, &["parse"]);
+    let assert_blocked = |message: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_tuporc"))
+            .current_dir(root)
+            .arg("re-init")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(message),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_to_string(&generated).unwrap(), "prebuilt");
+        assert!(root.join(".tup/db").is_file());
+    };
+    {
+        let build_lock = OpenOptions::new()
+            .write(true)
+            .open(root.join(".tup/build_lock"))
+            .unwrap();
+        build_lock.lock().unwrap();
+        assert_blocked("Another Tup build is active");
+    }
+    workspace.run(root, &["monitor", "start"]);
+    assert_blocked("workspace monitor is active");
+    workspace.run(root, &["monitor", "stop"]);
+
+    workspace.run(root, &["re-init", "-g"]);
+    assert_eq!(fs::read_to_string(generated).unwrap(), "prebuilt");
+    let db = root.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let nodes: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT count(*) FROM Node", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(nodes, 0);
+}

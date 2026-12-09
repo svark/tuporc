@@ -455,11 +455,17 @@ impl<'a> MiscStatements for TupConnectionRef<'a> {
 }
 
 pub fn delete_db() -> DbResult<()> {
-    std::fs::remove_dir_all(".tup").map_err(|e| {
-        AnyError::from(format!(
-            "Failed to remove existing .tup directory during reinit: {e}"
-        ))
-    })?;
+    // The reset keeps the workspace locked until both databases are recreated.
+    for database in [TUP_DB, IO_DB] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = format!("{database}{suffix}");
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(AnyError::from(format!("Failed to remove {path}: {error}"))),
+            }
+        }
+    }
     Ok(())
 }
 // Handle the tup init subcommand. This creates the file .tup\db and adds the tables

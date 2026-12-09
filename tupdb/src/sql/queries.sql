@@ -195,7 +195,13 @@ SELECT Node.id,
 from LiveNode as Node
          inner join DirPathBuf on (Node.dir = DirPathBuf.id)
 where Node.srcid = :rule_id
-  and Node.type = (SELECT type_index from NodeType where type = 'GenF');
+  and Node.type = (SELECT type_index from NodeType where type = 'GenF')
+UNION ALL
+SELECT Node.id, Node.dir, Node.type, Node.name, Node.mtime_ns
+FROM LiveNormalLink AS link
+JOIN LiveNode AS Node ON Node.id = link.to_id
+WHERE link.from_id = :rule_id
+  AND Node.type = (SELECT type_index FROM NodeType WHERE type = 'Excl');
 -- <eos>
 
 -- name: for_each_rule_input_inner&

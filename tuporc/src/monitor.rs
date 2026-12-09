@@ -96,6 +96,14 @@ fn state(root: &Path) -> Result<State> {
     Ok(State::Stopped)
 }
 
+pub(crate) fn lock_stopped(root: &Path) -> Result<File> {
+    let control = open_lock(root, CONTROL_LOCK)?;
+    if !acquire(&control)? || state(root)? != State::Stopped {
+        bail!("The workspace monitor is active. Run 'tuporc monitor stop' before reinitializing.");
+    }
+    Ok(control)
+}
+
 fn print_state(root: &Path, state: State) {
     let status = match state {
         State::Stopped => "stopped",

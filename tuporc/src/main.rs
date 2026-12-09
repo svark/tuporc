@@ -315,8 +315,11 @@ fn main() -> Result<()> {
                 init_db().wrap_err("Failed to initialize .tup/db")?;
             }
             Action::ReInit { keep_gen_files } => {
+                change_root()?;
+                let root = current_dir()?;
+                let _monitor_control = monitor::lock_stopped(&root)?;
+                let _build_lock = lock_for_build(&root)?;
                 {
-                    change_root()?;
                     let pool = start_tup_connection(db_pool_size)
                         .wrap_err("Failed to connect to tup database during reinitialization")?;
                     let conn = pool
@@ -347,22 +350,21 @@ fn main() -> Result<()> {
                         })?;
                     }
                 }
-                delete_db().wrap_err("Reinit: failed to delete existing .tup directory")?;
+                delete_db().wrap_err("Reinit: failed to delete the workspace databases")?;
                 init_db().wrap_err("Reinit: failed to initialize .tup/db")?;
             }
             Action::Scan {
                 num_jobs: _num_jobs,
             } => {
                 change_root()?;
+                let root = current_dir()?;
+                let _workspace_lock = lock_workspace(&root)?;
                 let pool = start_tup_connection(args.db_pool_size)
                     .wrap_err("Scan action: could not establish connection to .tup/db")?;
-                let root = current_dir()?;
 
                 let term_progress = TermProgress::new("Scanning for files");
-                match scan::scan_root(root.as_path(), pool, &term_progress) {
-                    Err(e) => eprintln!("{}", e),
-                    Ok(()) => println!("Scan was successful"),
-                };
+                scan::scan_root(&root, pool, &term_progress).wrap_err("Scan failed")?;
+                println!("Scan was successful");
             }
             Action::Parse {
                 mut target,
@@ -626,11 +628,14 @@ fn lock_for_build(root: &Path) -> Result<(File, File)> {
             return Err(error).wrap_err("Failed to acquire the workspace build lock");
         }
     }
-    // Only foreground commands claim the build lock. Wait for any monitor write
-    // to finish before using the workspace database.
+    // Build commands reject other builds and wait for scans and monitor writes.
+    Ok((file, lock_workspace(root)?))
+}
+
+fn lock_workspace(root: &Path) -> Result<File> {
     let workspace = monitor::open_workspace_lock(root)?;
     workspace
         .lock()
         .wrap_err("Failed to acquire the workspace database lock")?;
-    Ok((file, workspace))
+    Ok(workspace)
 }

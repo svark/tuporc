@@ -310,7 +310,7 @@ impl Default for ExecOptions {
 
 pub(crate) fn execute_targets(
     connection_pool: &TupConnectionPool,
-    target: &Vec<String>,
+    target: &[String],
     root: PathBuf,
     exec_options: &ExecOptions,
 ) -> Result<()> {
@@ -323,6 +323,7 @@ pub(crate) fn execute_targets(
         prepare_for_execution(connection_pool.clone(), &exec_options.term_progress)?;
 
     let tup_connection = connection_pool.get()?;
+    let target_ids = get_target_ids(&tup_connection, &root, target)?;
     let tup_connection_ref = tup_connection.as_ref();
     let conn_wrapper = ConnWrapper::new(&tup_connection_ref);
     let f = |node: Node| -> DbResult<Node> {
@@ -363,6 +364,9 @@ pub(crate) fn execute_targets(
         println!("Nothing to do");
         return Ok(());
     }
+    if !target.is_empty() && target_ids.is_empty() {
+        return Err(eyre!("No rules found for targets: {:?}", target));
+    }
     drop(tup_connection);
     let _ = exec_nodes_to_run(
         connection_pool.clone(),
@@ -370,7 +374,7 @@ pub(crate) fn execute_targets(
         &node_bimap,
         &dag,
         root.as_path(),
-        &target,
+        &target_ids,
         &exec_options,
         io_conn,
     )?;
@@ -566,7 +570,7 @@ impl ProcReceivers {
     }
 }
 
-fn get_target_ids(conn: &TupConnection, root: &Path, targets: &Vec<String>) -> Result<Vec<i64>> {
+fn get_target_ids(conn: &TupConnection, root: &Path, targets: &[String]) -> Result<Vec<i64>> {
     let dir = std::env::current_dir()?;
     let bo = BufferObjects::new(root);
     let dir_desc = bo
@@ -693,7 +697,7 @@ fn exec_nodes_to_run(
     fwd_refs: &BiMap<i32, incremental_topo::Node>,
     dag: &IncrementalTopo,
     root: &Path,
-    target: &Vec<String>,
+    target_ids: &[i64],
     exec_options: &ExecOptions,
     io_conn: TupConnection,
 ) -> Result<()> {
@@ -704,10 +708,6 @@ fn exec_nodes_to_run(
     let term_progress = &exec_options.term_progress;
     let timeout =  &exec_options.timeout;
     let conn = connection_pool.get()?;
-    let target_ids = get_target_ids(&conn, root, target)?;
-    if !target.is_empty() && target_ids.is_empty() {
-        return Err(eyre!("No rules found for targets: {:?}", target));
-    }
     let (trace_sender, trace_receiver) = crossbeam::channel::unbounded();
     let (completed_child_id_sender, completed_child_id_receiver) = crossbeam::channel::unbounded();
     let (spawned_child_id_sender, spawned_child_id_receiver) = crossbeam::channel::unbounded();
@@ -1337,9 +1337,10 @@ fn verify_node_io(
         let mut message = format!(
             "No workspace file I/O was recorded for process {ch_id} after the trace was drained. {coverage}"
         );
-        if !outs.is_empty() {
+        let mut declared_outputs = outs.iter().filter(|output| output.get_type() != &Excluded).peekable();
+        if declared_outputs.peek().is_some() {
             message.push_str("\nDeclared outputs:");
-            for output in outs {
+            for output in declared_outputs {
                 message.push_str("\n  ");
                 message.push_str(output.get_name());
                 let state = match std::fs::metadata(output.get_name()).map(|metadata| metadata.is_file()) {
@@ -1356,9 +1357,10 @@ fn verify_node_io(
     let unwritten_outputs = if node.get_type() == &RowType::Rule {
         outs.iter()
             .filter(|out| {
-                !io_vec.iter().any(|(path, kind)| {
-                    *kind == EventType::Write as u8 && same_workspace_path(path, out.get_name())
-                })
+                out.get_type() != &Excluded
+                    && !io_vec.iter().any(|(path, kind)| {
+                        *kind == EventType::Write as u8 && same_workspace_path(path, out.get_name())
+                    })
             })
             .collect::<Vec<_>>()
     } else {
@@ -1439,11 +1441,12 @@ fn declared_matches_input(io_vec: &Vec<(String, u8)>, name: &str) -> bool {
 fn output_matches_declared(outs: &Vec<Node>, file_node_name: &String) -> bool {
     for out in outs.iter() {
         if out.get_type().eq(&Excluded) {
-            let exclude_pattern = out.get_name().to_string();
-            let re = Regex::new(&*exclude_pattern).unwrap();
-            if re.is_match(file_node_name) {
+            let path = file_node_name.replace('\\', "/");
+            let path = path.strip_prefix("./").unwrap_or(&path);
+            if Regex::new(out.get_name()).is_ok_and(|regex| regex.is_match(path)) {
                 return true;
             }
+            continue;
         }
         if same_workspace_path(out.get_name(), file_node_name) {
             return true;
@@ -1641,11 +1644,16 @@ mod execution_progress_tests {
                  CREATE TABLE LinkPresentList (from_id INTEGER, to_id INTEGER, srcid INTEGER);
                  INSERT INTO NodeType VALUES ({file_type}, 'File', 'FILE_SYS');
                  INSERT INTO NodeType VALUES ({gen_file}, 'GenF', 'FILE_SYS');
+                 INSERT INTO NodeType VALUES ({exclusion_type}, 'Excl', 'TUPLANG');
                  INSERT INTO DirPathBuf VALUES (1, './lib');
                  INSERT INTO LiveNode VALUES (42, 1, {rule_type}, 'link', 0, 1, '');
                  INSERT INTO LiveNode VALUES (43, 1, {gen_file}, 'sample.lib', 0, 42, '');
                  INSERT INTO LiveNode VALUES (44, 1, {file_type}, 'sample.h', 0, NULL, '');
-                 INSERT INTO LiveNode VALUES (45, 1, {gen_file}, 'other.lib', 0, 99, '');"
+                 INSERT INTO LiveNode VALUES (45, 1, {gen_file}, 'other.lib', 0, 99, '');
+                 INSERT INTO LiveNode VALUES (46, 1, {exclusion_type}, '^lib/sample[.]exp$', 0, NULL, '');
+                 INSERT INTO LiveNormalLink VALUES (42, 46);
+                 INSERT INTO NormalLink VALUES (42, 46, 1, {exclusion_type}, 1);",
+                exclusion_type = Excluded as u8,
             ))
             .unwrap();
         let rule = Node::new_rule(42, 1, "link".into(), "Link library".into(), String::new(), 1);
@@ -1687,6 +1695,14 @@ mod execution_progress_tests {
                 (header, EventType::Read as u8),
             )
             .unwrap();
+        let outputs = checker.fetch_outputs(42).unwrap();
+        assert!(output_matches_declared(&outputs, &r"lib\sample.exp".to_owned()));
+        assert!(!output_matches_declared(&outputs, &"other/sample.exp".to_owned()));
+        assert!(!output_matches_declared(&outputs, &"lib/sampleXexp".to_owned()));
+        io_conn.conn.execute(
+            "INSERT INTO DynIO VALUES ('lib/sample.exp', 1234, 0, ?)",
+            [EventType::Write as u8],
+        ).unwrap();
         // A later process reused the PID. Its events must stay out of this rule.
         io_conn.conn.execute(
             "INSERT INTO DynIO VALUES ('./unrelated.obj', 1234, 1, ?)",

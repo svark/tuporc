@@ -1087,6 +1087,9 @@ fn add_links_from_to_rules_and_groups(
                 link_collector.add_output_to_group_link(p, &group_desc, &tup_desc);
             }
         }
+        for p in rl.get_excluded_targets() {
+            link_collector.add_output_to_rule_link(rd, p, &tup_desc);
+        }
         for s in rl.get_sources() {
             link_collector.add_input_to_rule_link(s, rd, &tup_desc);
             link_collector.add_group_to_rule_link(s, rd, &tup_desc);
@@ -1190,8 +1193,9 @@ pub fn gather_modified_tupfiles(
         if target_dirs_and_names.is_empty()
             || target_dirs_and_names
                 .iter()
-                .any(|x| n.get_name().strip_prefix(x.as_str()).is_some())
+                .any(|target| Path::new(n.get_name()).starts_with(target))
         {
+            debug!("tupfile at target{}", n.get_name());
             tupfiles.push(n);
         }
         Ok(())
