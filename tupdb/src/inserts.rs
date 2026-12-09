@@ -341,8 +341,7 @@ impl LibSqlInserts for Connection {
         Ok(())
     }
     fn mark_rule_succeeded(&self, rule_id: i64) -> Result<()> {
-        self.insert_or_ignore_into_success_list(rule_id)?;
-        self.mark_genfile_as_modified_inner(rule_id)?;
+        self.clear_succeeded_rule_inner(rule_id)?;
         Ok(())
     }
     fn mark_present(&self, id: i64, rtype: &RowType) -> Result<()> {
@@ -355,7 +354,7 @@ impl LibSqlInserts for Connection {
     }
 
     fn update_mtime(&self, nodeid: i64, mtime: i64) -> DbResult<()> {
-        self.update_mtime_ns(nodeid, mtime)?;
+        self.update_mtime_ns(mtime, nodeid)?;
         Ok(())
     }
 

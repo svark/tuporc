@@ -56,9 +56,6 @@ impl PoisonedState {
             errors: Arc::new(Mutex::new(Vec::new())),
         }
     }
-    fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Relaxed) || cancel_flag().load(Ordering::Relaxed)
-    }
     fn record_error(&self, err: Report) {
         let mut guard = self.errors.lock();
         guard.push(err);
@@ -324,6 +321,9 @@ pub(crate) fn execute_targets(
 
     let tup_connection = connection_pool.get()?;
     let target_ids = get_target_ids(&tup_connection, &root, target)?;
+    reschedule_stale_presence_outputs(&tup_connection, &root, |owner| {
+        rule_is_requested(owner, &target_ids, &node_bimap, &dag)
+    })?;
     let tup_connection_ref = tup_connection.as_ref();
     let conn_wrapper = ConnWrapper::new(&tup_connection_ref);
     let f = |node: Node| -> DbResult<Node> {
@@ -382,6 +382,91 @@ pub(crate) fn execute_targets(
     Ok(())
 }
 
+fn rule_is_requested(
+    rule_id: i64,
+    targets: &[i64],
+    rule_nodes: &BiHashMap<i32, N>,
+    dag: &IncrementalTopo,
+) -> bool {
+    if targets.is_empty() {
+        return true;
+    }
+    rule_nodes.get_by_left(&(rule_id as i32)).is_some_and(|rule| {
+        targets.iter().any(|&target_id| {
+            target_id == rule_id
+                || rule_nodes.get_by_left(&(target_id as i32)).is_some_and(|target| {
+                    dag.contains_transitive_dependency(rule, target)
+                })
+        })
+    })
+}
+
+const VERIFIED_OUTPUT_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS VerifiedOutput (
+        output_id INTEGER PRIMARY KEY REFERENCES Node(id) ON DELETE CASCADE,
+        rule_id INTEGER NOT NULL REFERENCES Node(id) ON DELETE CASCADE,
+        hash TEXT NOT NULL
+    )";
+
+fn reschedule_stale_presence_outputs(
+    conn: &TupConnection,
+    root: &Path,
+    is_requested: impl Fn(i64) -> bool,
+) -> Result<()> {
+    conn.execute_batch(VERIFIED_OUTPUT_SCHEMA)?;
+    let mut stale_owners = HashSet::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT rule.id, dir.name, output.name, verified.hash
+             FROM LiveNode rule
+             JOIN LiveNode output ON output.srcid = rule.id
+             JOIN DirPathBuf dir ON dir.id = output.dir
+             LEFT JOIN VerifiedOutput verified
+               ON verified.output_id = output.id AND verified.rule_id = rule.id
+             WHERE rule.type = ?1 AND output.type = ?2 AND instr(rule.flags, ?3) > 0
+               AND NOT EXISTS (SELECT 1 FROM ModifyList WHERE id = rule.id)",
+        )?;
+        let outputs = stmt.query_map(
+            (
+                RowType::Rule as u8,
+                RowType::GenF as u8,
+                tupparser::OUTPUT_PRESENCE_FLAG.to_string(),
+            ),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?;
+        for output in outputs {
+            let (owner, directory, filename, saved_hash) = output?;
+            if stale_owners.contains(&owner) || !is_requested(owner) {
+                continue;
+            }
+            let path = root.join(directory).join(filename);
+            // A file replacement can preserve its modification time.
+            if saved_hash.is_none_or(|saved| {
+                !tupparser::transform::compute_hash(&path).is_ok_and(|current| current == saved)
+            }) {
+                debug!("Scheduling owner {owner}: output {} is stale", path.display());
+                stale_owners.insert(owner);
+            }
+        }
+    }
+    if !stale_owners.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        for owner in stale_owners {
+            tx.mark_modified(owner, &RowType::Rule)?;
+        }
+        tx.mark_rules_with_changed_io()?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct ProcReceivers {
     child_id_receiver: Receiver<(u32, (i64, String, bool))>,
@@ -410,8 +495,8 @@ impl ProcReceivers {
     fn is_empty(&self) -> bool {
         self.end_completed_child_ids && self.end_spawned_child_ids && self.end_trace
     }
-    fn should_stop_trace(&self) -> bool {
-        self.end_completed_child_ids && self.end_spawned_child_ids && !self.end_trace
+    fn commands_finished(&self) -> bool {
+        self.end_completed_child_ids && self.end_spawned_child_ids
     }
 
     fn get_index<'a, P: 'a>(
@@ -525,7 +610,6 @@ impl ProcReceivers {
         rule_generations: &mut HashMap<u32, u32>,
         io_conn: &mut IoConn,
         children: &mut std::collections::BTreeSet<u32>,
-        poisoned: &PoisonedState,
     ) -> Result<(usize, usize, usize)> {
         {
             let ref mut sel = Select::new();
@@ -559,9 +643,6 @@ impl ProcReceivers {
                     }
                 }
                 if self.should_break(index_spawned_child, index_trace, index_child_ids) {
-                    break;
-                }
-                if poisoned.is_poisoned() {
                     break;
                 }
             }
@@ -598,6 +679,7 @@ struct RunningChild {
     display: String,
     command_output: String,
     directory: PathBuf,
+    required_outputs: Vec<String>,
     started: Instant,
     stdout: Option<OutputReader>,
     stderr: Option<OutputReader>,
@@ -641,8 +723,22 @@ fn execute_rule(
     dirpath: &Path,
     spawned_child_id_sender: &crossbeam::channel::Sender<u32>,
     children: &mut Vec<Arc<Mutex<RunningChild>>>,
+    declared_outputs: Vec<String>,
     verbose: bool,
 ) -> Result<()> {
+    for path in &declared_outputs {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.is_dir() {
+                std::fs::create_dir_all(parent)
+                    .wrap_err_with(|| format!("Could not create output directory {}", parent.display()))?;
+            }
+        }
+    }
+    let required_outputs = if rule_node.get_flags().contains(tupparser::OUTPUT_PRESENCE_FLAG) {
+        declared_outputs
+    } else {
+        Vec::new()
+    };
     let command_line = rule_node.get_name();
     let mut cmd = tupcompat::shell(command_line);
     cmd.current_dir(dirpath);
@@ -684,6 +780,7 @@ fn execute_rule(
         display: rule_label(rule_node).to_owned(),
         command_output: rule_command_output(rule_node, verbose),
         directory: dirpath.to_owned(),
+        required_outputs,
         started: Instant::now(),
         stdout: Some(stdout),
         stderr: Some(stderr),
@@ -693,7 +790,7 @@ fn execute_rule(
 
 fn exec_nodes_to_run(
     connection_pool: TupConnectionPool,
-    mut rule_nodes: Vec<Node>,
+    rule_nodes: Vec<Node>,
     fwd_refs: &BiMap<i32, incremental_topo::Node>,
     dag: &IncrementalTopo,
     root: &Path,
@@ -711,34 +808,11 @@ fn exec_nodes_to_run(
     let (trace_sender, trace_receiver) = crossbeam::channel::unbounded();
     let (completed_child_id_sender, completed_child_id_receiver) = crossbeam::channel::unbounded();
     let (spawned_child_id_sender, spawned_child_id_receiver) = crossbeam::channel::unbounded();
-    let mut valid_rules = Vec::new();
-
-    if target_ids.is_empty() {
-        valid_rules = rule_nodes;
-    } else {
-        for r in rule_nodes.drain(..) {
-            let id = r.get_id() as i32;
-            if let Some(rule_node_in_dag) = fwd_refs.get_by_left(&id) {
-                for target_id in target_ids.iter() {
-                    let t = *target_id as i32;
-                    if t == id {
-                        valid_rules.push(r);
-                        break;
-                    }
-                    if let Some(target_node_in_dag) = fwd_refs.get_by_left(&t) {
-                        if dag.contains_transitive_dependency(rule_node_in_dag, target_node_in_dag)
-                        {
-                            valid_rules.push(r);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if valid_rules.is_empty() {
-            println!("No rules to run!");
-            return Ok(());
-        }
+    let mut valid_rules = rule_nodes;
+    valid_rules.retain(|rule| rule_is_requested(rule.get_id(), target_ids, fwd_refs, dag));
+    if valid_rules.is_empty() {
+        println!("No rules to run!");
+        return Ok(());
     }
     let mut topo_order = HashMap::new();
     let rule_ids = valid_rules
@@ -789,7 +863,7 @@ fn exec_nodes_to_run(
             .unwrap()
             .cmp(topo_order.get(&yid).unwrap())
     });
-    let mut dirpaths = Vec::new();
+    let mut rule_paths = Vec::with_capacity(valid_rules.len());
     {
         for r in valid_rules.iter() {
             let path = conn.fetch_dirpath(r.get_dir()).map_err(|_| {
@@ -799,7 +873,15 @@ fn exec_nodes_to_run(
                     r.get_name()
                 ))
             })?;
-            dirpaths.push(path);
+            let mut declared_outputs = Vec::new();
+            conn.for_each_rule_output(r.get_id(), |output| {
+                if output.is_file() {
+                    declared_outputs.push(output.get_name().to_owned());
+                }
+                Ok(())
+            })
+            .wrap_err_with(|| format!("Could not load declared outputs for {}", r.get_name()))?;
+            rule_paths.push((path, declared_outputs));
         }
     }
     let mut min_idx = 0;
@@ -826,6 +908,7 @@ fn exec_nodes_to_run(
     let res = thread_pool.in_place_scope(|s| -> Result<()> {
         {
             let poisoned = poisoned.clone();
+            let mut tracker = tracker;
             let proc_receivers = ProcReceivers::new(
                 completed_child_id_receiver,
                 trace_receiver,
@@ -837,7 +920,7 @@ fn exec_nodes_to_run(
                 let mut conn = pool.get().expect("Failed to get connection from pool");
                 if let Err(e) =
                     listen_to_processes(
-                        &mut conn, io_conn, root, tracker, poisoned.clone(), proc_receivers,
+                        &mut conn, io_conn, root, || Ok(tracker.try_stop()?), poisoned.clone(), proc_receivers,
                         &term_progress,
                     )
                 {
@@ -900,15 +983,17 @@ fn exec_nodes_to_run(
                     break;
                 } else {
                     let mut children = Vec::new();
+                    let (directory, declared_outputs) = &mut rule_paths[j];
                     if let Err(e) = execute_rule(
                         rule_node,
-                        &dirpaths[j],
+                        directory,
                         &spawned_child_id_sender,
                         &mut children,
+                        std::mem::take(declared_outputs),
                         verbose,
                     ) {
                         let details = format_rule_failure(
-                            &dirpaths[j],
+                            directory,
                             &rule_command_output(rule_node, verbose),
                             &format!("{e:#}"),
                         );
@@ -1007,6 +1092,7 @@ fn wait_for_children(
         display,
         command_output,
         directory,
+        required_outputs,
         stdout,
         stderr,
         ..
@@ -1043,6 +1129,8 @@ fn wait_for_children(
             output.push_str(clean_rule_output(&bytes).trim_end());
         }
     }
+    // Presence is known at process exit, before downstream rules can use these files.
+    let outcome = outcome.and_then(|()| check_required_outputs(required_outputs));
     term_progress.update_main();
     if let Err(reason) = outcome {
         let details = format_rule_failure(directory, &output, &reason);
@@ -1052,6 +1140,17 @@ fn wait_for_children(
         term_progress.println_rule(display, true, &output);
         (vec![id], Vec::new())
     }
+}
+
+fn check_required_outputs(paths: &[String]) -> std::result::Result<(), String> {
+    for path in paths {
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("Declared output file {path} is unavailable: {error}"))?;
+        if !metadata.is_file() {
+            return Err(format!("Declared output {path} is not a file"));
+        }
+    }
+    Ok(())
 }
 
 fn rule_label(rule: &Node) -> &str {
@@ -1138,8 +1237,39 @@ impl<'a> ProcessIOChecker<'a> {
         Ok(flags)
     }
 
-    fn mark_rule_succeeded(&mut self, rule_id: i64) -> Result<()> {
-        self.conn.mark_rule_succeeded(rule_id)?;
+    fn mark_rule_succeeded(&mut self, rule_id: i64, root: &Path) -> Result<()> {
+        let outputs = self.fetch_outputs(rule_id as _)?;
+        let verify_content = self.conn.fetch_flags(rule_id)?.contains(tupparser::OUTPUT_PRESENCE_FLAG);
+        let tx = self.conn.unchecked_transaction()?;
+        for output in outputs.iter().filter(|output| output.is_file()) {
+            let path = root.join(output.get_name());
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).wrap_err_with(|| format!("Could not stat {}", path.display())),
+            };
+            let mtime = crate::scan::file_mtime(&metadata);
+            if verify_content
+                || mtime != output.get_mtime()
+                || tx.fetch_saved_nodesha256(output.get_id()).is_err()
+            {
+                let hash = tupparser::transform::compute_hash(&path)
+                    .wrap_err_with(|| format!("Could not hash {}", path.display()))?;
+                tx.update_mtime(output.get_id(), mtime)?;
+                tx.upsert_node_sha(output.get_id(), &hash)?;
+                if verify_content {
+                    tx.execute(
+                        "INSERT INTO VerifiedOutput (output_id, rule_id, hash) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(output_id) DO UPDATE
+                         SET rule_id = excluded.rule_id, hash = excluded.hash",
+                        (output.get_id(), rule_id, &hash),
+                    )?;
+                }
+            }
+        }
+        tx.mark_rule_succeeded(rule_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1204,7 +1334,12 @@ impl<'b> IoConn<'b> {
                 )?;
             }
 
-            EventType::Open | EventType::Read | EventType::Write | EventType::Delete | EventType::MapFile => {
+            EventType::Open
+            | EventType::Read
+            | EventType::Write
+            | EventType::Delete
+            | EventType::MapFile
+            | EventType::CreateOrOverwrite => {
                 // only add paths relative to root
                 if let Some(rel_path) = pathdiff::diff_paths(Path::new(file_path.as_str()), root) {
                     if !rel_path.starts_with("..") {
@@ -1246,7 +1381,7 @@ fn listen_to_processes(
     conn: &mut TupConnection,
     mut io_conn: TupConnection,
     root: &Path,
-    mut tracker: TraceSession,
+    mut stop_trace: impl FnMut() -> Result<()>,
     poisoned: PoisonedState,
     mut proc_receivers: ProcReceivers,
     term_progress: &TermProgress,
@@ -1260,7 +1395,7 @@ fn listen_to_processes(
     };
     let mut io_conn = IoConn::new(&mut io_conn)?;
     let mut children = std::collections::BTreeSet::new();
-    let mut draining_trace = false;
+    let mut trace_stopped = false;
     loop {
         proc_receivers.process_sel(
             &mut process_checker,
@@ -1269,32 +1404,30 @@ fn listen_to_processes(
             &mut rule_generations,
             &mut io_conn,
             &mut children,
-            &poisoned,
         )?;
         thread::sleep(std::time::Duration::from_nanos(100));
-        if proc_receivers.should_stop_trace() && !draining_trace {
+        // Fail-fast stops scheduling, but successful commands still need their complete trace.
+        if !trace_stopped && proc_receivers.commands_finished() {
             term_progress.println("Commands finished. Draining the file I/O trace...");
             term_progress.set_message("Draining file I/O");
-            draining_trace = true;
+            stop_trace()?;
+            trace_stopped = true;
         }
-        if draining_trace && !proc_receivers.end_trace {
+        if trace_stopped && !proc_receivers.end_trace {
             term_progress.set_message(format!(
                 "Draining file I/O ({} events queued)",
                 proc_receivers.trace_receiver.len()
             ));
         }
-        if poisoned.should_stop() || proc_receivers.should_stop_trace() || proc_receivers.end_trace {
-            tracker.try_stop()?;
-        }
         // Process exit can arrive before buffered file events.
-        if proc_receivers.end_trace {
+        if trace_stopped && proc_receivers.end_trace {
             term_progress.set_message("Verifying rule file I/O");
             for (child_id, rule_id, rule_name) in rules_to_verify.to_verify.drain(..) {
                 let generation = rule_generations.get(&child_id).copied();
                 let node = process_checker.fetch_node_by_id(rule_id)?;
                 match verify_node_io(child_id, generation, &node, &rule_name, &io_conn, &mut process_checker) {
                     Ok(()) => process_checker
-                        .mark_rule_succeeded(rule_id)
+                        .mark_rule_succeeded(rule_id, root)
                         .wrap_err_with(|| format!("Could not mark rule {rule_id} ({rule_name}) as succeeded"))?,
                     Err(error) => poisoned.record_rule_failure(
                         term_progress,
@@ -1306,7 +1439,7 @@ fn listen_to_processes(
                 }
             }
         }
-        if poisoned.should_stop() || proc_receivers.is_empty() {
+        if proc_receivers.is_empty() {
             break;
         }
         yield_now();
@@ -1327,7 +1460,16 @@ fn verify_node_io(
     let outs = process_checker
         .fetch_outputs(node_id as _)
         .wrap_err("Could not load declared outputs")?;
+    let flags = process_checker
+        .fetch_flags(node_id as _)
+        .wrap_err("Could not load rule flags")?;
+    let verify_output_presence = node.get_type() == &RowType::Rule
+        && flags.contains(tupparser::OUTPUT_PRESENCE_FLAG)
+        && outs.iter().any(Node::is_file);
     if io_vec.is_empty() {
+        if verify_output_presence {
+            return Ok(());
+        }
         let coverage = match generation {
             Some(generation) => format!(
                 "The trace saw the rule process (generation {generation}) but captured no workspace file operations."
@@ -1354,12 +1496,15 @@ fn verify_node_io(
         }
         return Err(eyre!(message));
     };
-    let unwritten_outputs = if node.get_type() == &RowType::Rule {
+    let unwritten_outputs = if node.get_type() == &RowType::Rule && !verify_output_presence {
         outs.iter()
             .filter(|out| {
                 out.get_type() != &Excluded
                     && !io_vec.iter().any(|(path, kind)| {
-                        *kind == EventType::Write as u8 && same_workspace_path(path, out.get_name())
+                        same_workspace_path(path, out.get_name())
+                            && (*kind == EventType::Write as u8
+                                || (*kind == EventType::CreateOrOverwrite as u8
+                                    && Path::new(out.get_name()).is_file()))
                     })
             })
             .collect::<Vec<_>>()
@@ -1369,16 +1514,18 @@ fn verify_node_io(
     let inps = process_checker
         .fetch_inputs(node_id as _)
         .wrap_err("Could not load declared inputs")?;
-    let flags = process_checker
-        .fetch_flags(node_id as _)
-        .wrap_err("Could not load rule flags")?;
+    for input in inps.iter().filter(|input| output_matches_declared(&outs, input.get_name())) {
+        process_checker.conn.prepare_cached(
+            "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2 AND srcid IS NULL",
+        )?.execute((input.get_id(), node_id))?;
+    }
     let mut processed_io = std::collections::BTreeSet::new();
     for (file_node, ty) in io_vec.iter() {
         if !processed_io.insert((file_node.clone(), *ty)) {
             continue;
         }
         if is_input_access(*ty) {
-            if input_matches_declared(&inps, &outs, file_node) {
+            if input_matches_declared(&inps, file_node) || output_matches_declared(&outs, file_node) {
                 continue;
             }
             process_checker.record_observed_input(node, file_node, *ty)
@@ -1446,7 +1593,7 @@ fn declared_matches_input(io_vec: &Vec<(String, u8)>, name: &str) -> bool {
     false
 }
 
-fn output_matches_declared(outs: &Vec<Node>, file_node_name: &String) -> bool {
+fn output_matches_declared(outs: &[Node], file_node_name: &str) -> bool {
     for out in outs.iter() {
         if out.get_type().eq(&Excluded) {
             let path = file_node_name.replace('\\', "/");
@@ -1463,8 +1610,8 @@ fn output_matches_declared(outs: &Vec<Node>, file_node_name: &String) -> bool {
     false
 }
 
-fn input_matches_declared(inps: &Vec<Node>, outs: &Vec<Node>, file_node: &String) -> bool {
-    for inp in inps.iter().chain(outs.iter()) {
+fn input_matches_declared(inps: &[Node], file_node: &str) -> bool {
+    for inp in inps {
         if *inp.get_type() == RowType::Dir
             || *inp.get_type() == RowType::Group
             || *inp.get_type() == RowType::Env
@@ -1494,7 +1641,7 @@ mod execution_progress_tests {
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
-        execute_rule(&rule, Path::new("."), &sender, &mut children, verbose).unwrap();
+        execute_rule(&rule, Path::new("."), &sender, &mut children, Vec::new(), verbose).unwrap();
         let (finished, failed) = wait_for_children(
             poisoned.clone(),
             children.pop().unwrap(),
@@ -1551,7 +1698,7 @@ mod execution_progress_tests {
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
-        execute_rule(&rule, Path::new("."), &sender, &mut children, false).unwrap();
+        execute_rule(&rule, Path::new("."), &sender, &mut children, Vec::new(), false).unwrap();
         let (finished, failed) = wait_for_children(
             poisoned.clone(),
             children.pop().unwrap(),
@@ -1658,8 +1805,10 @@ mod execution_progress_tests {
                  INSERT INTO LiveNode VALUES (44, 1, {file_type}, 'sample.h', 0, NULL, '');
                  INSERT INTO LiveNode VALUES (45, 1, {gen_file}, 'other.lib', 0, 99, '');
                  INSERT INTO LiveNode VALUES (46, 1, {exclusion_type}, '^lib/sample[.]exp$', 0, NULL, '');
-                 INSERT INTO LiveNormalLink VALUES (42, 46);
-                 INSERT INTO NormalLink (from_id, to_id, is_sticky, to_type, srcid) VALUES (42, 46, 1, {exclusion_type}, 1);",
+                 INSERT INTO LiveNode VALUES (48, 1, {file_type}, 'sample.exp', 0, NULL, '');
+                 INSERT INTO LiveNormalLink VALUES (42, 46), (48, 42);
+                 INSERT INTO NormalLink (from_id, to_id, is_sticky, to_type, srcid)
+                     VALUES (42, 46, 1, {exclusion_type}, 1), (48, 42, 0, {rule_type}, NULL);",
                 exclusion_type = Excluded as u8,
             ))
             .unwrap();
@@ -1707,8 +1856,8 @@ mod execution_progress_tests {
         assert!(!output_matches_declared(&outputs, &"other/sample.exp".to_owned()));
         assert!(!output_matches_declared(&outputs, &"lib/sampleXexp".to_owned()));
         io_conn.conn.execute(
-            "INSERT INTO DynIO VALUES ('lib/sample.exp', 1234, 0, ?)",
-            [EventType::Write as u8],
+            "INSERT INTO DynIO VALUES ('lib/sample.exp', 1234, 0, ?), ('lib/sample.exp', 1234, 0, ?)",
+            [EventType::Open as u8, EventType::Write as u8],
         ).unwrap();
         // A later process reused the PID. Its events must stay out of this rule.
         io_conn.conn.execute(
@@ -1720,6 +1869,12 @@ mod execution_progress_tests {
             [EventType::ProcessCreation as u8],
         ).unwrap();
         verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker).unwrap();
+        let still_observed: bool = checker.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=48 AND to_id=42)",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(!still_observed);
         #[cfg(windows)]
         assert!(verify_node_io(1234, None, &rule, "Link library", &io_conn, &mut checker)
             .unwrap_err().to_string().contains("no matching rule process start"));
@@ -1747,6 +1902,109 @@ mod execution_progress_tests {
             |row| row.get(0),
         ).unwrap();
         assert!(generated_link);
+
+        checker.conn.execute(
+            "UPDATE LiveNode SET flags = ? WHERE id = 42",
+            [tupparser::OUTPUT_PRESENCE_FLAG.to_string()],
+        ).unwrap();
+        verify_node_io(4321, Some(0), &rule, "Link library", &io_conn, &mut checker).unwrap();
+
+        checker.conn.execute_batch(
+            "CREATE TABLE Node (id INTEGER PRIMARY KEY, mtime_ns INTEGER);
+             CREATE TABLE NodeSha (id INTEGER PRIMARY KEY, sha TEXT);
+             CREATE TABLE ChangeList (id INTEGER PRIMARY KEY, type INTEGER, change INTEGER);
+             INSERT INTO Node VALUES (42, 0), (43, 0);
+             INSERT INTO ChangeList VALUES (42, 1, 0), (47, 1, 0);
+             UPDATE DirPathBuf SET name = '.';
+             UPDATE LiveNode SET name = 'Cargo.toml' WHERE id = 43;"
+        ).unwrap();
+        checker.conn.execute_batch(VERIFIED_OUTPUT_SCHEMA).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        drop(checker);
+        drop(io_conn);
+        trace_db.execute_batch("ALTER TABLE DynIO ADD COLUMN childcnt INTEGER;").unwrap();
+        let (completed, completed_rx) = crossbeam::channel::unbounded();
+        let (spawned, spawned_rx) = crossbeam::channel::unbounded();
+        let (trace, trace_rx) = crossbeam::channel::unbounded();
+        let poisoned = PoisonedState::new(false);
+        poisoned.record_error(eyre!("another rule failed"));
+        completed.send((9, (47, "failed rule".into(), false))).unwrap();
+        completed.send((4321, (42, "successful rule".into(), true))).unwrap();
+        drop(completed);
+        drop(spawned);
+        listen_to_processes(
+            &mut rule_db,
+            trace_db,
+            root,
+            {
+                let mut trace = Some(trace);
+                move || {
+                    let trace = trace.take().expect("trace stopped twice");
+                    let id = 4321_i64 << 32;
+                    trace.send(EventHeader::new(id, id, EventType::ProcessCreation, String::new(), 0))?;
+                    Ok(())
+                }
+            },
+            poisoned.clone(),
+            ProcReceivers::new(completed_rx, trace_rx, spawned_rx),
+            &TermProgress::new("test"),
+        ).unwrap();
+        assert!(poisoned.take_errors().unwrap().to_string().contains("Build failed (1 errors)"));
+        let checker = ProcessIOChecker::new(&mut rule_db).unwrap();
+
+        let remaining = checker.conn.query_row("SELECT id FROM ChangeList", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(remaining, 47);
+        let mtime = checker.conn.query_row("SELECT mtime_ns FROM Node WHERE id = 43", [], |row| row.get::<_, i64>(0)).unwrap();
+        let path = root.join("Cargo.toml");
+        assert_eq!(mtime, crate::scan::file_mtime(&std::fs::metadata(&path).unwrap()));
+        assert_eq!(
+            checker.conn.fetch_saved_nodesha256(43).unwrap(),
+            tupparser::transform::compute_hash(path).unwrap()
+        );
+    }
+
+    #[test]
+    fn changed_presence_output_reschedules_its_owner_and_consumer() {
+        let pool = TupConnectionPool::new(":memory:", 1);
+        let conn = pool.get().unwrap();
+        conn.execute_batch(include_str!("../../tupdb/src/sql/node_table.sql")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE DirPathBuf (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO DirPathBuf VALUES (1, '.');
+             INSERT INTO Node (id, dir, type, name, flags) VALUES (10, 1, 5, 'Tupfile', '');
+             INSERT INTO Node (id, dir, type, name, flags, srcid) VALUES
+                (11, 1, 1, 'produce', 'p', 10), (12, 1, 4, 'Cargo.toml', '', 11),
+                (13, 1, 1, 'consume', '', 10);
+             UPDATE Node SET display_str = '' WHERE type = 1;
+             INSERT INTO NormalLink (from_id, to_id, is_sticky, to_type, srcid)
+                VALUES (11, 12, 1, 4, 10), (12, 13, 0, 1, 10);"
+        ).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let hash = tupparser::transform::compute_hash(root.join("Cargo.toml")).unwrap();
+        conn.execute_batch(VERIFIED_OUTPUT_SCHEMA).unwrap();
+        conn.execute("INSERT INTO VerifiedOutput VALUES (12, 11, ?1)", [&hash]).unwrap();
+        reschedule_stale_presence_outputs(&conn, root, |_| true).unwrap();
+        assert!(conn.fetch_rules_to_run().unwrap().is_empty());
+
+        // A reparse may record the current bytes in NodeSha without the owner running.
+        conn.update_node_sha(12, &hash).unwrap();
+        conn.execute("UPDATE VerifiedOutput SET hash = 'different fingerprint'", []).unwrap();
+        reschedule_stale_presence_outputs(&conn, root, |_| false).unwrap();
+        assert!(conn.fetch_rules_to_run().unwrap().is_empty());
+        reschedule_stale_presence_outputs(&conn, root, |_| true).unwrap();
+        let mut scheduled: Vec<_> = conn.fetch_rules_to_run().unwrap().iter().map(Node::get_id).collect();
+        scheduled.sort_unstable();
+        assert_eq!(scheduled, [11, 13]);
+    }
+
+    #[test]
+    fn required_outputs_must_be_existing_files() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        assert!(check_required_outputs(&[format!("{root}/Cargo.toml")]).is_ok());
+        assert!(check_required_outputs(&[format!("{root}/src")])
+            .unwrap_err().contains("src is not a file"));
+        assert!(check_required_outputs(&[format!("{root}/src/missing-import.lib")])
+            .unwrap_err().contains("missing-import.lib is unavailable"));
     }
 
     #[test]

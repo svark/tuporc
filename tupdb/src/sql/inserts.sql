@@ -32,6 +32,11 @@ WITH RECURSIVE
           AND producer.type = (SELECT type_index FROM NodeType WHERE type = 'Rule')
           AND NOT EXISTS (SELECT 1 FROM DeleteList WHERE id IN (producer.id, producer.srcid))
     ),
+    output_dirs(id) AS (
+        SELECT node.dir FROM missing_outputs JOIN Node node ON node.id = missing_outputs.id
+        UNION
+        SELECT dir.dir FROM output_dirs JOIN Node dir ON dir.id = output_dirs.id WHERE dir.dir > 0
+    ),
     affected(id) AS (
         SELECT producer_id FROM missing_outputs
         UNION
@@ -48,9 +53,10 @@ INSERT INTO ChangeList (id, type, change)
 SELECT id, type, [:ModifyListChangeType:]
 FROM Node
 WHERE id IN (SELECT id FROM missing_outputs)
+   OR id IN (SELECT output_dirs.id FROM output_dirs JOIN DeleteList deleted ON deleted.id = output_dirs.id)
    OR (type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task')) AND id IN (SELECT id FROM affected))
 ON CONFLICT(id) DO UPDATE SET change = [:ModifyListChangeType:]
-WHERE ChangeList.type IN (SELECT type_index FROM NodeType WHERE type IN ('GenF', 'DirGen'))
+WHERE ChangeList.type IN (SELECT type_index FROM NodeType WHERE type IN ('GenF', 'DirGen', 'Dir'))
   AND ChangeList.change = [:DeleteListChangeType:];
 -- <eos>
 
@@ -249,24 +255,13 @@ Set display_str = :value
 where id = :id;
 
 -- <eos>
--- name: insert_or_ignore_into_success_list!
--- Insert a rule into the success list
+-- name: clear_succeeded_rule_inner!
+-- Remove a successfully verified rule from the modify list
 -- # Parameters
--- param: rule_id : i64 - id of the rule to insert
+-- param: rule_id : i64 - id of the successful rule
 DELETE from ChangeList
 where id = :rule_id
   and change = [:ModifyListChangeType:];
--- <eos>
-
--- name: mark_genfile_as_modified_inner!
--- Mark a generated file as modified
--- # Parameters
--- param: rule_id : i64 - id of the rule that generated the file
-INSERT or REPLACE into ChangeList (id, type, change)
-SELECT id, type, [:ModifyListChangeType:]
-from Node n
-WHERE n.srcid = :rule_id
-  AND n.type = (SELECT type_index from NodeType where type = 'GenF');
 
 -- <eos>
 -- name: insert_glob_watch_dir!
@@ -387,7 +382,7 @@ WHERE nl.to_type = (SELECT type_index FROM NodeType WHERE type = 'Group')
 -- param: id : i64 - id of the directory
 -- param: dir : i64 - id of the parent directory
 -- param: name : &str - name of the directory
-INSERT INTO DirPathBuf (id, dir, name)  VALUES (:id, :dir, :name);
+INSERT OR IGNORE INTO DirPathBuf (id, dir, name) VALUES (:id, :dir, :name);
 -- <eos>
     
 -- name: insert_monitored_inner!

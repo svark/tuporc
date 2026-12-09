@@ -478,6 +478,7 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<EventHeader>> {
         4 => EventType::ProcessDeletion,
         5 => EventType::Delete,
         6 => EventType::MapFile,
+        7 => EventType::CreateOrOverwrite,
         _ => bail!("Unknown ETW event type {kind}"),
     };
     Ok(Some(EventHeader::new(pid, parent, kind, path, children)))
@@ -575,7 +576,7 @@ mod tests {
         let event = EventHeader::new(
             (42 << 32) | 3,
             (21 << 32) | 2,
-            EventType::MapFile,
+            EventType::CreateOrOverwrite,
             "résumé.txt".into(),
             1,
         );

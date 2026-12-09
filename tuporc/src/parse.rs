@@ -338,11 +338,24 @@ impl NodeToInsert {
             "parent id not found when building node {:?}",
             parent_id
         ))?;
+        let mtime = match self {
+            NodeToInsert::InputFile(path, _)
+            | NodeToInsert::GeneratedFile(path, _, _)
+            | NodeToInsert::Tup(path)
+            | NodeToInsert::Dir(path, _)
+            | NodeToInsert::DirGen(path, _) => {
+                let path = read_write_buffer_objects.get_abs_path(path);
+                std::fs::metadata(path.as_path())
+                    .as_ref()
+                    .map_or(0, crate::scan::file_mtime)
+            }
+            _ => 0,
+        };
         Ok(match self.get_row_type() {
             DirGen | Dir | Excluded => Node::new(
                 self.get_id(),
                 parent_id,
-                0,
+                mtime,
                 self.get_name(read_write_buffer_objects),
                 self.get_row_type(),
             ),
@@ -358,7 +371,7 @@ impl NodeToInsert {
                 Node::new_file_or_genf(
                     self.get_id(),
                     parent_id,
-                    0,
+                    mtime,
                     self.get_name(read_write_buffer_objects),
                     self.get_row_type(),
                     self.get_srcid(crossref, read_write_buffer_objects)?, // at this point we know that rules have been inserted it is generated
@@ -930,8 +943,6 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     {
         let mut conn = connection.get()?;
         let tx = conn.transaction()?;
-        tx.schedule_missing_outputs()
-            .context("Schedule missing generated outputs")?;
         tx.mark_rules_with_changed_groups()
             .context("Mark group dependencies")?;
         tx.mark_rules_with_changed_io()
@@ -1175,6 +1186,9 @@ pub fn gather_modified_tupfiles(
 
     let term_progress = TermProgress::new("Gathering modified Tupfiles");
     term_progress.pb_main.set_message("Creating temp tables");
+    // Restored outputs need their parent directories in the index used to validate writes.
+    conn.schedule_missing_outputs()
+        .context("Schedule missing generated outputs")?;
     let time = create_dirpathbuf_temptable(conn)
         .with_context(|| "Failed to create and fill DirPathBuf table")?;
     #[cfg(debug_assertions)]
@@ -1726,6 +1740,8 @@ where
         for tupfile_id in parsed_tupfiles {
             validate_output_producers(tx, tupfile_id, generation)?;
         }
+        tx.mark_rules_with_changed_io()
+            .context("Mark consumers in the updated build graph")?;
         log::info!("Deleted marked nodes");
         pb_insert.finish_and_clear();
     }
@@ -1900,6 +1916,11 @@ pub(crate) fn insert_path(
                 &rtype_parent,
                 -1,
             )?;
+            tx.insert_into_dirpathuf(
+                inserted_id,
+                cur_parent_id,
+                &db_path_str(comp.get_path_ref().as_path()),
+            )?;
             cross_ref_maps.add_path_xref(comp.clone(), inserted_id, cur_parent_id);
             inserted_id
         };
@@ -1920,6 +1941,9 @@ pub(crate) fn insert_path(
         &rtype,
         srcid,
     )?;
+    if rtype.is_dir() {
+        tx.insert_into_dirpathuf(nid, cur_parent_id, &db_path_str(pd.get_path_ref().as_path()))?;
+    }
     cross_ref_maps.add_path_xref(pd.clone(), nid, cur_parent_id);
     Ok((nid, cur_parent_id))
 }
@@ -1982,9 +2006,8 @@ fn ensure_parent_inserted(
     if pardir_type.eq(&DirGen) {
         // make sure the directory is physically present for generated files
         let parent_path_from_root = path_buffers.get_root_dir().join(parent_path);
-        if !parent_path_from_root.exists() {
-            fs::create_dir_all(parent_path_from_root).map_err(|e| eyre!(e.to_string()))?;
-        }
+        fs::create_dir_all(&parent_path_from_root)
+            .wrap_err_with(|| format!("Could not create output directory {}", parent_path_from_root.display()))?;
     }
 
     if let Some((dir, pardir)) = cross_ref_maps.get_path_db_id(parent) {

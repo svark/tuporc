@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub struct FileAccesses {
     /// Files opened, read, or mapped by the command and its descendants.
     pub reads: BTreeSet<PathBuf>,
-    /// Files written by the command and its descendants.
+    /// Files changed by the command and its descendants.
     pub writes: BTreeSet<PathBuf>,
 }
 
@@ -39,7 +39,7 @@ impl FileAccesses {
                 EventType::Open | EventType::Read | EventType::MapFile => {
                     accesses.reads.insert(relative.to_path_buf());
                 }
-                EventType::Write | EventType::Delete => {
+                EventType::Write | EventType::Delete | EventType::CreateOrOverwrite => {
                     accesses.writes.insert(relative.to_path_buf());
                 }
                 _ => {}

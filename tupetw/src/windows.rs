@@ -11,6 +11,12 @@ use ferrisetw::trace::*;
 use log::debug;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+fn create_changed_file(status: u32, information: u64) -> bool {
+    // IoStatus.Information: FILE_SUPERSEDED, FILE_CREATED, FILE_OVERWRITTEN.
+    status as i32 >= 0 && matches!(information, 0 | 2 | 3)
+}
+
 #[derive(Default)]
 struct FileIoPaths {
     names: HashMap<u64, PathBuf>,
@@ -217,6 +223,7 @@ impl DynDepTracker {
         let mut parent_ids = HashMap::new();
         let mut proc_generations = HashMap::new();
         let mut file_paths = FileIoPaths::default();
+        let mut pending_creates = HashMap::new();
         let provider_disc_io = provider_builder
             .add_callback(move |event, schema_locator| {
                 while let Ok((id, op)) = rx.try_recv() {
@@ -249,11 +256,13 @@ impl DynDepTracker {
 
                 let opcode = event.opcode();
                 const MAP_FILE_OPCODE: u8 = 37;
+                const CREATE_OPCODE: u8 = 64;
+                const OPERATION_END_OPCODE: u8 = 76;
                 let header_pid = event.process_id();
                 let is_tracked = |pid| {
                     pid != root_process_id && processtreeids_disc_io.contains(&pid)
                 };
-                if !matches!(opcode, 0 | 32 | 35 | 36 | MAP_FILE_OPCODE | 66)
+                if !matches!(opcode, 0 | 32 | 35 | 36 | MAP_FILE_OPCODE | 66 | OPERATION_END_OPCODE)
                     && !(is_tracked(header_pid) && matches!(opcode, 64 | 67..=70))
                 {
                     return;
@@ -262,6 +271,25 @@ impl DynDepTracker {
                     return;
                 };
                 let parser = Parser::create(event, &schema);
+                if opcode == OPERATION_END_OPCODE {
+                    let Ok(irp) = parser.try_parse::<u64>("IrpPtr") else {
+                        return;
+                    };
+                    let Some((pid, parent_pid, path)) = pending_creates.remove(&irp) else {
+                        return;
+                    };
+                    if let (Ok(status), Ok(info)) = (
+                        parser.try_parse::<u32>("NtStatus"),
+                        parser.try_parse::<u64>("ExtraInfo"),
+                    ) {
+                        if create_changed_file(status, info) {
+                            ctx_io
+                                .send(EventHeader::new(pid, parent_pid, EventType::CreateOrOverwrite, path, 0))
+                                .unwrap();
+                        }
+                    }
+                    return;
+                }
                 let process_id = if opcode == MAP_FILE_OPCODE {
                     // MapFile identifies the mapping process in its payload.
                     match parser.try_parse::<u32>("ProcessId") {
@@ -313,13 +341,25 @@ impl DynDepTracker {
                         return;
                     };
                     (EventType::MapFile, path.to_owned())
-                } else if opcode == 64 {
+                } else if opcode == CREATE_OPCODE {
                     let Ok(path) = parser.try_parse::<String>("OpenPath") else {
                         return;
                     };
                     let Some(path) = file_paths.remember_open(file_object, path) else {
                         return;
                     };
+                    if parser.try_parse::<u32>("CreateOptions")
+                        .is_ok_and(|options| matches!(options >> 24, 0 | 2..=5))
+                    {
+                        if let Ok(irp) = parser.try_parse::<u64>("IrpPtr") {
+                            if irp != 0 {
+                                pending_creates.insert(
+                                    irp,
+                                    (pid, parent_process_id, path.to_string_lossy().into_owned()),
+                                );
+                            }
+                        }
+                    }
                     (EventType::Open, path)
                 } else {
                     let kind = match opcode {
@@ -433,6 +473,17 @@ impl Drop for DynDepTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_successful_creates_and_overwrites_change_the_file() {
+        for disposition in [0, 2, 3] {
+            assert!(create_changed_file(0, disposition));
+            assert!(!create_changed_file(0xc0000022, disposition));
+        }
+        for disposition in [1, 4, 5] {
+            assert!(!create_changed_file(0, disposition));
+        }
+    }
 
     #[test]
     fn operations_resolve_file_names_through_file_keys_and_open_objects() {

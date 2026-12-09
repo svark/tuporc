@@ -52,12 +52,13 @@ pub(crate) fn scan_root(
     insert_direntries(root, conn, term_progress, is_fresh_db)
 }
 
-/// mtime stored wrt 1-1-1970
-fn time_since_unix_epoch(meta_data: Metadata) -> Option<Duration> {
-    meta_data
+pub(crate) fn file_mtime(metadata: &Metadata) -> i64 {
+    metadata
         .modified()
         .ok()
-        .and_then(|st| st.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .subsec_nanos() as i64
 }
 
 /// `DirE` is our version of Walkdir's DirEntry. Keeping only the information we are interested in
@@ -316,10 +317,7 @@ pub(crate) fn prepare_node_at_path<S: AsRef<str>>(
     rtype: &RowType,
     srcid: i64,
 ) -> NodeAtPath {
-    let mtime = metadata
-        .and_then(time_since_unix_epoch)
-        .unwrap_or(Duration::from_secs(0))
-        .subsec_nanos() as i64;
+    let mtime = metadata.as_ref().map_or(0, file_mtime);
     let node = Node::new_withsrc(
         0,
         dirid,

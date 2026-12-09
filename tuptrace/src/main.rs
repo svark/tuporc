@@ -63,6 +63,7 @@ impl ProcHandler {
                 EventType::Write => "Write",
                 EventType::Read | EventType::Open => "Open/Read",
                 EventType::MapFile => "MapFile",
+                EventType::CreateOrOverwrite => "CreateOrOverwrite",
                 _ => "Unknown",
             },
             file_path,
@@ -130,7 +131,11 @@ fn insert_trace(proc_handler: &mut ProcHandler, evt_header: &EventHeader) {
             return;
         }
 
-        EventType::Open | EventType::Read | EventType::Write | EventType::MapFile => {
+        EventType::Open
+        | EventType::Read
+        | EventType::Write
+        | EventType::MapFile
+        | EventType::CreateOrOverwrite => {
             if !proc_handler.is_valid_proc(process_id) {
                 return;
             }

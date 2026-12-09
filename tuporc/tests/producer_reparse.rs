@@ -47,7 +47,7 @@ fn imported_environment_values_are_available_during_parse() {
     .unwrap();
     fs::write(
         root.0.join("Tupfile"),
-        "import TUP_TEST_ABSENT=from_default\n: input.txt |> echo $(TUP_TEST_IMPORT_VALUE) $(TUP_TEST_ABSENT) > %o |> out.txt\n",
+        "import TUP_TEST_ABSENT=from_default\n: input.txt |> echo $(TUP_TEST_IMPORT_VALUE) $(TUP_TEST_ABSENT) > %o |> bin/layout/out.txt\n",
     )
     .unwrap();
     assert_success(tuporc(&root.0, &["init"]));
@@ -63,10 +63,36 @@ fn imported_environment_values_are_available_during_parse() {
     let db = root.0.join(".tup/db");
     let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
     let conn = pool.get().unwrap();
-    let out = conn.fetch_node_by_path("./out.txt").unwrap();
+    let out = conn.fetch_node_by_path("./bin/layout/out.txt").unwrap();
     let producer = conn.fetch_parent_rule(out.get_id()).unwrap();
     let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
-    assert_eq!(rule.get_name(), "echo from_env from_default > out.txt");
+    assert_eq!(rule.get_name(), "echo from_env from_default > bin/layout/out.txt");
+    let mut outputs = Vec::new();
+    conn.for_each_rule_output(producer, |output| {
+        outputs.push(output.get_name().to_owned());
+        Ok(())
+    }).unwrap();
+    assert_eq!(outputs, ["./bin/layout/out.txt"]);
+    fs::remove_dir(root.0.join("bin/layout")).unwrap();
+    fs::remove_dir(root.0.join("bin")).unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    let mut outputs = Vec::new();
+    conn.for_each_rule_output(producer, |output| {
+        outputs.push(output.get_name().to_owned());
+        Ok(())
+    }).unwrap();
+    assert_eq!(outputs, ["./bin/layout/out.txt"]);
+    for path in ["Tupfile", "input.txt"] {
+        let node = conn.fetch_node_by_path(format!("./{path}")).unwrap();
+        let actual = fs::metadata(root.0.join(path))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos() as i64;
+        assert_eq!(node.get_mtime(), actual);
+    }
 }
 
 #[test]
@@ -444,12 +470,13 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     fs::write(
         root.0.join("consumer/Tupfile"),
         "DLIBS += $(formatpath ../<%B_lib>, ../producer/a.lib ../producer/b.lib)\n\
-         include link.lua\n",
+         include link.lua\n\
+         : linked.lib |> echo %f > %o |> downstream.exe\n",
     )
     .unwrap();
     fs::write(
         root.0.join("consumer/link.lua"),
-        "tup:rule({extra_inputs = DLIBS}, [[echo '$$(wildcard $(PWD)/_private/!g' > %o]], {'linked.dll'})\n",
+        "tup:rule({extra_inputs = DLIBS}, [[echo '$$(wildcard $(PWD)/_private/!g' > %o]], {'linked.dll', extra_outputs = {'<consumer_lib>', 'linked.lib'}, verify_output_presence = true})\n",
     )
     .unwrap();
     assert_success(tuporc(&root.0, &["init"]));
@@ -462,6 +489,20 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     let linker = conn.fetch_parent_rule(out.get_id()).unwrap();
     let rule = conn.fetch_node_by_id(linker).unwrap().unwrap();
     assert!(rule.get_name().contains("$$(wildcard"));
+    assert!(rule.get_name().ends_with("> linked.dll"));
+    assert_eq!(conn.fetch_flags(linker).unwrap(), "p");
+    let import_lib = conn.fetch_node_by_path("./consumer/linked.lib").unwrap();
+    assert_eq!(conn.fetch_parent_rule(import_lib.get_id()).unwrap(), linker);
+
+    let downstream = conn.fetch_node_by_path("./consumer/downstream.exe").unwrap();
+    let downstream_rule = conn.fetch_parent_rule(downstream.get_id()).unwrap();
+    let mut consumes_import_lib = false;
+    conn.for_each_rule_input(downstream_rule, |input| {
+        consumes_import_lib |= input.get_id() == import_lib.get_id();
+        Ok(())
+    })
+    .unwrap();
+    assert!(consumes_import_lib);
     let mut groups = Vec::new();
     conn.for_each_link(|source, target| {
         if i64::from(target) == linker {
