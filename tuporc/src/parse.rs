@@ -978,19 +978,22 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     result
 }
 
-fn insert_link(tx: &TupTransaction, link: &Link, crossref: &mut CrossRefMaps) -> Result<()> {
-    let insert_and_track =
-        |from_id: i64, to_id: i64, is_sticky: u8, tup_id: i64, to_type: RowType| -> Result<()> {
-            tx.insert_link(from_id, to_id, is_sticky, tup_id, to_type)?;
-            tx.mark_link_present(from_id, to_id, tup_id)?;
-            Ok(())
+fn insert_link(
+    tx: &TupTransaction,
+    link: &Link,
+    crossref: &mut CrossRefMaps,
+    generation: i64,
+) -> Result<()> {
+    let insert =
+        |from_id: i64, to_id: i64, is_sticky: u8, tup_id: i64, to_type: RowType| {
+            tx.insert_link(from_id, to_id, is_sticky, tup_id, to_type, generation)
         };
     match link {
         Link::InputToRule(i, rd, td) => {
             let input_id = crossref.get_path_db_id_ok(&i)?;
             let rule_id = crossref.get_rule_db_id_ok(&rd)?;
             let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
-            insert_and_track(input_id.0, rule_id.0, false.into(), tup_id, Rule)?;
+            insert(input_id.0, rule_id.0, false.into(), tup_id, Rule)?;
         }
         Link::RuleToOutput(rd, out, td) => {
             let rule_id = crossref.get_rule_db_id_ok(&rd)?;
@@ -1014,30 +1017,30 @@ fn insert_link(tx: &TupTransaction, link: &Link, crossref: &mut CrossRefMaps) ->
                     )
                 })?;
             let out_ty = *out_node.get_type();
-            insert_and_track(rule_id.0, output_id.0, true.into(), tup_id, out_ty)?;
+            insert(rule_id.0, output_id.0, true.into(), tup_id, out_ty)?;
         }
         Link::OutputToGroup(out, group, td) => {
             let output_id = crossref.get_path_db_id_ok(&out)?;
             let group_id = crossref.get_group_db_id_ok(&group)?;
             let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
-            insert_and_track(output_id.0, group_id.0, true.into(), tup_id, Group)?;
+            insert(output_id.0, group_id.0, true.into(), tup_id, Group)?;
         }
         Link::GroupToRule(group, rd, td) => {
             let group_id = crossref.get_group_db_id_ok(&group)?;
             let rule_id = crossref.get_rule_db_id_ok(&rd)?;
             let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
-            insert_and_track(group_id.0, rule_id.0, false.into(), tup_id, Rule)?;
+            insert(group_id.0, rule_id.0, false.into(), tup_id, Rule)?;
         }
         Link::EnvToRule(env, rd, td) => {
             let env_id = crossref.get_env_db_id_ok(&env)?;
             let rule_id = crossref.get_rule_db_id_ok(&rd)?;
             let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
-            insert_and_track(env_id, rule_id.0, true.into(), tup_id, Rule)?;
+            insert(env_id, rule_id.0, true.into(), tup_id, Rule)?;
         }
         Link::TupfileToTupfile(pd, tup_desc) => {
             let tupfile_id = crossref.get_tup_db_id_ok(&tup_desc)?;
             let tupfile_read_id = crossref.get_path_db_id_ok(&pd)?;
-            insert_and_track(
+            insert(
                 tupfile_read_id.0,
                 tupfile_id.0,
                 true.into(),
@@ -1048,29 +1051,29 @@ fn insert_link(tx: &TupTransaction, link: &Link, crossref: &mut CrossRefMaps) ->
         Link::GlobToTupfile(g, tup_desc) => {
             let glob_id = crossref.get_glob_db_id_ok(&g)?;
             let tupfile_id = crossref.get_tup_db_id_ok(&tup_desc)?;
-            insert_and_track(glob_id.0, tupfile_id.0, true.into(), tupfile_id.0, TupF)?;
+            insert(glob_id.0, tupfile_id.0, true.into(), tupfile_id.0, TupF)?;
         }
         Link::TupfileToRule(tup_desc, rd) => {
             let tupfile_id = crossref.get_tup_db_id_ok(&tup_desc)?;
             let rule_id = crossref.get_rule_db_id_ok(&rd)?;
-            insert_and_track(tupfile_id.0, rule_id.0, false.into(), tupfile_id.0, Rule)?;
+            insert(tupfile_id.0, rule_id.0, false.into(), tupfile_id.0, Rule)?;
         }
         Link::DirToGlob(dir, glob, depth, td) => {
             let dir_id = crossref.get_path_db_id_ok(&dir)?;
             let glob_id = crossref.get_glob_db_id_ok(&glob)?;
             let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
             let more_dirs = fetch_deeper_dirs(&tx.connection(), glob_id.0, *depth)?;
-            insert_and_track(dir_id.0, glob_id.0, true.into(), tup_id, Glob)?;
+            insert(dir_id.0, glob_id.0, true.into(), tup_id, Glob)?;
             for d in more_dirs {
-                insert_and_track(d, glob_id.0, true.into(), tup_id, Glob)?;
+                insert(d, glob_id.0, true.into(), tup_id, Glob)?;
             }
         }
     }
     Ok(())
 }
 
-fn validate_output_producers(tx: &TupTransaction) -> Result<()> {
-    if let Some(conflict) = tx.fetch_output_producer_conflict()? {
+fn validate_output_producers(tx: &TupTransaction, tup_id: i64, generation: i64) -> Result<()> {
+    if let Some(conflict) = tx.fetch_output_producer_conflict(tup_id, generation)? {
         bail!(
             "Output {} (id={}) already has a producer (id={}), cannot also be produced by rule (id={})",
             conflict.output_name,
@@ -1083,16 +1086,15 @@ fn validate_output_producers(tx: &TupTransaction) -> Result<()> {
 }
 
 fn insert_links(
-    tx: &mut TupTransaction,
-    //resolved_rules: &ResolvedRules,
+    tx: &TupTransaction,
+    generation: i64,
     tup_id: &TupPathDescriptor,
     crossref: &mut CrossRefMaps,
     link_collector: &LinkCollector,
 ) -> Result<()> {
-    // collect all unadded groups and add them in a single transaction.
     for l in link_collector.links() {
-        insert_link(&tx, l, crossref)
-            .context(format!("Inserting link {} in tupfile {}", l, tup_id,))?;
+        insert_link(tx, l, crossref, generation)
+            .wrap_err_with(|| format!("Inserting link {} in tupfile {}", l, tup_id))?;
     }
     Ok(())
 }
@@ -1281,6 +1283,7 @@ fn parse_and_add_rules_to_db(
     let conn_pool = parser.get_searcher().conn.clone();
     let mut conn = conn_pool.get()?;
     let mut tx = conn.transaction()?;
+    let generation = tx.next_parse_generation()?;
 
     // The graph, including dirty markers, can be committed only after the scope joins.
     let errors = Arc::new(Mutex::new(Vec::new()));
@@ -1296,6 +1299,7 @@ fn parse_and_add_rules_to_db(
                 &mut crossref,
                 keep_going,
                 &mut tx,
+                generation,
                 pool_threads,
                 &errors,
             )
@@ -1471,6 +1475,7 @@ fn parse_in_scope<'scope, 'b>(
     crossref: &mut CrossRefMaps,
     keep_going: bool,
     tx: &mut TupTransaction,
+    generation: i64,
     pool_threads: usize,
     first_err: &Arc<Mutex<Vec<Report>>>,
 ) -> Result<(), Report>
@@ -1685,8 +1690,8 @@ where
                         .ok_or_else(|| eyre!("Could not fetch db id for tupfile {}", &tup_id))?;
                     tx.unmark_modified(dbid)?;
                     //check_uniqueness_of_parent_rule(&tx.connection(), &rwbufs, &outs, crossref)?;
-                    let _ = insert_links(tx, &tup_id, crossref, tup_link_info.get_links())
-                        .context(format!("Inserting links for {}", tup_id))?;
+                    insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
+                        .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;
                     parsed_tupfiles.insert(dbid);
                     term_progress.update_pb(&pb_insert);
                 } // end recv of insert_receiver
@@ -1701,11 +1706,11 @@ where
                 Ok(())
             };
         }
-        for tupfile_id in parsed_tupfiles {
-            tx.delete_links_not_in_present_list(tupfile_id)
+        for &tupfile_id in &parsed_tupfiles {
+            tx.delete_stale_links(tupfile_id, generation)
                 .context("Delete obsolete links for tupfile")?;
             tx.mark_retired_rules(tupfile_id)
-            .context("Mark retired rules and tasks for deletion")?;
+                .context("Mark retired rules and tasks for deletion")?;
         }
         tx.mark_orphans_to_delete()
             .context("Mark outputs left without producers")?; // cascade deletion of orphaned nodes
@@ -1718,7 +1723,9 @@ where
         tx.delete_nodes()?; // delete all marked nodes
         tx.prune_delete_list()?; // clean up delete list after deletions
         // Check the finished graph after obsolete producers have been removed.
-        validate_output_producers(tx)?;
+        for tupfile_id in parsed_tupfiles {
+            validate_output_producers(tx, tupfile_id, generation)?;
+        }
         log::info!("Deleted marked nodes");
         pb_insert.finish_and_clear();
     }

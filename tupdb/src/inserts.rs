@@ -59,7 +59,6 @@ pub trait LibSqlInserts {
     fn mark_unborn(&self, id: i64, rtype: &RowType) -> Result<()>;
     fn mark_rule_succeeded(&self, rule_id: i64) -> Result<()>;
     fn mark_present(&self, id: i64, rtype: &RowType) -> Result<()>;
-    fn mark_link_present(&self, from_id: i64, to_id: i64, srcid: i64) -> Result<()>;
     fn mark_deleted(&self, id: i64, rtype: &RowType) -> Result<()>;
     fn update_mtime(&self, nodeid: i64, mtime: i64) -> DbResult<()>;
     fn update_node_type(&self, nodeid: i64, row_type: RowType) -> DbResult<()>;
@@ -67,7 +66,15 @@ pub trait LibSqlInserts {
     fn update_flags(&self, nodeid: i64, flags: &str) -> DbResult<()>;
     fn update_srcid(&self, nodeid: i64, srcid: i64) -> DbResult<()>;
     fn update_node_sha(&self, nodeid: i64, sha: &str) -> DbResult<()>;
-    fn insert_link(&self, src: i64, dst: i64, is_sticky: u8, tup_id: i64, dst_type: RowType) -> DbResult<()>;
+    fn insert_link(
+        &self,
+        src: i64,
+        dst: i64,
+        is_sticky: u8,
+        tup_id: i64,
+        dst_type: RowType,
+        generation: i64,
+    ) -> DbResult<()>;
 
     fn insert_trace(&self, path: &str, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()>;
     fn mark_absent_nodes_to_delete(&self) -> DbResult<()>;
@@ -342,10 +349,6 @@ impl LibSqlInserts for Connection {
         self.add_to_present_list(id, *rtype as u8)?;
         Ok(())
     }
-    fn mark_link_present(&self, from_id: i64, to_id: i64, srcid: i64) -> Result<()> {
-        self.add_to_link_present_list(from_id, to_id, srcid)?;
-        Ok(())
-    }
     fn mark_deleted(&self, id: i64, rtype: &RowType) -> Result<()> {
         self.add_to_delete_list(id, *rtype as u8)?;
         Ok(())
@@ -377,8 +380,16 @@ impl LibSqlInserts for Connection {
         self.insert_or_replace_node_sha(nodeid, sha)?;
         Ok(())
     }
-    fn insert_link(&self, src: i64, dst: i64, is_sticky: u8, tup_id: i64, dst_type: RowType) -> DbResult<()> {
-        self.insert_link_inner(src, dst, is_sticky, tup_id, dst_type as u8)?;
+    fn insert_link(
+        &self,
+        src: i64,
+        dst: i64,
+        is_sticky: u8,
+        tup_id: i64,
+        dst_type: RowType,
+        generation: i64,
+    ) -> DbResult<()> {
+        self.insert_link_inner(src, dst, is_sticky, tup_id, dst_type as u8, generation)?;
         Ok(())
     }
 

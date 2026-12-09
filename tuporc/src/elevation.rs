@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use std::thread::{self, JoinHandle};
@@ -255,8 +255,7 @@ fn open_pipe(pid: u32, purpose: &str, write: bool) -> Result<File> {
     Ok(pipe)
 }
 
-fn launch_elevated(arguments: &str) -> io::Result<Owned<HANDLE>> {
-    let exe = env::current_exe()?;
+fn launch_elevated(exe: &Path, arguments: &str) -> io::Result<Owned<HANDLE>> {
     let directory = HSTRING::from(exe.parent().unwrap().as_os_str());
     let exe = HSTRING::from(exe.as_os_str());
     let args = HSTRING::from(arguments);
@@ -341,7 +340,8 @@ fn elevated_trace_cleanup(build_pid: Option<u32>) -> Result<()> {
         Some(pid) => format!("stop-traces --build-pid {pid}"),
         None => "stop-traces".to_owned(),
     };
-    let helper = launch_elevated(&arguments).wrap_err("Could not start elevated ETW cleanup")?;
+    let helper = launch_elevated(&env::current_exe()?, &arguments)
+        .wrap_err("Could not start elevated ETW cleanup")?;
     let mut exit_code = 0;
     if unsafe { WaitForSingleObject(*helper, INFINITE) } != WAIT_OBJECT_0 {
         return Err(WinError::from_win32()).wrap_err("Could not wait for ETW cleanup");
@@ -477,6 +477,7 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<EventHeader>> {
         3 => EventType::ProcessCreation,
         4 => EventType::ProcessDeletion,
         5 => EventType::Delete,
+        6 => EventType::MapFile,
         _ => bail!("Unknown ETW event type {kind}"),
     };
     Ok(Some(EventHeader::new(pid, parent, kind, path, children)))
@@ -574,7 +575,7 @@ mod tests {
         let event = EventHeader::new(
             (42 << 32) | 3,
             (21 << 32) | 2,
-            EventType::Write,
+            EventType::MapFile,
             "résumé.txt".into(),
             1,
         );

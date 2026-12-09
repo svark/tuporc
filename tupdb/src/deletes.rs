@@ -13,7 +13,7 @@ pub trait LibSqlDeletes {
     fn delete_nodes(&self) -> Result<usize>;
     fn mark_orphan_dirgen_nodes(&self) -> Result<usize>;
 
-    fn delete_links_not_in_present_list(&self, tup_id: i64) -> Result<usize>;
+    fn delete_stale_links(&self, tup_id: i64, generation: i64) -> Result<usize>;
     fn mark_retired_rules(&self, tup_id: i64) -> Result<usize>;
 
     fn mark_orphans_to_delete(&self) -> Result<()>;
@@ -80,8 +80,8 @@ impl LibSqlDeletes for Connection {
         Ok(sz)
     }
 
-    fn delete_links_not_in_present_list(&self, tup_id: i64) -> Result<usize> {
-        let sz = self.delete_links_not_in_present_list_inner(tup_id)?;
+    fn delete_stale_links(&self, tup_id: i64, generation: i64) -> Result<usize> {
+        let sz = self.delete_stale_links_inner(tup_id, generation)?;
         log::debug!(
             "Deleted {} link(s) not re-inserted for tupfile {}",
             sz,

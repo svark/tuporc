@@ -3,7 +3,7 @@ use dunce::canonicalize;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::kernel_providers::{
     KernelProvider, DISK_FILE_IO_PROVIDER, DISK_IO_PROVIDER, FILE_INIT_IO_PROVIDER,
-    FILE_IO_PROVIDER, PROCESS_PROVIDER,
+    FILE_IO_PROVIDER, PROCESS_PROVIDER, VAMAP_PROVIDER,
 };
 use ferrisetw::provider::Provider;
 use ferrisetw::trace;
@@ -209,7 +209,8 @@ impl DynDepTracker {
             FILE_IO_PROVIDER.flags
                 | FILE_INIT_IO_PROVIDER.flags
                 | DISK_IO_PROVIDER.flags
-                | DISK_FILE_IO_PROVIDER.flags,
+                | DISK_FILE_IO_PROVIDER.flags
+                | VAMAP_PROVIDER.flags,
         );
         let provider_builder = Provider::kernel(&file_io_and_init_provider);
         let ctx_io = tracer.clone();
@@ -247,11 +248,13 @@ impl DynDepTracker {
                 };
 
                 let opcode = event.opcode();
-                let process_id = event.process_id();
-                let tracked =
-                    process_id != root_process_id && processtreeids_disc_io.contains(&process_id);
-                if !matches!(opcode, 0 | 32 | 35 | 36 | 66)
-                    && !(tracked && matches!(opcode, 64 | 67..=70))
+                const MAP_FILE_OPCODE: u8 = 37;
+                let header_pid = event.process_id();
+                let is_tracked = |pid| {
+                    pid != root_process_id && processtreeids_disc_io.contains(&pid)
+                };
+                if !matches!(opcode, 0 | 32 | 35 | 36 | MAP_FILE_OPCODE | 66)
+                    && !(is_tracked(header_pid) && matches!(opcode, 64 | 67..=70))
                 {
                     return;
                 }
@@ -259,6 +262,15 @@ impl DynDepTracker {
                     return;
                 };
                 let parser = Parser::create(event, &schema);
+                let process_id = if opcode == MAP_FILE_OPCODE {
+                    // MapFile identifies the mapping process in its payload.
+                    match parser.try_parse::<u32>("ProcessId") {
+                        Ok(pid) if is_tracked(pid) => pid,
+                        _ => return,
+                    }
+                } else {
+                    header_pid
+                };
                 let file_object = parser.try_parse::<u64>("FileObject").unwrap_or(0);
                 if file_object == 0 && matches!(opcode, 0 | 32 | 35 | 36 | 64 | 66) {
                     return;
@@ -287,7 +299,21 @@ impl DynDepTracker {
                 let Some(&parent_process_id) = parent_ids.get(&pid) else {
                     return;
                 };
-                let (event_type, path) = if opcode == 64 {
+                let (event_type, path) = if opcode == MAP_FILE_OPCODE {
+                    // The map event's file object is the key used by file name events.
+                    let file_key = if file_object != 0 {
+                        file_object
+                    } else {
+                        match parser.try_parse::<u64>("FileKey") {
+                            Ok(key) if key != 0 => key,
+                            _ => return,
+                        }
+                    };
+                    let Some(path) = file_paths.resolve(file_key, Some(file_key)) else {
+                        return;
+                    };
+                    (EventType::MapFile, path.to_owned())
+                } else if opcode == 64 {
                     let Ok(path) = parser.try_parse::<String>("OpenPath") else {
                         return;
                     };

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 /// Deduplicated accesses under the requested build root, using relative paths.
 #[derive(Debug, Default)]
 pub struct FileAccesses {
-    /// Files opened or read by the command and its descendants.
+    /// Files opened, read, or mapped by the command and its descendants.
     pub reads: BTreeSet<PathBuf>,
     /// Files written by the command and its descendants.
     pub writes: BTreeSet<PathBuf>,
@@ -36,7 +36,7 @@ impl FileAccesses {
                 continue;
             };
             match event.get_event_type() {
-                EventType::Open | EventType::Read => {
+                EventType::Open | EventType::Read | EventType::MapFile => {
                     accesses.reads.insert(relative.to_path_buf());
                 }
                 EventType::Write | EventType::Delete => {
@@ -133,6 +133,7 @@ mod tests {
         let events = vec![
             event(10, 10, 1, EventType::Open, input.clone()),
             event(11, 10, 1, EventType::Read, input),
+            event(11, 10, 1, EventType::MapFile, root.join("mapped")),
             event(11, 10, 1, EventType::Write, output),
             event(11, 10, 1, EventType::Delete, root.join("deleted")),
             event(20, 20, 1, EventType::Read, root.join("unrelated")),
@@ -154,7 +155,10 @@ mod tests {
         })
         .unwrap();
         let accesses = tracker.finish(Some(10), &root).unwrap();
-        assert_eq!(accesses.reads, BTreeSet::from([PathBuf::from("input")]));
+        assert_eq!(
+            accesses.reads,
+            BTreeSet::from([PathBuf::from("input"), PathBuf::from("mapped")])
+        );
         assert_eq!(
             accesses.writes,
             BTreeSet::from([PathBuf::from("output"), PathBuf::from("deleted")])

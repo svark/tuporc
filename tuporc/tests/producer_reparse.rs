@@ -268,6 +268,15 @@ fn fresh_targeted_update_parses_a_sibling_library_producer() {
 fn scoped_parse_keeps_sibling_tupfile_dirty_until_reparsed() {
     let root = sibling_workspace();
     assert_success(tuporc(&root.0, &["parse"]));
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    conn.execute_batch(
+        "ALTER TABLE NormalLink DROP COLUMN last_seen_parse;
+         DROP TABLE ParseGeneration;
+         CREATE TABLE LinkPresentList (from_id INTEGER, to_id INTEGER, srcid INTEGER);",
+    )
+    .unwrap();
     for (file, rule) in [
         (
             "lib/Tupfile",
@@ -302,10 +311,25 @@ fn scoped_parse_keeps_sibling_tupfile_dirty_until_reparsed() {
     assert!(!progress.contains('\x1b'), "{progress}");
     assert!(!progress.contains("Starting.."), "{progress}");
 
-    let db = root.0.join(".tup/db");
-    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
-    let conn = pool.get().unwrap();
     let lib_tupfile = conn.fetch_node_by_path("./lib/Tupfile").unwrap();
+    let link_generation_range = |tup_id| {
+        conn.query_row(
+            "SELECT MIN(last_seen_parse), MAX(last_seen_parse) FROM NormalLink WHERE srcid = ?",
+            [tup_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let app_tupfile = conn.fetch_node_by_path("./app/Tupfile").unwrap();
+    assert_eq!(link_generation_range(app_tupfile.get_id()), (1, 1));
+    assert_eq!(link_generation_range(lib_tupfile.get_id()), (0, 0));
+    assert!(!conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'LinkPresentList')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
     let is_dirty = || {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM ModifyList WHERE id = ?)",
@@ -327,6 +351,8 @@ fn scoped_parse_keeps_sibling_tupfile_dirty_until_reparsed() {
         "echo new-library > lib.o"
     );
     assert!(!is_dirty());
+    assert_eq!(link_generation_range(app_tupfile.get_id()), (1, 1));
+    assert_eq!(link_generation_range(lib_tupfile.get_id()), (2, 2));
 }
 
 

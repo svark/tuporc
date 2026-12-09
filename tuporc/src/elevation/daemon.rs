@@ -3,12 +3,13 @@ use super::{
     trace_helper, DAEMON_STATUS, STARTUP_TIMEOUT, STOP_DAEMON,
 };
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Write};
 use std::mem::size_of;
 use std::num::NonZeroU32;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -264,6 +265,43 @@ fn trace_client(
     })
 }
 
+// Windows locks a running image. Give the daemon its own file beside the build.
+fn stage_daemon(exe: &Path, sign_in: &str) -> io::Result<PathBuf> {
+    let directory = exe.with_file_name("etw-daemon").join(sign_in);
+    fs::create_dir_all(&directory)?;
+    for entry in fs::read_dir(&directory)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("tuporc-etw-daemon-") && name.ends_with(".exe"))
+        {
+            // An older daemon may still be draining active sessions.
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    let mut source = File::open(exe)?;
+    let pid = std::process::id();
+    let mut index = 0;
+    loop {
+        let path = directory.join(format!("tuporc-etw-daemon-{pid}-{index}.exe"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut image) => {
+                let copied = io::copy(&mut source, &mut image);
+                drop(image);
+                if let Err(error) = copied {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(super) fn with_peer<T>(
     idle_timeout: Option<u32>,
     request: impl FnOnce(u32, Option<&Owned<HANDLE>>) -> Result<T>,
@@ -279,7 +317,12 @@ pub(super) fn with_peer<T>(
         return Ok(None);
     };
     let pid = std::process::id();
-    let helper = launch_elevated(&format!("--trace-helper {pid}:{idle_timeout}"))
+    let exe = stage_daemon(&std::env::current_exe()?, &sign_in)
+        .wrap_err("Could not stage the ETW daemon executable")?;
+    let helper = launch_elevated(&exe, &format!("--trace-helper {pid}:{idle_timeout}"))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&exe);
+        })
         .wrap_err("Could not start the elevated ETW daemon")?;
     Ok(Some((
         request(unsafe { GetProcessId(*helper) }, Some(&helper))?,
@@ -437,6 +480,39 @@ mod tests {
         assert!(connect(&format!("{sid}-test-{}", std::process::id()))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn daemon_image_can_stay_locked_across_tuporc_rebuilds() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("tuporc-etw-stage-test-{nonce}"));
+        fs::create_dir(&directory).unwrap();
+        let exe = directory.join("tuporc.exe");
+        fs::write(&exe, b"first build").unwrap();
+        let first = stage_daemon(&exe, "test-sign-in").unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&first)
+            .unwrap();
+
+        fs::write(&exe, b"second build").unwrap();
+        let second = stage_daemon(&exe, "test-sign-in").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&second).unwrap(), b"second build");
+        drop(lock);
+        assert_eq!(fs::read(&first).unwrap(), b"first build");
+
+        let third = stage_daemon(&exe, "test-sign-in").unwrap();
+        assert!(!second.exists());
+        fs::remove_file(third).unwrap();
+        fs::remove_file(exe).unwrap();
+        fs::remove_dir(directory.join("etw-daemon").join("test-sign-in")).unwrap();
+        fs::remove_dir(directory.join("etw-daemon")).unwrap();
+        fs::remove_dir(directory).unwrap();
     }
 
     #[test]

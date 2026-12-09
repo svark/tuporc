@@ -112,16 +112,6 @@ INSERT or IGNORE into PresentList(id, type)
 Values (:id, :rtype);
 -- <eos>
 
--- name: add_to_link_present_list!
--- Add a link to the present list
--- # Parameters
--- param: from_id : i64 - id of the node from which the link originates
--- param: to_id : i64 - id of the node to which the link points
--- param: srcid : i64 - id of the tupfile that generated this link
-INSERT or IGNORE into LinkPresentList(from_id, to_id, srcid)
-Values (:from_id, :to_id, :srcid);
--- <eos>
-
 -- name: insert_link_inner!
 -- Insert a link between two nodes
 -- # Parameters
@@ -130,14 +120,18 @@ Values (:from_id, :to_id, :srcid);
 -- param: is_sticky : u8 - whether the link is sticky
 -- param: tup_id : i64 - id of the tupfile that created this link, -1 for NULL
 -- param: to_type : u8 - type of the node to which the link points
-INSERT OR
-REPLACE
-into NormalLink (from_id, to_id, is_sticky, srcid, to_type)
-Values (:from_id, :to_id, :is_sticky, NULLIF(:tup_id, -1), :to_type)
+-- param: generation: i64 - parse generation in which the link was seen
+INSERT INTO NormalLink (from_id, to_id, is_sticky, srcid, to_type, last_seen_parse)
+VALUES (:from_id, :to_id, :is_sticky, NULLIF(:tup_id, -1), :to_type, :generation)
 ON CONFLICT (from_id, to_id) DO UPDATE
     SET is_sticky = :is_sticky,
         to_type = :to_type,
-        srcid = NULLIF(:tup_id, -1);
+        srcid = excluded.srcid,
+        last_seen_parse = excluded.last_seen_parse
+    WHERE NormalLink.last_seen_parse <> excluded.last_seen_parse
+       OR NormalLink.is_sticky <> excluded.is_sticky
+       OR NormalLink.to_type IS NOT excluded.to_type
+       OR NormalLink.srcid IS NOT excluded.srcid;
 -- <eos>
 
 -- name: insert_node_compact_inner ->

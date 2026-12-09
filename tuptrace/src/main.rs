@@ -62,6 +62,7 @@ impl ProcHandler {
             match event_type {
                 EventType::Write => "Write",
                 EventType::Read | EventType::Open => "Open/Read",
+                EventType::MapFile => "MapFile",
                 _ => "Unknown",
             },
             file_path,
@@ -129,7 +130,7 @@ fn insert_trace(proc_handler: &mut ProcHandler, evt_header: &EventHeader) {
             return;
         }
 
-        EventType::Open | EventType::Read | EventType::Write => {
+        EventType::Open | EventType::Read | EventType::Write | EventType::MapFile => {
             if !proc_handler.is_valid_proc(process_id) {
                 return;
             }
@@ -140,12 +141,7 @@ fn insert_trace(proc_handler: &mut ProcHandler, evt_header: &EventHeader) {
                     pathdiff::diff_paths(normal_file_path.as_path(), path.as_path())
                 {
                     if !rel_path.starts_with("..") {
-                        if event_type == EventType::Read
-                            || event_type == EventType::Open
-                            || event_type == EventType::Write
-                        {
-                            proc_handler.write_file_event(process_id, file_path, event_type);
-                        }
+                        proc_handler.write_file_event(process_id, file_path, event_type);
                     }
                     break;
                 }

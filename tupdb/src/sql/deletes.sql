@@ -95,20 +95,13 @@ DELETE
 from ChangeList where change = [:DeleteListChangeType:];
 -- <eos>
 
--- name: delete_links_not_in_present_list_inner!
--- Delete links for a tupfile that were not re-inserted during parse
+-- name: delete_stale_links_inner!
+-- Delete links for a Tupfile that were not seen during its latest parse.
 -- # Parameters
 -- param: tup_id : i64 - id of the tupfile
-DELETE
-FROM NormalLink
-WHERE srcid = :tup_id
-  AND NOT EXISTS (
-    SELECT 1
-    FROM LinkPresentList pl
-    WHERE pl.from_id = NormalLink.from_id
-      AND pl.to_id = NormalLink.to_id
-      AND pl.srcid = NormalLink.srcid
-);
+-- param: generation : i64 - parse generation for the tupfile
+DELETE FROM NormalLink
+WHERE srcid = :tup_id AND last_seen_parse <> :generation;
 -- <eos>
 
 -- name: mark_retired_rules_inner!

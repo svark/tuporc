@@ -1204,7 +1204,7 @@ impl<'b> IoConn<'b> {
                 )?;
             }
 
-            EventType::Open | EventType::Read | EventType::Write | EventType::Delete => {
+            EventType::Open | EventType::Read | EventType::Write | EventType::Delete | EventType::MapFile => {
                 // only add paths relative to root
                 if let Some(rel_path) = pathdiff::diff_paths(Path::new(file_path.as_str()), root) {
                     if !rel_path.starts_with("..") {
@@ -1377,7 +1377,7 @@ fn verify_node_io(
         if !processed_io.insert((file_node.clone(), *ty)) {
             continue;
         }
-        if *ty == EventType::Read as u8 || *ty == EventType::Open as u8 {
+        if is_input_access(*ty) {
             if input_matches_declared(&inps, &outs, file_node) {
                 continue;
             }
@@ -1413,10 +1413,14 @@ fn verify_node_io(
         }
     }
     for output in unwritten_outputs {
-        eprintln!(
-            "Proc:{ch_id} No write was recorded for {} by rule {node_name}",
-            output.get_name()
-        );
+        let path = output.get_name();
+        if io_vec.iter().any(|(mapped_path, kind)| {
+            *kind == EventType::MapFile as u8 && same_workspace_path(mapped_path, path)
+        }) {
+            eprintln!("Proc:{ch_id} Rule {node_name} mapped {path}, but no write was recorded");
+        } else {
+            eprintln!("Proc:{ch_id} No write was recorded for {path} by rule {node_name}");
+        }
     }
     Ok(())
 }
@@ -1427,11 +1431,15 @@ fn same_workspace_path(left: &str, right: &str) -> bool {
     left.strip_prefix(".").unwrap_or(left) == right.strip_prefix(".").unwrap_or(right)
 }
 
+fn is_input_access(event_type: u8) -> bool {
+    event_type == EventType::Read as u8
+        || event_type == EventType::Open as u8
+        || event_type == EventType::MapFile as u8
+}
+
 fn declared_matches_input(io_vec: &Vec<(String, u8)>, name: &str) -> bool {
     for (node, ty) in io_vec.iter() {
-        if (*ty == EventType::Read as u8 || *ty == EventType::Open as u8)
-            && same_workspace_path(node, name)
-        {
+        if is_input_access(*ty) && same_workspace_path(node, name) {
             return true;
         }
     }
@@ -1640,8 +1648,7 @@ mod execution_progress_tests {
                  CREATE TABLE DirPathBuf (id INTEGER, name TEXT);
                  CREATE TABLE NodeType (type_index INTEGER, type TEXT, class TEXT);
                  CREATE TABLE LiveNormalLink (from_id INTEGER, to_id INTEGER);
-                 CREATE TABLE NormalLink (from_id INTEGER, to_id INTEGER, is_sticky INTEGER, to_type INTEGER, srcid INTEGER, UNIQUE(from_id, to_id));
-                 CREATE TABLE LinkPresentList (from_id INTEGER, to_id INTEGER, srcid INTEGER);
+                 CREATE TABLE NormalLink (from_id INTEGER, to_id INTEGER, is_sticky INTEGER, to_type INTEGER, srcid INTEGER, last_seen_parse INTEGER NOT NULL DEFAULT 0, UNIQUE(from_id, to_id));
                  INSERT INTO NodeType VALUES ({file_type}, 'File', 'FILE_SYS');
                  INSERT INTO NodeType VALUES ({gen_file}, 'GenF', 'FILE_SYS');
                  INSERT INTO NodeType VALUES ({exclusion_type}, 'Excl', 'TUPLANG');
@@ -1652,7 +1659,7 @@ mod execution_progress_tests {
                  INSERT INTO LiveNode VALUES (45, 1, {gen_file}, 'other.lib', 0, 99, '');
                  INSERT INTO LiveNode VALUES (46, 1, {exclusion_type}, '^lib/sample[.]exp$', 0, NULL, '');
                  INSERT INTO LiveNormalLink VALUES (42, 46);
-                 INSERT INTO NormalLink VALUES (42, 46, 1, {exclusion_type}, 1);",
+                 INSERT INTO NormalLink (from_id, to_id, is_sticky, to_type, srcid) VALUES (42, 46, 1, {exclusion_type}, 1);",
                 exclusion_type = Excluded as u8,
             ))
             .unwrap();
@@ -1692,7 +1699,7 @@ mod execution_progress_tests {
             .conn
             .execute(
                 "INSERT INTO DynIO VALUES (?, 1234, 0, ?)",
-                (header, EventType::Read as u8),
+                (header, EventType::MapFile as u8),
             )
             .unwrap();
         let outputs = checker.fetch_outputs(42).unwrap();
@@ -1723,7 +1730,7 @@ mod execution_progress_tests {
             |row| row.get(0),
         ).unwrap();
         assert!(!generated_link);
-        checker.conn.delete_links_not_in_present_list(1).unwrap();
+        checker.conn.delete_stale_links(1, 1).unwrap();
         let dependency = checker
             .conn
             .query_row(

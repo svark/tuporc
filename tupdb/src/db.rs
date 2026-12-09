@@ -554,7 +554,39 @@ pub struct TupConnectionRef<'a>(&'a Connection);
 
 pub struct TupTransaction<'a>(Transaction<'a>);
 
+fn next_parse_generation(tx: &Transaction<'_>) -> DbResult<i64> {
+    let has_generation: bool = tx.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM pragma_table_info('NormalLink') WHERE name = 'last_seen_parse'
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_generation {
+        tx.execute_batch(
+            "ALTER TABLE NormalLink ADD COLUMN last_seen_parse INTEGER NOT NULL DEFAULT 0;
+             CREATE TABLE ParseGeneration (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 generation INTEGER NOT NULL
+             );
+             DROP TABLE IF EXISTS LinkPresentList;",
+        )?;
+    }
+
+    Ok(tx.query_row(
+        "INSERT INTO ParseGeneration (id, generation) VALUES (1, 1)
+         ON CONFLICT (id) DO UPDATE SET generation = generation + 1
+         RETURNING generation",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 impl<'a> TupTransaction<'a> {
+    pub fn next_parse_generation(&self) -> DbResult<i64> {
+        next_parse_generation(&self.0)
+    }
+
     fn new(t: Transaction) -> TupTransaction {
         TupTransaction(t)
     }

@@ -20,7 +20,11 @@ pub struct OutputProducerConflict {
 }
 
 pub trait LibSqlQueries {
-    fn fetch_output_producer_conflict(&self) -> DbResult<Option<OutputProducerConflict>>;
+    fn fetch_output_producer_conflict(
+        &self,
+        tup_id: i64,
+        generation: i64,
+    ) -> DbResult<Option<OutputProducerConflict>>;
     /// Fetch a node by its directory and name
     fn fetch_node_by_dir_and_name(&self, dir: i64, name: &str) -> DbResult<Node>;
     /// Fetch a node by its directory and name (including delete-marked rows)
@@ -143,8 +147,12 @@ pub trait LibSqlQueries {
     where F: FnMut(i64) -> DbResult<()>;
 }
 impl LibSqlQueries for rusqlite::Connection {
-    fn fetch_output_producer_conflict(&self) -> DbResult<Option<OutputProducerConflict>> {
-        let conflict = self.fetch_output_producer_conflict_inner(|row| {
+    fn fetch_output_producer_conflict(
+        &self,
+        tup_id: i64,
+        generation: i64,
+    ) -> DbResult<Option<OutputProducerConflict>> {
+        let conflict = self.fetch_output_producer_conflict_inner(tup_id, generation, |row| {
             Ok(OutputProducerConflict {
                 output_name: row.get(0)?,
                 output_id: row.get(1)?,
