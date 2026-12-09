@@ -551,20 +551,26 @@ impl ProcReceivers {
             debug!("no more trace events expected");
             end = true;
         }) {
+            io_conn.sampled_peak = io_conn.sampled_peak.max(1 + r.len());
+            let mut raw_events = 0;
             let batch = std::iter::once(evt_header).chain(r.try_iter().take(511));
             let tx = io_conn.conn.unchecked_transaction()
                 .wrap_err("Could not start an I/O trace batch")?;
+            let mut file_events = HashSet::new();
             for event in batch {
+                raw_events += 1;
                 if event.get_event_type() == EventType::ProcessCreation
                     && event.get_process_id() == event.get_parent_process_id()
                     && event.get_process_gen() == event.get_parent_process_gen()
                 {
                     rule_generations.insert(event.get_process_id(), event.get_process_gen());
                 }
-                io_conn.insert_trace(root, &event)
+                io_conn.insert_trace(root, &event, &mut file_events)
                     .wrap_err("Could not record file I/O")?;
             }
             tx.commit().wrap_err("Could not commit the I/O trace batch")?;
+            io_conn.raw_events += raw_events;
+            io_conn.file_rows += file_events.len() as u64;
         }
         Ok(end)
     }
@@ -1189,6 +1195,9 @@ struct ProcessIOChecker<'a> {
 
 struct IoConn<'b> {
     conn: &'b TupConnection,
+    raw_events: u64,
+    file_rows: u64,
+    sampled_peak: usize,
 }
 
 struct RulesToVerify {
@@ -1298,8 +1307,7 @@ impl<'a> ProcessIOChecker<'a> {
 
 impl<'b> IoConn<'b> {
     fn new(conn: &'b mut TupConnection) -> Result<Self> {
-        let s = Self { conn };
-        Ok(s)
+        Ok(Self { conn, raw_events: 0, file_rows: 0, sampled_peak: 0 })
     }
 
     fn fetch_io(&self, child_id: u32, generation: Option<u32>) -> Result<Vec<(String, u8)>> {
@@ -1313,7 +1321,12 @@ impl<'b> IoConn<'b> {
         .wrap_err_with(|| format!("Could not read the I/O trace for process {child_id}"))
     }
 
-    fn insert_trace(&self, root: &Path, evt_header: &EventHeader) -> Result<()> {
+    fn insert_trace(
+        &self,
+        root: &Path,
+        evt_header: &EventHeader,
+        file_events: &mut HashSet<(u32, u32, u8, String)>,
+    ) -> Result<()> {
         let file_path = evt_header.get_file_path();
         let process_id = evt_header.get_process_id();
         let process_gen = evt_header.get_process_gen();
@@ -1359,13 +1372,18 @@ impl<'b> IoConn<'b> {
                             );
                         }
 
-                        self.conn.insert_trace(
-                            &rel_path.as_path().to_string_lossy().to_string(),
-                            parent_process_id as _,
-                            evt_header.get_parent_process_gen() as _,
-                            event_type as u8,
-                            child_cnt as _,
-                        )?;
+                        let path = rel_path.to_string_lossy();
+                        let generation = evt_header.get_parent_process_gen();
+                        let event_type = event_type as u8;
+                        if file_events.insert((parent_process_id, generation, event_type, path.to_string())) {
+                            self.conn.insert_trace(
+                                &path,
+                                parent_process_id.into(),
+                                generation.into(),
+                                event_type,
+                                child_cnt.into(),
+                            )?;
+                        }
                     }
                 }
             }
@@ -1395,6 +1413,11 @@ fn listen_to_processes(
     };
     let mut io_conn = IoConn::new(&mut io_conn)?;
     let mut children = std::collections::BTreeSet::new();
+    let profile = std::env::var("TUPORC_TRACE_STATS").as_deref() == Ok("1");
+    let mut last_sample = Instant::now();
+    let mut previous_events = 0;
+    let mut drain_start = None;
+    let mut events_before_drain = 0;
     let mut trace_stopped = false;
     loop {
         proc_receivers.process_sel(
@@ -1406,10 +1429,28 @@ fn listen_to_processes(
             &mut children,
         )?;
         thread::sleep(std::time::Duration::from_nanos(100));
+        if profile && last_sample.elapsed() >= Duration::from_secs(10) {
+            let now = Instant::now();
+            let rate = (io_conn.raw_events - previous_events) as f64
+                / now.duration_since(last_sample).as_secs_f64();
+            term_progress.println(format!(
+                "I/O sample: queued={} sampled_peak={} events/s={rate:.0} raw_total={} file_rows_total={} pending_rules={}",
+                proc_receivers.trace_receiver.len(), io_conn.sampled_peak, io_conn.raw_events,
+                io_conn.file_rows, rules_to_verify.to_verify.len(),
+            ));
+            previous_events = io_conn.raw_events;
+            last_sample = now;
+        }
         // Fail-fast stops scheduling, but successful commands still need their complete trace.
         if !trace_stopped && proc_receivers.commands_finished() {
             term_progress.println("Commands finished. Draining the file I/O trace...");
             term_progress.set_message("Draining file I/O");
+            if profile {
+                term_progress.println(format!("I/O drain start: queued={} pending_rules={}",
+                    proc_receivers.trace_receiver.len(), rules_to_verify.to_verify.len()));
+                events_before_drain = io_conn.raw_events;
+                drain_start = Some(Instant::now());
+            }
             stop_trace()?;
             trace_stopped = true;
         }
@@ -1421,6 +1462,15 @@ fn listen_to_processes(
         }
         // Process exit can arrive before buffered file events.
         if trace_stopped && proc_receivers.end_trace {
+            let verify_start = Instant::now();
+            let pending = rules_to_verify.to_verify.len();
+            if let Some(start) = drain_start {
+                term_progress.println(format!(
+                    "I/O drain finished: seconds={:.3} drained_events={} raw_total={} file_rows_total={} sampled_peak={}",
+                    verify_start.duration_since(start).as_secs_f64(), io_conn.raw_events - events_before_drain,
+                    io_conn.raw_events, io_conn.file_rows, io_conn.sampled_peak,
+                ));
+            }
             term_progress.set_message("Verifying rule file I/O");
             for (child_id, rule_id, rule_name) in rules_to_verify.to_verify.drain(..) {
                 let generation = rule_generations.get(&child_id).copied();
@@ -1437,6 +1487,10 @@ fn listen_to_processes(
                         ),
                     ),
                 }
+            }
+            if profile {
+                term_progress.println(format!("I/O verification and save: seconds={:.3} rules={pending}",
+                    verify_start.elapsed().as_secs_f64()));
             }
         }
         if proc_receivers.is_empty() {
@@ -1519,13 +1573,22 @@ fn verify_node_io(
             "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2 AND srcid IS NULL",
         )?.execute((input.get_id(), node_id))?;
     }
-    let mut processed_io = std::collections::BTreeSet::new();
-    for (file_node, ty) in io_vec.iter() {
-        if !processed_io.insert((file_node.clone(), *ty)) {
+    let declared_inputs: HashSet<_> = inps.iter()
+        .filter(|input| input.is_file())
+        .map(|input| workspace_path(input.get_name()))
+        .collect();
+    let mut observed_inputs = flags.contains('*').then(HashSet::new);
+    let mut processed_io = HashSet::new();
+    for (file_node, ty) in &io_vec {
+        if !processed_io.insert((file_node.as_str(), *ty)) {
             continue;
         }
         if is_input_access(*ty) {
-            if input_matches_declared(&inps, file_node) || output_matches_declared(&outs, file_node) {
+            let path = workspace_path(file_node);
+            if let Some(inputs) = &mut observed_inputs {
+                inputs.insert(path);
+            }
+            if declared_inputs.contains(path) || output_matches_declared(&outs, file_node) {
                 continue;
             }
             process_checker.record_observed_input(node, file_node, *ty)
@@ -1547,16 +1610,12 @@ fn verify_node_io(
             ));
         }
     }
-    for inp in inps.iter() {
-        let fname = inp.get_name();
-        if declared_matches_input(&io_vec, fname) {
-            continue;
-        }
-        if flags.contains('*') {
-            eprintln!(
-                "Proc:{} file {} was not read by rule {}",
-                ch_id, fname, node_name
-            );
+    if let Some(observed_inputs) = observed_inputs {
+        for inp in &inps {
+            let path = inp.get_name();
+            if !observed_inputs.contains(workspace_path(path)) {
+                eprintln!("Proc:{ch_id} file {path} was not read by rule {node_name}");
+            }
         }
     }
     for output in unwritten_outputs {
@@ -1572,25 +1631,19 @@ fn verify_node_io(
     Ok(())
 }
 
+fn workspace_path(name: &str) -> &Path {
+    let path = Path::new(name);
+    path.strip_prefix(".").unwrap_or(path)
+}
+
 fn same_workspace_path(left: &str, right: &str) -> bool {
-    let left = Path::new(left);
-    let right = Path::new(right);
-    left.strip_prefix(".").unwrap_or(left) == right.strip_prefix(".").unwrap_or(right)
+    workspace_path(left) == workspace_path(right)
 }
 
 fn is_input_access(event_type: u8) -> bool {
     event_type == EventType::Read as u8
         || event_type == EventType::Open as u8
         || event_type == EventType::MapFile as u8
-}
-
-fn declared_matches_input(io_vec: &Vec<(String, u8)>, name: &str) -> bool {
-    for (node, ty) in io_vec.iter() {
-        if is_input_access(*ty) && same_workspace_path(node, name) {
-            return true;
-        }
-    }
-    false
 }
 
 fn output_matches_declared(outs: &[Node], file_node_name: &str) -> bool {
@@ -1604,22 +1657,6 @@ fn output_matches_declared(outs: &[Node], file_node_name: &str) -> bool {
             continue;
         }
         if same_workspace_path(out.get_name(), file_node_name) {
-            return true;
-        }
-    }
-    false
-}
-
-fn input_matches_declared(inps: &[Node], file_node: &str) -> bool {
-    for inp in inps {
-        if *inp.get_type() == RowType::Dir
-            || *inp.get_type() == RowType::Group
-            || *inp.get_type() == RowType::Env
-            || *inp.get_type() == RowType::DirGen
-        {
-            continue;
-        }
-        if same_workspace_path(inp.get_name(), file_node) {
             return true;
         }
     }
@@ -1766,16 +1803,22 @@ mod execution_progress_tests {
         sender
             .send(EventHeader::new(id + 1, 5678_i64 << 32, EventType::ProcessCreation, String::new(), 0))
             .unwrap();
+        sender.send(EventHeader::new(id, id, EventType::Open, path.clone(), 0)).unwrap();
+        sender.send(EventHeader::new(id + 1, id + 1, EventType::Read, path, 0)).unwrap();
         let mut generations = HashMap::new();
-        for (stored, pending) in [(511, 90), (600, 0)] {
+        for (stored, pending) in [(1, 92), (3, 0)] {
             let mut select = Select::new();
             select.recv(&proc.trace_receiver);
             assert!(!proc.handle_trace(select.select(), &root, &mut generations, &mut io).unwrap());
             assert_eq!(io.conn.fetch_io_for_generation(1234, 0).unwrap().len(), stored);
             assert_eq!(proc.trace_receiver.len(), pending);
+            assert_eq!(io.raw_events, 604 - pending as u64);
+            assert_eq!(io.file_rows, if pending == 0 { 4 } else { 1 });
+            assert_eq!(io.sampled_peak, 604);
             assert!(io.conn.is_autocommit());
             assert_eq!(generations.get(&1234), Some(&0));
         }
+        assert_eq!(io.conn.fetch_io_for_generation(1234, 1).unwrap().len(), 1);
     }
 
     #[test]
@@ -2027,6 +2070,8 @@ mod execution_progress_tests {
         let paths = trace_db.fetch_io_paths(1234, EventType::Write as u8).unwrap();
         assert_eq!(paths, [output]);
         assert!(same_workspace_path(&paths[0], "./lib/sample.obj"));
+        let declared_paths = HashSet::from([workspace_path("./lib/sample.obj")]);
+        assert!(declared_paths.contains(workspace_path(&paths[0])));
     }
 
     #[test]
