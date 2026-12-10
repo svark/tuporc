@@ -1487,23 +1487,39 @@ fn listen_to_processes(
         }
         // Process exit can arrive before buffered file events.
         if trace_stopped && proc_receivers.end_trace {
-            let verify_start = Instant::now();
             let pending = rules_to_verify.to_verify.len();
+            let mut verification_time = Duration::ZERO;
+            let mut save_time = Duration::ZERO;
+            let mut saved = 0;
             if let Some(start) = drain_start {
                 term_progress.println(format!(
                     "I/O drain finished: seconds={:.3} drained_events={} raw_total={} file_rows_total={} sampled_peak={}",
-                    verify_start.duration_since(start).as_secs_f64(), io_conn.raw_events - events_before_drain,
+                    start.elapsed().as_secs_f64(), io_conn.raw_events - events_before_drain,
                     io_conn.raw_events, io_conn.file_rows, io_conn.sampled_peak,
                 ));
             }
             term_progress.set_message("Verifying rule file I/O");
             for (child_id, rule_id, rule_name) in rules_to_verify.to_verify.drain(..) {
+                let started = profile.then(Instant::now);
                 let generation = rule_generations.get(&child_id).copied();
                 let node = process_checker.fetch_node_by_id(rule_id)?;
-                match verify_node_io(child_id, generation, &node, &rule_name, &io_conn, &mut process_checker) {
-                    Ok(()) => process_checker
-                        .mark_rule_succeeded(rule_id, root)
-                        .wrap_err_with(|| format!("Could not mark rule {rule_id} ({rule_name}) as succeeded"))?,
+                let verification = verify_node_io(
+                    child_id, generation, &node, &rule_name, &io_conn, &mut process_checker,
+                );
+                if let Some(started) = started {
+                    verification_time += started.elapsed();
+                }
+                match verification {
+                    Ok(()) => {
+                        let started = profile.then(Instant::now);
+                        process_checker
+                            .mark_rule_succeeded(rule_id, root)
+                            .wrap_err_with(|| format!("Could not mark rule {rule_id} ({rule_name}) as succeeded"))?;
+                        if let Some(started) = started {
+                            save_time += started.elapsed();
+                            saved += 1;
+                        }
+                    }
                     Err(error) => poisoned.record_rule_failure(
                         term_progress,
                         &rule_name,
@@ -1514,8 +1530,14 @@ fn listen_to_processes(
                 }
             }
             if profile {
-                term_progress.println(format!("I/O verification and save: seconds={:.3} rules={pending}",
-                    verify_start.elapsed().as_secs_f64()));
+                term_progress.println(format!(
+                    "I/O verification: seconds={:.3} rules={pending}",
+                    verification_time.as_secs_f64(),
+                ));
+                term_progress.println(format!(
+                    "I/O save: seconds={:.3} rules={saved}",
+                    save_time.as_secs_f64(),
+                ));
             }
         }
         if proc_receivers.is_empty() {

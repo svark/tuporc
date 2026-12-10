@@ -95,6 +95,7 @@ impl DynDepTracker {
         log::info!("Tracing process id: {}", root_process_id);
         let ctx_process = tracer.clone();
         let mut proc_generation = HashMap::new();
+        let mut process_images = HashMap::new();
         let mut parents = HashMap::new();
         let mut numchildren_and_self = HashMap::new();
         let provider_process = provider_builder
@@ -145,12 +146,17 @@ impl DynDepTracker {
                                             processid,
                                             parent_id >> 0x20
                                         );
+                                        let image = parser.try_parse::<String>("ImageFileName")
+                                            .unwrap_or_default();
+                                        if !image.is_empty() {
+                                            process_images.insert(cur_id, image.clone());
+                                        }
                                         ctx_process
                                             .send(EventHeader::new(
                                                 cur_id,
                                                 parent_id,
                                                 EventType::ProcessCreation,
-                                                "".to_string(),
+                                                image,
                                                 0,
                                             ))
                                             .unwrap();
@@ -186,12 +192,18 @@ impl DynDepTracker {
                                     } else {
                                         0u32
                                     };
+                                    let start_image = process_images.remove(&pid);
+                                    let image = parser.try_parse::<String>("ImageFileName")
+                                        .ok()
+                                        .filter(|image| !image.is_empty())
+                                        .or(start_image)
+                                        .unwrap_or_default();
                                     ctx_process
                                         .send(EventHeader::new(
                                             pid,
                                             parent_id,
                                             EventType::ProcessDeletion,
-                                            "".to_string(),
+                                            image,
                                             child_count,
                                         ))
                                         .unwrap();
