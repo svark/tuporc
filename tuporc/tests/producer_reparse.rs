@@ -162,6 +162,40 @@ fn reparse_replaces_obsolete_producer_but_rejects_second_owner() {
 }
 
 #[test]
+fn reparse_drops_an_output_removed_from_an_unchanged_command() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-removed-output-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    let tupfile = root.0.join("Tupfile");
+    fs::write(root.0.join("input.txt"), "source").unwrap();
+    fs::write(&tupfile, ": input.txt |> echo command |> keep.txt old.txt\n").unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let keep = conn.fetch_node_by_path("./keep.txt").unwrap().get_id();
+    let producer = conn.fetch_parent_rule(keep).unwrap();
+    assert!(conn.fetch_node_by_path("./old.txt").is_ok());
+
+    fs::write(&tupfile, ": input.txt |> echo command |> keep.txt\n").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    assert_eq!(conn.fetch_parent_rule(keep).unwrap(), producer);
+    let mut outputs = Vec::new();
+    conn.for_each_rule_output(producer, |output| {
+        outputs.push(output.get_name().to_owned());
+        Ok(())
+    }).unwrap();
+    assert_eq!(outputs, ["./keep.txt"]);
+}
+
+#[test]
 fn missing_output_schedules_producer_and_consumers_without_reparsing() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(

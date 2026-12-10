@@ -90,7 +90,8 @@ pub trait LibSqlInserts {
     fn insert_into_dirpathuf(&self, id: i64, dir: i64, name: &str) -> DbResult<()>;
     fn mark_missing_not_deleted(&self) -> DbResult<()>;
 
-    fn prune_modifylist_of_non_rules(&self) -> DbResult<()> ;
+    /// Clear transient entries while keeping deletions pending.
+    fn prune_modifylist_of_non_rules(&self) -> DbResult<()>;
 }
 
 pub enum UpsertStatus {

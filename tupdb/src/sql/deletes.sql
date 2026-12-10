@@ -104,6 +104,23 @@ DELETE FROM NormalLink
 WHERE srcid = :tup_id AND last_seen_parse <> :generation;
 -- <eos>
 
+-- name: mark_unlinked_outputs_inner!
+-- Mark outputs no longer declared by rules from the reparsed Tupfile.
+-- # Parameters
+-- param: tup_id : i64 - id of the reparsed Tupfile
+INSERT OR REPLACE INTO ChangeList (id, type, change)
+SELECT output.id, output.type, [:DeleteListChangeType:]
+FROM Node AS rule
+JOIN Node AS output ON output.srcid = rule.id
+WHERE rule.srcid = :tup_id
+  AND rule.type = (SELECT type_index FROM NodeType WHERE type = 'Rule')
+  AND output.type = (SELECT type_index FROM NodeType WHERE type = 'GenF')
+  AND NOT EXISTS (
+      SELECT 1 FROM NormalLink AS link
+      WHERE link.from_id = rule.id AND link.to_id = output.id
+  );
+-- <eos>
+
 -- name: mark_retired_rules_inner!
 -- Mark rules and tasks from a reparsed Tupfile that were not reinserted
 -- # Parameters

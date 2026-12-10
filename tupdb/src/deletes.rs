@@ -14,6 +14,7 @@ pub trait LibSqlDeletes {
     fn mark_orphan_dirgen_nodes(&self) -> Result<usize>;
 
     fn delete_stale_links(&self, tup_id: i64, generation: i64) -> Result<usize>;
+    fn mark_unlinked_outputs(&self, tup_id: i64) -> Result<usize>;
     fn mark_retired_rules(&self, tup_id: i64) -> Result<usize>;
 
     fn mark_orphans_to_delete(&self) -> Result<()>;
@@ -89,6 +90,10 @@ impl LibSqlDeletes for Connection {
         );
         Ok(sz)
     }
+    fn mark_unlinked_outputs(&self, tup_id: i64) -> Result<usize> {
+        self.mark_unlinked_outputs_inner(tup_id)
+    }
+
     fn mark_retired_rules(&self, tup_id: i64) -> Result<usize> {
         self.mark_retired_rules_inner(tup_id)
     }

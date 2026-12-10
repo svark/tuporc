@@ -1731,6 +1731,8 @@ where
         for &tupfile_id in &parsed_tupfiles {
             tx.delete_stale_links(tupfile_id, generation)
                 .context("Delete obsolete links for tupfile")?;
+            tx.mark_unlinked_outputs(tupfile_id)
+                .context("Mark undeclared outputs for deletion")?;
             tx.mark_retired_rules(tupfile_id)
                 .context("Mark retired rules and tasks for deletion")?;
         }

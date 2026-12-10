@@ -356,6 +356,7 @@ DELETE
 FROM ChangeList
 WHERE type NOT IN
       (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task'))
+  AND change <> [:DeleteListChangeType:]
   AND NOT (
       change = [:ModifyListChangeType:]
       AND EXISTS (
