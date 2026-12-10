@@ -176,18 +176,30 @@ impl TermProgress {
         }
     }
 
-    pub fn println_rule(&self, headline: &str, succeeded: bool, details: &str) {
-        let (status, style) = if succeeded {
-            ("Ok", console::Style::new().green())
-        } else {
-            ("Fail", console::Style::new().red())
-        };
-        let mut style = style.for_stderr();
+    fn rule_style(&self) -> console::Style {
+        let style = console::Style::new().for_stderr();
         if self.mb.is_hidden() {
-            style = style.force_styling(false);
+            style.force_styling(false)
+        } else {
+            style
         }
-        let status = style.apply_to(status);
-        self.println(format!("\n{headline} {status}{details}"));
+    }
+
+    pub fn println_rule(
+        &self,
+        headline: &str,
+        succeeded: Option<bool>,
+        details: &str,
+        has_stderr: bool,
+    ) {
+        let style = self.rule_style();
+        let line = match succeeded {
+            Some(true) => format!("{headline} {}", style.green().apply_to("Ok")),
+            Some(false) => format!("{headline} {}", style.red().apply_to("Fail")),
+            None => style.green().apply_to(headline).to_string(),
+        };
+        let separator = if has_stderr { "\n" } else { "" };
+        self.println(format!("{separator}{line}{details}"));
     }
 
     pub fn clear(&self) {
@@ -248,7 +260,7 @@ enum Action {
 
     #[clap(about = "Build specified targets")]
     Upd {
-        /// Space separated targets to build
+        /// Space-separated directories to build recursively
         target: Vec<String>,
         /// keep_going when set, allows builds to continue on error
         #[arg(short = 'k', default_value = "false")]

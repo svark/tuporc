@@ -63,9 +63,15 @@ impl PoisonedState {
             self.poisoned.store(true, Ordering::SeqCst);
         }
     }
-    fn record_rule_failure(&self, progress: &TermProgress, headline: &str, details: &str) {
-        self.record_error(eyre!("{headline} Fail{details}"));
-        progress.println_rule(headline, false, details);
+    fn record_rule_failure(
+        &self,
+        progress: &TermProgress,
+        headline: &str,
+        details: &str,
+        has_stderr: bool,
+    ) {
+        self.record_error(eyre!("{headline} Fail{}", console::strip_ansi_codes(details)));
+        progress.println_rule(headline, Some(false), details, has_stderr);
     }
 
     fn take_errors(&self) -> Option<Report> {
@@ -322,7 +328,8 @@ pub(crate) fn execute_targets(
     let tup_connection = connection_pool.get()?;
     let target_ids = get_target_ids(&tup_connection, &root, target)?;
     reschedule_stale_presence_outputs(&tup_connection, &root, |owner| {
-        rule_is_requested(owner, &target_ids, &node_bimap, &dag)
+        (target.is_empty() || !target_ids.is_empty())
+            && rule_is_requested(owner, &target_ids, &node_bimap, &dag)
     })?;
     let tup_connection_ref = tup_connection.as_ref();
     let conn_wrapper = ConnWrapper::new(&tup_connection_ref);
@@ -384,19 +391,18 @@ pub(crate) fn execute_targets(
 
 fn rule_is_requested(
     rule_id: i64,
-    targets: &[i64],
+    targets: &HashSet<i64>,
     rule_nodes: &BiHashMap<i32, N>,
     dag: &IncrementalTopo,
 ) -> bool {
-    if targets.is_empty() {
+    if targets.is_empty() || targets.contains(&rule_id) {
         return true;
     }
     rule_nodes.get_by_left(&(rule_id as i32)).is_some_and(|rule| {
         targets.iter().any(|&target_id| {
-            target_id == rule_id
-                || rule_nodes.get_by_left(&(target_id as i32)).is_some_and(|target| {
-                    dag.contains_transitive_dependency(rule, target)
-                })
+            rule_nodes
+                .get_by_left(&(target_id as i32))
+                .is_some_and(|target| dag.contains_transitive_dependency(rule, target))
         })
     })
 }
@@ -657,7 +663,7 @@ impl ProcReceivers {
     }
 }
 
-fn get_target_ids(conn: &TupConnection, root: &Path, targets: &[String]) -> Result<Vec<i64>> {
+fn get_target_ids(conn: &TupConnection, root: &Path, targets: &[String]) -> Result<HashSet<i64>> {
     let dir = std::env::current_dir()?;
     let bo = BufferObjects::new(root);
     let dir_desc = bo
@@ -671,10 +677,18 @@ fn get_target_ids(conn: &TupConnection, root: &Path, targets: &[String]) -> Resu
             .wrap_err_with(|| format!("Target not found: {}", t))?;
         dir_ids.push(id);
     }
-    let mut rule_ids = Vec::new();
-    for dirid in dir_ids.iter() {
-        conn.for_each_rule_in_dir(*dirid, |r| {
-            rule_ids.push(r);
+    let mut visited = HashSet::new();
+    let mut rule_ids = HashSet::new();
+    while let Some(dirid) = dir_ids.pop() {
+        if !visited.insert(dirid) {
+            continue;
+        }
+        conn.for_each_rule_in_dir(dirid, |rule_id| {
+            rule_ids.insert(rule_id);
+            Ok(())
+        })?;
+        conn.for_each_subdirectory(dirid, |child_id, _| {
+            dir_ids.push(child_id);
             Ok(())
         })?;
     }
@@ -684,6 +698,7 @@ struct RunningChild {
     child: Child,
     display: String,
     command_output: String,
+    is_link: bool,
     directory: PathBuf,
     required_outputs: Vec<String>,
     started: Instant,
@@ -785,6 +800,7 @@ fn execute_rule(
         child: ch,
         display: rule_label(rule_node).into_owned(),
         command_output: rule_command_output(rule_node, verbose),
+        is_link: !verbose && is_link_command(command_line),
         directory: dirpath.to_owned(),
         required_outputs,
         started: Instant::now(),
@@ -800,7 +816,7 @@ fn exec_nodes_to_run(
     fwd_refs: &BiMap<i32, incremental_topo::Node>,
     dag: &IncrementalTopo,
     root: &Path,
-    target_ids: &[i64],
+    target_ids: &HashSet<i64>,
     exec_options: &ExecOptions,
     io_conn: TupConnection,
 ) -> Result<()> {
@@ -1003,7 +1019,7 @@ fn exec_nodes_to_run(
                             &rule_command_output(rule_node, verbose),
                             &format!("{e:#}"),
                         );
-                        poisoned.record_rule_failure(term_progress, &rule_label(rule_node), &details);
+                        poisoned.record_rule_failure(term_progress, &rule_label(rule_node), &details, false);
                         term_progress.update_main();
                         if poisoned.should_stop() {
                             break;
@@ -1097,16 +1113,26 @@ fn wait_for_children(
     let RunningChild {
         display,
         command_output,
+        is_link,
         directory,
         required_outputs,
         stdout,
         stderr,
         ..
     } = &mut *ch;
-    let mut output = std::mem::take(command_output);
-    for (name, reader) in [
-        ("stdout", stdout.take().expect("stdout reader already joined")),
-        ("stderr", stderr.take().expect("stderr reader already joined")),
+    let mut captured_stdout = String::new();
+    let mut captured_stderr = String::new();
+    for (name, reader, captured) in [
+        (
+            "stdout",
+            stdout.take().expect("stdout reader already joined"),
+            &mut captured_stdout,
+        ),
+        (
+            "stderr",
+            stderr.take().expect("stderr reader already joined"),
+            &mut captured_stderr,
+        ),
     ] {
         if join_output || reader.handle.is_finished() {
             match reader.handle.join() {
@@ -1127,24 +1153,67 @@ fn wait_for_children(
                 }
             }
         }
-        let bytes = reader.output.lock();
-        if !bytes.is_empty() {
-            output.push('\n');
-            output.push_str(name);
-            output.push_str(":\n");
-            output.push_str(clean_rule_output(&bytes).trim_end());
-        }
+        *captured = clean_rule_output(&reader.output.lock());
     }
     // Presence is known at process exit, before downstream rules can use these files.
     let outcome = outcome.and_then(|()| check_required_outputs(required_outputs));
+    let mut output = std::mem::take(command_output);
+    let echoed_filename = outcome
+        .is_ok()
+        .then(|| strip_filename_echo(&captured_stdout, display))
+        .flatten();
+    let show_status = !output.is_empty() || (!*is_link && echoed_filename.is_none());
+    let stdout = echoed_filename.unwrap_or(&captured_stdout).trim_end();
+    let stderr = captured_stderr.trim_end();
+    let has_stderr = !stderr.is_empty();
+    let style = term_progress.rule_style();
+    for (text, style) in [(stdout, style.clone().green()), (stderr, style.red())] {
+        if !text.is_empty() {
+            output.push('\n');
+            output.push_str(&style.apply_to(text).to_string());
+        }
+    }
     term_progress.update_main();
     if let Err(reason) = outcome {
         let details = format_rule_failure(directory, &output, &reason);
-        poisoned.record_rule_failure(term_progress, display, &details);
+        poisoned.record_rule_failure(term_progress, display, &details, has_stderr);
         (Vec::new(), vec![id])
     } else {
-        term_progress.println_rule(display, true, &output);
+        term_progress.println_rule(display, show_status.then_some(true), &output, has_stderr);
         (vec![id], Vec::new())
+    }
+}
+
+fn strip_filename_echo<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
+    // MSVC prints the source filename before any diagnostics.
+    let (first_line, rest) = stdout.split_once('\n').unwrap_or((stdout, ""));
+    (Path::new(label).extension().is_some() && first_line.trim() == label).then_some(rest)
+}
+
+fn is_link_command(command: &str) -> bool {
+    let command = command.trim_start();
+    let (executable, args) = match command.as_bytes().first() {
+        Some(b'"' | b'\'') => {
+            let Some(parts) = command[1..].split_once(&command[..1]) else {
+                return false;
+            };
+            parts
+        }
+        _ => command.split_at(command.find(char::is_whitespace).unwrap_or(command.len())),
+    };
+    let executable = executable.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    match executable.strip_suffix(".exe").unwrap_or(&executable) {
+        "link" => args.split_whitespace().any(|arg| {
+            let arg = arg.trim_start_matches(['"', '\'']).to_ascii_lowercase();
+            arg.starts_with("/out:") || arg.starts_with("-out:") || arg.starts_with('@')
+        }),
+        "lld-link" | "ld" | "ld.lld" | "ld.gold" | "mold" => true,
+        "cc" | "c++" | "gcc" | "g++" | "clang" | "clang++" | "icpc" => {
+            let mut args = args.split([';', '&', '|']).next().unwrap_or("").split_whitespace();
+            args.clone().any(|arg| arg == "-o")
+                && !args.any(|arg| matches!(arg, "-c" | "-S" | "-E" | "-M" | "-MM" | "-fsyntax-only"))
+        }
+        _ => false,
     }
 }
 
@@ -1526,6 +1595,7 @@ fn listen_to_processes(
                         &format!(
                             "\nCommand exited successfully. Tuporc could not verify file I/O for rule {rule_id}, process {child_id}.\n{error:#}"
                         ),
+                        false,
                     ),
                 }
             }
@@ -1714,6 +1784,39 @@ fn output_matches_declared(outs: &[Node], file_node_name: &str) -> bool {
 mod execution_progress_tests {
     use super::*;
 
+    #[test]
+    fn directory_targets_include_rules_at_every_depth() {
+        let pool = TupConnectionPool::new(":memory:", 1);
+        let conn = pool.get().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE DirPathBuf (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO DirPathBuf VALUES (1, '.'), (2, './app'), (3, './app/module'),
+                 (4, './app/module/detail'), (5, './app/module/detail/deep'), (6, './app-other');
+             CREATE TABLE NodeType (type_index INTEGER, type TEXT);
+             INSERT INTO NodeType VALUES (1, 'Rule'), (2, 'Dir');
+             CREATE TABLE LiveNode (id INTEGER, dir INTEGER, name TEXT, type INTEGER);
+             INSERT INTO LiveNode VALUES (2, 1, 'app', 2), (3, 2, 'module', 2),
+                 (4, 3, 'detail', 2), (5, 4, 'deep', 2), (6, 1, 'app-other', 2),
+                 (7, 3, 'build module', 1), (8, 5, 'build deep', 1),
+                 (9, 6, 'build sibling', 1), (10, 1, 'build root', 1);",
+        )
+        .unwrap();
+
+        let root = std::env::current_dir().unwrap();
+        assert_eq!(
+            get_target_ids(&conn, &root, &["app".into()]).unwrap(),
+            HashSet::from([7, 8])
+        );
+        assert_eq!(
+            get_target_ids(&conn, &root, &["app".into(), "app/module".into()]).unwrap(),
+            HashSet::from([7, 8])
+        );
+        assert_eq!(
+            get_target_ids(&conn, &root, &[".".into()]).unwrap(),
+            HashSet::from([7, 8, 9, 10])
+        );
+    }
+
     fn run_rule(
         command: &str,
         display: &str,
@@ -1745,6 +1848,39 @@ mod execution_progress_tests {
     }
 
     #[test]
+    fn identifies_link_steps_without_matching_compile_or_copy_steps() {
+        for command in [
+            "link -nologo -out:app.exe main.o",
+            r#""C:\Program Files\MSVC\LINK.EXE" /OUT:lib.dll main.obj"#,
+            "lld-link @link.rsp",
+            "/usr/bin/ld -r -o combined.o a.o b.o",
+            "clang++ -o app main.o; strip app",
+        ] {
+            assert!(is_link_command(command), "{command}");
+        }
+        for command in [
+            "cl -c -Foapp.o main.cxx",
+            "clang++ -o main.o -c main.cxx",
+            "cp old.exe app.exe",
+            "link original hardlink",
+        ] {
+            assert!(!is_link_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn recognizes_a_compiler_filename_echo_and_keeps_diagnostics() {
+        let label = "hwEDIItemDataHM.cxx";
+        assert_eq!(strip_filename_echo("hwEDIItemDataHM.cxx\n", label), Some(""));
+        assert_eq!(
+            strip_filename_echo("hwEDIItemDataHM.cxx\ncompiler warning\n", label),
+            Some("compiler warning\n")
+        );
+        assert_eq!(strip_filename_echo("other.cxx\n", label), None);
+        assert_eq!(strip_filename_echo("compile\n", "compile"), None);
+    }
+
+    #[test]
     fn drains_large_stdout_and_stderr_without_blocking() {
         let command = "i=0; while [ $i -lt 4000 ]; do \
             echo 0123456789012345678901234567890123456789; \
@@ -1767,7 +1903,7 @@ mod execution_progress_tests {
             assert_eq!(progress.get_main().position(), 1);
             let error = poisoned.take_errors().unwrap().to_string();
             assert!(error.contains("compile Fail"));
-            assert!(error.contains("stderr:\ndiagnostic"));
+            assert!(error.contains("\ndiagnostic\n"));
             assert!(error.contains("exited with"));
             assert_eq!(error.contains("echo diagnostic >&2; exit 7"), verbose);
         }
@@ -2131,11 +2267,11 @@ mod execution_progress_tests {
             assert_eq!(output, "compiler diagnostic\nnext\nlast");
             let details = format_rule_failure(
                 Path::new("src"),
-                &format!("\nstderr:\n{output}"),
+                &format!("\n{output}"),
                 "exited with status 1",
             );
-            poisoned.record_rule_failure(&progress, "compile", &details);
-            poisoned.record_rule_failure(&progress, "link", "\nmissing library");
+            poisoned.record_rule_failure(&progress, "compile", &details, true);
+            poisoned.record_rule_failure(&progress, "link", "\nmissing library", false);
             let summary = poisoned.take_errors().unwrap().to_string();
             for expected in [
                 "Build failed (2 errors)",

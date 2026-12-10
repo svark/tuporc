@@ -162,6 +162,37 @@ fn reparse_replaces_obsolete_producer_but_rejects_second_owner() {
 }
 
 #[test]
+fn empty_foreach_does_not_expand_a_later_compile_command() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-empty-foreach-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    fs::write(root.0.join("widget.cxx"), "source").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        "CXX_DEFINES = -DBASE\n\
+         CXX_COMMAND = echo $(CXX_DEFINES) %f\n\
+         OCXX_SOURCES := $(wildcard *.mm)\n\
+         : foreach $(OCXX_SOURCES) |> $(CXX_COMMAND) |> %B.o\n\
+         CXX_DEFINES += -DEXPORT\n\
+         : widget.cxx |> $(CXX_COMMAND) |> widget.o\n",
+    ).unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let output = conn.fetch_node_by_path("./widget.o").unwrap();
+    let producer = conn.fetch_parent_rule(output.get_id()).unwrap();
+    let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
+    assert_eq!(rule.get_name(), "echo -DBASE -DEXPORT widget.cxx");
+}
+
+#[test]
 fn reparse_drops_an_output_removed_from_an_unchanged_command() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(
