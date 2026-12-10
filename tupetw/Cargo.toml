@@ -12,6 +12,7 @@ thiserror = "2.0.21"
 
 [target.'cfg(windows)'.dependencies]
 ferrisetw = "1.2.0"
+windows = { version = "0.57", features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = "0.14.0"

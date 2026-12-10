@@ -1,5 +1,4 @@
 use crate::{EventHeader, EventType, TraceError};
-use dunce::canonicalize;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::kernel_providers::{
     KernelProvider, DISK_FILE_IO_PROVIDER, DISK_IO_PROVIDER, FILE_INIT_IO_PROVIDER,
@@ -10,7 +9,9 @@ use ferrisetw::trace;
 use ferrisetw::trace::*;
 use log::debug;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 fn create_changed_file(status: u32, information: u64) -> bool {
     // IoStatus.Information: FILE_SUPERSEDED, FILE_CREATED, FILE_OVERWRITTEN.
@@ -19,17 +20,40 @@ fn create_changed_file(status: u32, information: u64) -> bool {
 
 #[derive(Default)]
 struct FileIoPaths {
+    drives: Vec<(String, String)>,
     names: HashMap<u64, PathBuf>,
     opened: HashMap<u64, PathBuf>,
     open_paths: HashMap<String, PathBuf>,
 }
 
 impl FileIoPaths {
+    fn new() -> Self {
+        let mut drives = Vec::new();
+        let mut target = [0u16; 32768];
+        for letter in b'A'..=b'Z' {
+            let name = [u16::from(letter), u16::from(b':'), 0];
+            // Translate NT volume names without opening any observed file.
+            let len = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) };
+            if len != 0 {
+                let end = target[..len as usize]
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(len as usize);
+                let device = String::from_utf16_lossy(&target[..end]);
+                drives.push((device, format!("{}:", char::from(letter))));
+            }
+        }
+        Self {
+            drives,
+            ..Self::default()
+        }
+    }
+
     fn remember_open(&mut self, file_object: u64, name: String) -> Option<PathBuf> {
         let path = match self.open_paths.get(&name) {
             Some(path) => path.clone(),
             None => {
-                let Some(path) = workspace_comparable_path(PathBuf::from(&name)) else {
+                let Some(path) = workspace_comparable_path(&name, &self.drives) else {
                     self.opened.remove(&file_object);
                     return None;
                 };
@@ -41,14 +65,10 @@ impl FileIoPaths {
         Some(path)
     }
 
-    fn resolve(&mut self, file_object: u64, file_key: Option<u64>) -> Option<&std::path::Path> {
+    fn resolve(&mut self, file_object: u64, file_key: Option<u64>) -> Option<&Path> {
         if let Some(path) = file_key.and_then(|key| self.names.get_mut(&key)) {
-            if path.to_string_lossy().starts_with(r"\Device\") {
-                if let Some(resolved) = workspace_comparable_path(path.clone()) {
-                    *path = resolved;
-                    return Some(path);
-                }
-            } else if path.is_absolute() {
+            if let Some(resolved) = workspace_comparable_path(&path.to_string_lossy(), &self.drives) {
+                *path = resolved;
                 return Some(path);
             }
         }
@@ -56,15 +76,49 @@ impl FileIoPaths {
     }
 }
 
-fn workspace_comparable_path(path: PathBuf) -> Option<PathBuf> {
-    let name = path.to_string_lossy();
-    if name.starts_with(r"\Device\") {
-        canonicalize(format!(r"\\?\GLOBALROOT{name}")).ok()
-    } else if path.is_absolute() {
-        Some(canonicalize(&path).unwrap_or(path))
+fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = path.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn workspace_comparable_path(name: &str, drives: &[(String, String)]) -> Option<PathBuf> {
+    let name = name.replace('/', "\\");
+    let path = if let Some(tail) = strip_path_prefix(&name, r"\Device\Mup\")
+        .or_else(|| strip_path_prefix(&name, r"\\?\UNC\"))
+        .or_else(|| strip_path_prefix(&name, r"\??\UNC\"))
+    {
+        format!(r"\\{tail}")
+    } else if strip_path_prefix(&name, r"\Device\").is_some() {
+        let (drive, tail) = drives.iter().find_map(|(device, drive)| {
+            let tail = strip_path_prefix(&name, device)?;
+            tail.starts_with('\\').then_some((drive, tail))
+        })?;
+        format!("{drive}{tail}")
     } else {
-        None
+        name.strip_prefix(r"\\?\")
+            .or_else(|| name.strip_prefix(r"\??\"))
+            .unwrap_or(&name)
+            .to_owned()
+    };
+    let path = Path::new(&path);
+    let mut components = path.components();
+    let Component::Prefix(prefix) = components.next()? else {
+        return None;
+    };
+    if !path.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(_, _)) {
+        return None;
     }
+    let mut normalized = PathBuf::from(prefix.as_os_str());
+    for component in components {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            _ => normalized.push(component),
+        }
+    }
+    Some(normalized)
 }
 
 pub struct DynDepTracker {
@@ -234,7 +288,7 @@ impl DynDepTracker {
         let ctx_io = tracer.clone();
         let mut parent_ids = HashMap::new();
         let mut proc_generations = HashMap::new();
-        let mut file_paths = FileIoPaths::default();
+        let mut file_paths = FileIoPaths::new();
         let mut pending_creates = HashMap::new();
         let provider_disc_io = provider_builder
             .add_callback(move |event, schema_locator| {
@@ -485,6 +539,35 @@ impl Drop for DynDepTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_etw_paths_without_requiring_files_to_exist() {
+        let drives = vec![(r"\Device\HarddiskVolume4".into(), "Q:".into())];
+        for name in [
+            r"\device\harddiskvolume4\does-not-exist\tmp\..\test.lib",
+            r"\??\Q:\does-not-exist\tmp\..\test.lib",
+            r"\\?\Q:\does-not-exist\tmp\..\test.lib",
+            "Q:/does-not-exist/./test.lib",
+        ] {
+            assert_eq!(
+                workspace_comparable_path(name, &drives),
+                Some(PathBuf::from(r"Q:\does-not-exist\test.lib"))
+            );
+        }
+        for name in [
+            r"\Device\Mup\server\share\test.lib",
+            r"\\?\UNC\server\share\test.lib",
+        ] {
+            assert_eq!(
+                workspace_comparable_path(name, &drives),
+                Some(PathBuf::from(r"\\server\share\test.lib"))
+            );
+        }
+        assert_eq!(
+            workspace_comparable_path(r"\Device\HarddiskVolume40\test.lib", &drives),
+            None
+        );
+    }
 
     #[test]
     fn only_successful_creates_and_overwrites_change_the_file() {
