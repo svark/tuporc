@@ -1081,9 +1081,9 @@ fn insert_link(
             let dir_id = crossref.get_path_db_id_ok(&dir)?;
             let glob_id = crossref.get_glob_db_id_ok(&glob)?;
             let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
-            let more_dirs = fetch_deeper_dirs(&tx.connection(), glob_id.0, *depth)?;
+            let more_dirs = fetch_deeper_dirs(&tx.connection(), dir_id.0, *depth)?;
             insert(dir_id.0, glob_id.0, true.into(), tup_id, Glob)?;
-            for d in more_dirs {
+            for d in more_dirs.into_iter().filter(|&d| d != dir_id.0) {
                 insert(d, glob_id.0, true.into(), tup_id, Glob)?;
             }
         }
@@ -1159,7 +1159,11 @@ fn collect_links_from_to_globs(resolved_rules: &ResolvedRules, link_collector: &
         link_collector.add_glob_to_tupfile_link(glob_desc, tup_desc);
         let glob_path = GlobPath::build_from(&PathDescriptor::default(), glob_desc);
         let non_pattern_path = glob_path.get_non_pattern_prefix_desc();
-        let depth = glob_desc.components().count() - non_pattern_path.components().count();
+        let depth = if glob_path.is_recursive_prefix() {
+            i32::MAX as usize
+        } else {
+            glob_path.get_glob_dir_depth()
+        };
         if depth > 1 {
             link_collector.add_dir_to_glob_link_deep(non_pattern_path, glob_desc, depth, tup_desc);
         } else {
@@ -2470,6 +2474,11 @@ fn collect_nodes_to_insert(
 
         for tupfile in parsed.get_tupfiles_read() {
             collector.add_tupfile(tupfile);
+        }
+        for glob in resolved_rules.get_globs_read() {
+            if collector.processed_globs.insert(glob.clone()) {
+                collector.collect_glob(glob, resolved_rules.get_tupid().clone());
+            }
         }
         for rl in resolved_rules.get_resolved_links().iter() {
             let rd = rl.get_rule_desc();

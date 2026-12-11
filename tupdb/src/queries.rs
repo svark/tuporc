@@ -419,10 +419,17 @@ impl LibSqlQueries for rusqlite::Connection {
             .unwrap_or_default();
         if depth >= 1 {
             let glob_file_pattern = path.file_name().unwrap().to_string_lossy();
-            let glob_dir_pattern = path.parent().unwrap().to_string_lossy();
+            let parent_pattern = path.parent().unwrap();
+            let recursive = parent_pattern.components().any(|part| part.as_os_str() == "**");
+            let (max_depth, glob_dir_pattern) = if recursive {
+                // The parser applies the full path pattern to these candidates.
+                (i64::MAX, std::borrow::Cow::Borrowed("*"))
+            } else {
+                ((depth + 1) as i64, parent_pattern.to_string_lossy())
+            };
             self.for_each_glob_match_inner(
                 glob_dirid,
-                (depth + 1) as i64,
+                max_depth,
                 glob_file_pattern.as_ref(),
                 glob_dir_pattern.as_ref(),
                 |row| {

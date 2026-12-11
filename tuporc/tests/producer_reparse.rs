@@ -587,3 +587,83 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     groups.sort();
     assert_eq!(groups, ["a_lib", "b_lib"]);
 }
+
+#[test]
+fn grep_files_tracks_recursive_candidates_without_shell_tracing() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-grep-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir_all(root.0.join("headers/deep/nested")).unwrap();
+    fs::write(root.0.join("headers/widget.h"), "Q_OBJECT\n").unwrap();
+    fs::write(root.0.join("headers/uiDefs.h"), "Q_OBJECT\n").unwrap();
+    fs::write(root.0.join("headers/deep/nested/plain.h"), "plain\n").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        concat!(
+            "MOC_HDRS := $(grep-files \"Q_OBJECT\", headers/**/*.h)\n",
+            "MOC_HDRS := $(filter-out uiDefs.h,$(MOC_HDRS))\n",
+            ": foreach $(MOC_HDRS) |> echo %f -o %o |> moc_%B.cpp\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let outputs = || {
+        let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+        let conn = pool.get().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT name FROM LiveNode WHERE type = 4 AND name LIKE 'moc_%' ORDER BY name",
+        ).unwrap();
+        statement.query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    assert_eq!(outputs(), ["moc_widget.cpp"]);
+
+    fs::write(root.0.join("headers/deep/nested/plain.h"), "Q_OBJECT\n").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    assert_eq!(outputs(), ["moc_plain.cpp", "moc_widget.cpp"]);
+
+    fs::create_dir_all(root.0.join("headers/new/deeper/leaf")).unwrap();
+    fs::write(root.0.join("headers/new/deeper/leaf/added.h"), "Q_OBJECT\n").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    assert_eq!(outputs(), ["moc_added.cpp", "moc_plain.cpp", "moc_widget.cpp"]);
+}
+
+#[test]
+fn dollar_references_preserve_whitespace_in_variable_names() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-variable-space-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    fs::write(root.0.join("input.c"), "").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        concat!(
+            "MDI_INCDIR := mdi/include\n",
+            "CHECK := plain=[$(MDI_INCDIR)] trailing=[$(MDI_INCDIR )] bracket=[${ MDI_INCDIR\t}] leading=[$( MDI_INCDIR)] function=[$(strip  a   b )]\n",
+            ": input.c |> echo $(CHECK) %f > %o |> output.o\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let output = conn.fetch_node_by_path("./output.o").unwrap();
+    let producer = conn.fetch_parent_rule(output.get_id()).unwrap();
+    let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
+    assert_eq!(
+        rule.get_name(),
+        "echo plain=[mdi/include] trailing=[] bracket=[] leading=[] function=[a b] input.c > output.o"
+    );
+}
