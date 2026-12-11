@@ -1376,8 +1376,18 @@ impl<'a> ProcessIOChecker<'a> {
         Ok(())
     }
 
-    fn record_observed_input(&self, rule: &Node, path: &str, event_type: u8) -> Result<()> {
-        let input = match self.conn.fetch_node_by_path(path) {
+    fn record_observed_input(
+        &self,
+        rule: &Node,
+        path: &str,
+        event_type: u8,
+        mut timings: Option<&mut VerificationTimings>,
+    ) -> Result<()> {
+        let lookup = time_verification(
+            timings.as_deref_mut().map(|timings| &mut timings.path_lookups),
+            || self.conn.fetch_node_by_path(path),
+        );
+        let input = match lookup {
             Ok(node) => node,
             Err(error) if error.is_query_returned_no_rows() => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -1389,12 +1399,15 @@ impl<'a> ProcessIOChecker<'a> {
             return Ok(());
         }
         // Keep declared edges, and leave observed edges outside Tupfile reparse cleanup.
-        self.conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO NormalLink (from_id, to_id, is_sticky, to_type)
-                 VALUES (?1, ?2, 0, ?3)",
-            )?
-            .execute((input.get_id(), rule.get_id(), *rule.get_type() as u8))?;
+        time_verification(
+            timings.map(|timings| &mut timings.link_updates),
+            || self.conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO NormalLink (from_id, to_id, is_sticky, to_type)
+                     VALUES (?1, ?2, 0, ?3)",
+                )?
+                .execute((input.get_id(), rule.get_id(), *rule.get_type() as u8)),
+        )?;
         Ok(())
     }
 }
@@ -1558,6 +1571,7 @@ fn listen_to_processes(
         if trace_stopped && proc_receivers.end_trace {
             let pending = rules_to_verify.to_verify.len();
             let mut verification_time = Duration::ZERO;
+            let mut verification_timings = profile.then(VerificationTimings::default);
             let mut save_time = Duration::ZERO;
             let mut saved = 0;
             if let Some(start) = drain_start {
@@ -1574,6 +1588,7 @@ fn listen_to_processes(
                 let node = process_checker.fetch_node_by_id(rule_id)?;
                 let verification = verify_node_io(
                     child_id, generation, &node, &rule_name, &io_conn, &mut process_checker,
+                    verification_timings.as_mut(),
                 );
                 if let Some(started) = started {
                     verification_time += started.elapsed();
@@ -1599,10 +1614,24 @@ fn listen_to_processes(
                     ),
                 }
             }
-            if profile {
+            if let Some(timings) = verification_timings {
+                let observed_dependency_db = timings.path_lookups + timings.link_updates;
+                let dependency_checks = verification_time
+                    .saturating_sub(timings.trace_reads + observed_dependency_db);
                 term_progress.println(format!(
                     "I/O verification: seconds={:.3} rules={pending}",
                     verification_time.as_secs_f64(),
+                ));
+                term_progress.println(format!(
+                    "I/O verification breakdown: trace_reads_seconds={:.3} dependency_checks_seconds={:.3} observed_dependency_db_seconds={:.3}",
+                    timings.trace_reads.as_secs_f64(),
+                    dependency_checks.as_secs_f64(),
+                    observed_dependency_db.as_secs_f64(),
+                ));
+                term_progress.println(format!(
+                    "I/O observed-dependency DB breakdown: path_lookups_seconds={:.3} link_updates_seconds={:.3}",
+                    timings.path_lookups.as_secs_f64(),
+                    timings.link_updates.as_secs_f64(),
                 ));
                 term_progress.println(format!(
                     "I/O save: seconds={:.3} rules={saved}",
@@ -1618,6 +1647,23 @@ fn listen_to_processes(
     Ok(())
 }
 
+#[derive(Default)]
+struct VerificationTimings {
+    trace_reads: Duration,
+    path_lookups: Duration,
+    link_updates: Duration,
+}
+
+fn time_verification<T>(elapsed: Option<&mut Duration>, operation: impl FnOnce() -> T) -> T {
+    let Some(elapsed) = elapsed else {
+        return operation();
+    };
+    let started = Instant::now();
+    let result = operation();
+    *elapsed += started.elapsed();
+    result
+}
+
 fn verify_node_io(
     ch_id: u32,
     generation: Option<u32>,
@@ -1625,8 +1671,12 @@ fn verify_node_io(
     node_name: &str,
     io_conn: &IoConn,
     process_checker: &mut ProcessIOChecker,
+    mut timings: Option<&mut VerificationTimings>,
 ) -> Result<()> {
-    let io_vec = io_conn.fetch_io(ch_id, generation)?;
+    let io_vec = time_verification(
+        timings.as_deref_mut().map(|timings| &mut timings.trace_reads),
+        || io_conn.fetch_io(ch_id, generation),
+    )?;
     let node_id = node.get_id();
     let outs = process_checker
         .fetch_outputs(node_id as _)
@@ -1685,10 +1735,18 @@ fn verify_node_io(
     let inps = process_checker
         .fetch_inputs(node_id as _)
         .wrap_err("Could not load declared inputs")?;
+    // Observed links should only survive if this rule passes I/O verification.
+    let link_transaction = time_verification(
+        timings.as_deref_mut().map(|timings| &mut timings.link_updates),
+        || process_checker.conn.unchecked_transaction(),
+    ).wrap_err("Could not start the observed-dependency transaction")?;
     for input in inps.iter().filter(|input| output_matches_declared(&outs, input.get_name())) {
-        process_checker.conn.prepare_cached(
-            "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2 AND srcid IS NULL",
-        )?.execute((input.get_id(), node_id))?;
+        time_verification(
+            timings.as_deref_mut().map(|timings| &mut timings.link_updates),
+            || link_transaction.prepare_cached(
+                "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2 AND srcid IS NULL",
+            )?.execute((input.get_id(), node_id)),
+        )?;
     }
     let declared_inputs: HashSet<_> = inps.iter()
         .filter(|input| input.is_file())
@@ -1708,7 +1766,7 @@ fn verify_node_io(
             if declared_inputs.contains(path) || output_matches_declared(&outs, file_node) {
                 continue;
             }
-            process_checker.record_observed_input(node, file_node, *ty)
+            process_checker.record_observed_input(node, file_node, *ty, timings.as_deref_mut())
                 .wrap_err_with(|| format!("Could not record the observed input {file_node}"))?;
         } else if *ty == EventType::Write as u8 {
             // Tasks do not declare outputs. Any observed write from a Task is ignored
@@ -1745,6 +1803,10 @@ fn verify_node_io(
             crate::build_log::stderr(format_args!("Proc:{ch_id} No write was recorded for {path} by rule {node_name}"));
         }
     }
+    time_verification(
+        timings.map(|timings| &mut timings.link_updates),
+        || link_transaction.commit(),
+    ).wrap_err("Could not commit observed dependencies")?;
     Ok(())
 }
 
@@ -2043,7 +2105,7 @@ mod execution_progress_tests {
         let io_conn = IoConn::new(&mut trace_db).unwrap();
         let mut checker = ProcessIOChecker::new(&mut rule_db).unwrap();
 
-        let error = verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker)
+        let error = verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker, None)
             .unwrap_err()
             .to_string();
 
@@ -2056,7 +2118,7 @@ mod execution_progress_tests {
             "INSERT INTO DynIO VALUES ('', 1234, 0, ?)",
             [EventType::ProcessCreation as u8],
         ).unwrap();
-        let error = verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker)
+        let error = verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker, None)
             .unwrap_err().to_string();
         assert!(error.contains("saw the rule process"));
 
@@ -2095,7 +2157,22 @@ mod execution_progress_tests {
             "INSERT INTO DynIO VALUES ('', 1234, 2, ?)",
             [EventType::ProcessCreation as u8],
         ).unwrap();
-        verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker).unwrap();
+        io_conn.conn.execute(
+            "INSERT INTO DynIO VALUES ('./undeclared.obj', 1234, 0, ?)",
+            [EventType::Write as u8],
+        ).unwrap();
+        let failure = verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker, None)
+            .unwrap_err();
+        assert!(failure.to_string().contains("undeclared.obj"));
+        let observed_edges = checker.conn.query_row(
+            "SELECT group_concat(from_id) FROM NormalLink WHERE to_id=42 AND srcid IS NULL",
+            [],
+            |row| row.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!(observed_edges, "48");
+
+        io_conn.conn.execute("DELETE FROM DynIO WHERE path='./undeclared.obj'", []).unwrap();
+        verify_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut checker, None).unwrap();
         let still_observed: bool = checker.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=48 AND to_id=42)",
             [],
@@ -2103,9 +2180,9 @@ mod execution_progress_tests {
         ).unwrap();
         assert!(!still_observed);
         #[cfg(windows)]
-        assert!(verify_node_io(1234, None, &rule, "Link library", &io_conn, &mut checker)
+        assert!(verify_node_io(1234, None, &rule, "Link library", &io_conn, &mut checker, None)
             .unwrap_err().to_string().contains("no matching rule process start"));
-        checker.record_observed_input(&rule, "./lib/other.lib", EventType::Open as u8).unwrap();
+        checker.record_observed_input(&rule, "./lib/other.lib", EventType::Open as u8, None).unwrap();
         let generated_link: bool = checker.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
             [],
@@ -2122,7 +2199,7 @@ mod execution_progress_tests {
             )
             .unwrap();
         assert_eq!(dependency, (44, 42, None));
-        checker.record_observed_input(&rule, "./lib/other.lib", EventType::Read as u8).unwrap();
+        checker.record_observed_input(&rule, "./lib/other.lib", EventType::Read as u8, None).unwrap();
         let generated_link: bool = checker.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
             [],
@@ -2134,7 +2211,7 @@ mod execution_progress_tests {
             "UPDATE LiveNode SET flags = ? WHERE id = 42",
             [tupparser::OUTPUT_PRESENCE_FLAG.to_string()],
         ).unwrap();
-        verify_node_io(4321, Some(0), &rule, "Link library", &io_conn, &mut checker).unwrap();
+        verify_node_io(4321, Some(0), &rule, "Link library", &io_conn, &mut checker, None).unwrap();
 
         checker.conn.execute_batch(
             "CREATE TABLE Node (id INTEGER PRIMARY KEY, mtime_ns INTEGER);

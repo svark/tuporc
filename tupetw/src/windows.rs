@@ -11,11 +11,20 @@ use log::debug;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::PCWSTR;
-use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+use windows::Win32::Storage::FileSystem::{QueryDosDeviceW, FILE_ATTRIBUTE_DIRECTORY};
+
+fn open_succeeded(status: u32) -> bool {
+    status as i32 >= 0
+}
+
+fn is_directory_open(options: u32, attributes: u32) -> bool {
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    options & FILE_DIRECTORY_FILE != 0 || attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+}
 
 fn create_changed_file(status: u32, information: u64) -> bool {
     // IoStatus.Information: FILE_SUPERSEDED, FILE_CREATED, FILE_OVERWRITTEN.
-    status as i32 >= 0 && matches!(information, 0 | 2 | 3)
+    open_succeeded(status) && matches!(information, 0 | 2 | 3)
 }
 
 #[derive(Default)]
@@ -341,19 +350,25 @@ impl DynDepTracker {
                     let Ok(irp) = parser.try_parse::<u64>("IrpPtr") else {
                         return;
                     };
-                    let Some((pid, parent_pid, path)) = pending_creates.remove(&irp) else {
+                    let Some((pid, parent_pid, path, may_change_file)) = pending_creates.remove(&irp) else {
                         return;
                     };
-                    if let (Ok(status), Ok(info)) = (
-                        parser.try_parse::<u32>("NtStatus"),
-                        parser.try_parse::<u64>("ExtraInfo"),
-                    ) {
-                        if create_changed_file(status, info) {
-                            ctx_io
-                                .send(EventHeader::new(pid, parent_pid, EventType::CreateOrOverwrite, path, 0))
-                                .unwrap();
-                        }
+                    let Ok(status) = parser.try_parse::<u32>("NtStatus") else {
+                        return;
+                    };
+                    if !open_succeeded(status) {
+                        return;
                     }
+                    let path: PathBuf = path;
+                    let path = path.to_string_lossy().into_owned();
+                    if may_change_file && parser.try_parse::<u64>("ExtraInfo")
+                        .is_ok_and(|info| create_changed_file(status, info))
+                    {
+                        ctx_io.send(EventHeader::new(
+                            pid, parent_pid, EventType::CreateOrOverwrite, path.clone(), 0,
+                        )).unwrap();
+                    }
+                    ctx_io.send(EventHeader::new(pid, parent_pid, EventType::Open, path, 0)).unwrap();
                     return;
                 }
                 let process_id = if opcode == MAP_FILE_OPCODE {
@@ -414,19 +429,18 @@ impl DynDepTracker {
                     let Some(path) = file_paths.remember_open(file_object, path) else {
                         return;
                     };
-                    if parser.try_parse::<u32>("CreateOptions")
-                        .is_ok_and(|options| matches!(options >> 24, 0 | 2..=5))
-                    {
-                        if let Ok(irp) = parser.try_parse::<u64>("IrpPtr") {
-                            if irp != 0 {
-                                pending_creates.insert(
-                                    irp,
-                                    (pid, parent_process_id, path.to_string_lossy().into_owned()),
-                                );
-                            }
+                    let options = parser.try_parse::<u32>("CreateOptions");
+                    let attributes = parser.try_parse::<u32>("FileAttributes").unwrap_or_default();
+                    if is_directory_open(options.as_ref().copied().unwrap_or_default(), attributes) {
+                        return;
+                    }
+                    if let Ok(irp) = parser.try_parse::<u64>("IrpPtr") {
+                        if irp != 0 {
+                            let may_change_file = options.is_ok_and(|options| matches!(options >> 24, 0 | 2..=5));
+                            pending_creates.insert(irp, (pid, parent_process_id, path, may_change_file));
                         }
                     }
-                    (EventType::Open, path)
+                    return;
                 } else {
                     let kind = match opcode {
                         67 => EventType::Read,
@@ -567,6 +581,16 @@ mod tests {
             workspace_comparable_path(r"\Device\HarddiskVolume40\test.lib", &drives),
             None
         );
+    }
+
+    #[test]
+    fn recognizes_failed_opens_and_directory_flags() {
+        assert!(open_succeeded(0));
+        assert!(!open_succeeded(0xc0000034)); // STATUS_OBJECT_NAME_NOT_FOUND
+        assert!(is_directory_open(0x0100_0001, 0));
+        assert!(is_directory_open(0, FILE_ATTRIBUTE_DIRECTORY.0));
+        assert!(!is_directory_open(0x0100_0040, 0));
+        assert!(!is_directory_open(0, 0));
     }
 
     #[test]
