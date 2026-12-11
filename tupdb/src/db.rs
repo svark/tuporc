@@ -5,7 +5,7 @@ use crate::inserts::LibSqlInserts;
 use crate::queries::LibSqlQueries;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::TransactionBehavior::Deferred;
-use rusqlite::{Connection, Row, Transaction};
+use rusqlite::{Connection, Row, Savepoint, Transaction};
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use std::fs::File;
@@ -583,6 +583,20 @@ fn next_parse_generation(tx: &Transaction<'_>) -> DbResult<i64> {
 }
 
 impl<'a> TupTransaction<'a> {
+    pub fn savepoint(&mut self) -> DbResult<TupSavepoint<'_>> {
+        Ok(TupSavepoint(self.0.savepoint()?))
+    }
+
+    pub fn save_verified_output(&self, output_id: i64, rule_id: i64, hash: &str) -> DbResult<()> {
+        self.0.execute(
+            "INSERT INTO VerifiedOutput (output_id, rule_id, hash) VALUES (?1, ?2, ?3)
+             ON CONFLICT(output_id) DO UPDATE
+             SET rule_id = excluded.rule_id, hash = excluded.hash",
+            (output_id, rule_id, hash),
+        )?;
+        Ok(())
+    }
+
     pub fn next_parse_generation(&self) -> DbResult<i64> {
         next_parse_generation(&self.0)
     }
@@ -601,6 +615,25 @@ impl<'a> TupTransaction<'a> {
 
     pub fn connection(&self) -> TupConnectionRef<'_> {
         TupConnectionRef(self.0.deref())
+    }
+}
+
+pub struct TupSavepoint<'a>(Savepoint<'a>);
+
+impl TupSavepoint<'_> {
+    pub fn connection(&self) -> TupConnectionRef<'_> {
+        TupConnectionRef(&self.0)
+    }
+
+    pub fn commit(self) -> DbResult<()> {
+        self.0.commit()?;
+        Ok(())
+    }
+
+    pub fn rollback(self) -> DbResult<()> {
+        // The default savepoint finish rolls back and releases the savepoint.
+        self.0.finish()?;
+        Ok(())
     }
 }
 
@@ -629,6 +662,21 @@ impl TupConnection {
         ))
     }
 
+    pub fn reset_dynamic_io(&self) -> DbResult<()> {
+        let legacy = !is_initialized(&self.0, "DynIOPath");
+        let tx = self.0.unchecked_transaction()?;
+        if legacy {
+            tx.execute_batch(include_str!("sql/dynio.sql"))?;
+        } else {
+            tx.execute_batch("DELETE FROM DynIO; DELETE FROM DynIOPath;")?;
+        }
+        tx.commit()?;
+        if legacy {
+            self.0.execute_batch("VACUUM")?;
+        }
+        Ok(())
+    }
+
     pub fn as_ref(&self) -> TupConnectionRef<'_> {
         TupConnectionRef(&self.0)
     }
@@ -648,6 +696,21 @@ impl Deref for TupConnectionRef<'_> {
 }
 
 impl TupConnectionRef<'_> {
+    pub fn insert_observed_link(&self, input_id: i64, rule_id: i64, rule_type: RowType) -> DbResult<bool> {
+        let count = self.0.prepare_cached(
+            "INSERT OR IGNORE INTO NormalLink (from_id, to_id, is_sticky, to_type)
+             VALUES (?1, ?2, 0, ?3)",
+        )?.execute((input_id, rule_id, rule_type as u8))?;
+        Ok(count != 0)
+    }
+
+    pub fn delete_observed_link(&self, input_id: i64, rule_id: i64) -> DbResult<()> {
+        self.0.prepare_cached(
+            "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2 AND srcid IS NULL",
+        )?.execute((input_id, rule_id))?;
+        Ok(())
+    }
+
     pub fn transaction(&self) -> DbResult<TupTransaction<'_>> {
         unreachable!("Cannot start a transaction on a read-only connection")
     }

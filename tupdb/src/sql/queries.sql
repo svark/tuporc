@@ -212,7 +212,8 @@ SELECT Node.id   as                          id,
        Node.dir  as                          dir,
        Node.type as                          type,
        (DirPathBuf.name || '/' || Node.name) AS name,
-       Node.mtime_ns                         AS mtime_ns
+       Node.mtime_ns                         AS mtime_ns,
+       nl.srcid IS NULL                      AS observed
 from LiveNode as Node
          join DirPathBuf on (Node.dir = DirPathBuf.id)
          join LiveNormalLink nl on (Node.id = nl.from_id)
@@ -271,8 +272,8 @@ LIMIT 1;
 -- # Parameters
 -- param: pid : i32 - process id
 -- param: typ : u8 - I/O event type
-SELECT DISTINCT path
-FROM DynIO
+SELECT DISTINCT p.path
+FROM DynIO AS e JOIN DynIOPath AS p ON p.id = e.path_id
 WHERE pid = :pid AND typ = :typ
   AND gen = (SELECT MAX(gen) FROM DynIO WHERE pid = :pid);
 -- <eos>
@@ -280,21 +281,21 @@ WHERE pid = :pid AND typ = :typ
 -- name: fetch_io_entries&
 -- Fetch every I/O event from the latest process generation
 -- # Parameters
--- param: pid : i32 - process id
-SELECT path, typ
-FROM DynIO
+-- param: pid : i64 - process id
+SELECT p.path, e.typ, e.path_id
+FROM DynIO AS e JOIN DynIOPath AS p ON p.id = e.path_id
 WHERE pid = :pid AND gen = (SELECT MAX(gen) FROM DynIO WHERE pid = :pid)
-  AND path <> '';
+  AND p.path <> '';
 -- <eos>
 
 -- name: fetch_io_entries_for_generation&
 -- Fetch only the I/O recorded for the rule's traced lifetime.
 -- # Parameters
--- param: pid : i32 - process id
+-- param: pid : i64 - process id
 -- param: generation : i64 - process generation
-SELECT path, typ
-FROM DynIO
-WHERE pid = :pid AND gen = :generation AND path <> '';
+SELECT p.path, e.typ, e.path_id
+FROM DynIO AS e JOIN DynIOPath AS p ON p.id = e.path_id
+WHERE pid = :pid AND gen = :generation AND p.path <> '';
 -- <eos>
 
 -- name: fetch_env_value?

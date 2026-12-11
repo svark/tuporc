@@ -7,7 +7,6 @@ pub trait LibSqlDeletes {
     fn delete_link(&self, id: i64) -> Result<usize>;
     fn delete_node_sha(&self, id: i64) -> Result<usize>;
     fn delete_messages(&self) -> Result<usize>;
-    fn clear_dynamic_io(&self) -> Result<usize>;
     fn delete_monitored_by_generation_id(&self, id: i64) -> Result<usize>;
     fn unmark_modified(&self, id: i64) -> Result<usize>;
     fn delete_nodes(&self) -> Result<usize>;
@@ -45,10 +44,6 @@ impl LibSqlDeletes for Connection {
         let sz = self.delete_node_sha_inner(id)?;
         log::debug!("Deleted {} row(s) from node_sha", sz);
         Ok(sz)
-    }
-
-    fn clear_dynamic_io(&self) -> Result<usize> {
-        self.clear_dynamic_io_inner()
     }
 
     fn delete_messages(&self) -> Result<usize> {

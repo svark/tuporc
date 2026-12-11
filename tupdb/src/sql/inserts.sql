@@ -309,13 +309,13 @@ VALUES (:message);
 -- name: insert_trace_inner!
 -- Insert a process trace into the DynIO table
 -- # Parameters
--- param: path : &str - path of the trace
+-- param: path_id : i64 - path of the trace
 -- param: pid : i64 - process id
 -- param: gen : i64 - generation id
 -- param: typ : u8 - type of the trace
 -- param: childcnt : i64 - number of children
-INSERT INTO DYNIO (path, pid, gen, typ, childcnt)
-VALUES (:path, :pid, :gen, :typ, :childcnt);
+INSERT INTO DYNIO (path_id, pid, gen, typ, childcnt)
+VALUES (:path_id, :pid, :gen, :typ, :childcnt);
 -- <eos>
 
 

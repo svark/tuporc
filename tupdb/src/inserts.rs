@@ -77,6 +77,8 @@ pub trait LibSqlInserts {
     ) -> DbResult<()>;
 
     fn insert_trace(&self, path: &str, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()>;
+    fn intern_trace_path(&self, path: &str) -> DbResult<i64>;
+    fn insert_trace_with_path_id(&self, path_id: i64, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()>;
     fn mark_absent_nodes_to_delete(&self) -> DbResult<()>;
     fn schedule_missing_outputs(&self) -> DbResult<()>;
     fn mark_rules_with_changed_io(&self) -> DbResult<()>;
@@ -394,7 +396,17 @@ impl LibSqlInserts for Connection {
     }
 
     fn insert_trace(&self, path: &str, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()> {
-        self.insert_trace_inner(path, pid, gen, typ, childcnt)?;
+        self.insert_trace_with_path_id(self.intern_trace_path(path)?, pid, gen, typ, childcnt)
+    }
+
+    fn intern_trace_path(&self, path: &str) -> DbResult<i64> {
+        self.prepare_cached("INSERT OR IGNORE INTO DynIOPath(path) VALUES (?1)")?.execute([path])?;
+        Ok(self.prepare_cached("SELECT id FROM DynIOPath WHERE path = ?1")?
+            .query_row([path], |row| row.get(0))?)
+    }
+
+    fn insert_trace_with_path_id(&self, path_id: i64, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()> {
+        self.insert_trace_inner(path_id, pid, gen, typ, childcnt)?;
         Ok(())
     }
 
