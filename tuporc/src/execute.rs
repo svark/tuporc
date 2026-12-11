@@ -1931,6 +1931,16 @@ mod execution_progress_tests {
         );
     }
 
+    fn uses_powershell() -> bool {
+        let shell = tupcompat::shell("");
+        Path::new(shell.get_program())
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| {
+                stem.eq_ignore_ascii_case("powershell") || stem.eq_ignore_ascii_case("pwsh")
+            })
+    }
+
     fn run_rule(
         command: &str,
         display: &str,
@@ -1996,10 +2006,16 @@ mod execution_progress_tests {
 
     #[test]
     fn drains_large_stdout_and_stderr_without_blocking() {
-        let command = "i=0; while [ $i -lt 4000 ]; do \
-            echo 0123456789012345678901234567890123456789; \
-            echo 0123456789012345678901234567890123456789 >&2; \
-            i=$((i + 1)); done";
+        let command = if uses_powershell() {
+            "for ($i = 0; $i -lt 4000; $i++) { \
+                [Console]::Out.WriteLine('0123456789012345678901234567890123456789'); \
+                [Console]::Error.WriteLine('0123456789012345678901234567890123456789') }"
+        } else {
+            "i=0; while [ $i -lt 4000 ]; do \
+                echo 0123456789012345678901234567890123456789; \
+                echo 0123456789012345678901234567890123456789 >&2; \
+                i=$((i + 1)); done"
+        };
         let (poisoned, progress, finished, failed) = run_rule(command, "large output", false);
         assert_eq!(finished.len(), 1);
         assert!(failed.is_empty());
@@ -2009,23 +2025,34 @@ mod execution_progress_tests {
 
     #[test]
     fn failed_rule_uses_display_text_and_only_adds_the_command_in_verbose_mode() {
+        let command = if uses_powershell() {
+            "[Console]::Error.WriteLine('diagnostic'); exit 7"
+        } else {
+            "echo diagnostic >&2; exit 7"
+        };
         for verbose in [false, true] {
-            let (poisoned, progress, finished, failed) =
-                run_rule("echo diagnostic >&2; exit 7", "compile", verbose);
+            let (poisoned, progress, finished, failed) = run_rule(command, "compile", verbose);
             assert!(finished.is_empty());
             assert_eq!(failed.len(), 1);
             assert_eq!(progress.get_main().position(), 1);
             let error = poisoned.take_errors().unwrap().to_string();
-            assert!(error.contains("compile Fail"));
-            assert!(error.contains("\ndiagnostic\n"));
-            assert!(error.contains("exited with"));
-            assert_eq!(error.contains("echo diagnostic >&2; exit 7"), verbose);
+            assert!(error.contains("compile Fail"), "{error}");
+            assert!(error.contains("\ndiagnostic\n"), "{error}");
+            assert!(
+                error.contains("exited with") && error.ends_with(": 7"),
+                "{error}"
+            );
+            assert_eq!(error.contains(command), verbose, "{error}");
         }
     }
 
     #[test]
     fn timeout_reports_a_short_command_preview_when_display_text_is_missing() {
-        let command = "while :; do :; done # a command long enough to be truncated";
+        let command = if uses_powershell() {
+            "while ($true) {} # a command long enough to be truncated"
+        } else {
+            "while :; do :; done # a command long enough to be truncated"
+        };
         let rule = Node::new_rule(1, 1, command.to_owned(), String::new(), String::new(), 1);
         let progress = TermProgress::new("test");
         progress.set_main_len(1, "Executing rules");
