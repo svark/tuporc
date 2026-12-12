@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tupdb::db::{MiscStatements, TupConnectionPool};
 use tupdb::deletes::LibSqlDeletes;
+use tupdb::inserts::LibSqlInserts;
 use tupdb::queries::LibSqlQueries;
 
 struct Fixture(PathBuf);
@@ -28,6 +29,51 @@ fn assert_success(output: Output) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn parse_output_only_names_tupfiles_with_errors() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-parse-output-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    let native = root.0.join("native");
+    let lua = root.0.join("lua");
+    fs::create_dir_all(&native).unwrap();
+    fs::create_dir(&lua).unwrap();
+    fs::write(
+        native.join("Tupfile"),
+        ": |> echo native > %o |> native.out\n",
+    )
+    .unwrap();
+    let lua_tupfile = lua.join("Tupfile.lua");
+    fs::write(&lua_tupfile, "tup:rule({}, 'echo lua > %o', {'lua.out'})\n").unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+
+    let parse = || {
+        Command::new(env!("CARGO_BIN_EXE_tuporc"))
+            .arg("parse")
+            .current_dir(&root.0)
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap()
+    };
+    let output = parse();
+    for stream in [&output.stdout, &output.stderr] {
+        let stream = String::from_utf8_lossy(stream);
+        assert!(!stream.contains("Tupfile"), "{stream}");
+        assert!(!stream.contains("Error while looking for TupRules"), "{stream}");
+    }
+    assert_success(output);
+
+    fs::write(&lua_tupfile, "error('broken Lua rule')\n").unwrap();
+    let output = parse();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Tupfile.lua"), "{stderr}");
+    assert!(stderr.contains("broken Lua rule"), "{stderr}");
 }
 
 #[test]
@@ -227,6 +273,118 @@ fn reparse_drops_an_output_removed_from_an_unchanged_command() {
 }
 
 #[test]
+fn removing_rules_and_tupfiles_cleans_up_outputs_and_groups() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-deleted-tupfile-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    let retired = root.0.join("retired");
+    fs::create_dir_all(&retired).unwrap();
+    fs::create_dir(root.0.join("survivor")).unwrap();
+    let tupfile = retired.join("Tupfile");
+    let remaining_rule = ": source.txt |> echo file > %o |> file.txt ../<second>\n";
+    fs::write(
+        &tupfile,
+        format!(": source.txt |> echo line > %o |> nested/line.txt ../<first>\n{remaining_rule}"),
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("survivor/Tupfile"),
+        ": ../retired/source.txt |> echo first > %o |> keep-first.txt ../<first>\n\
+         : ../retired/source.txt |> echo second > %o |> keep-second.txt ../<second>\n",
+    )
+    .unwrap();
+    fs::write(retired.join("source.txt"), "source").unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    // Materialize the declared outputs without requiring a privileged trace session.
+    let files = [
+        "retired/nested/line.txt",
+        "retired/file.txt",
+        "survivor/keep-first.txt",
+        "survivor/keep-second.txt",
+    ];
+    for path in files {
+        fs::write(root.0.join(path), path).unwrap();
+    }
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let ids = files.map(|path| {
+        let output = conn.fetch_node_by_path(format!("./{path}")).unwrap();
+        assert_eq!(*output.get_type(), tupdb::db::RowType::GenF, "{path}");
+        output.get_id()
+    });
+    let line_rule = conn.fetch_parent_rule(ids[0]).unwrap();
+    let file_rule = conn.fetch_parent_rule(ids[1]).unwrap();
+    let tupfile_id = conn
+        .fetch_node_by_path("./retired/Tupfile")
+        .unwrap()
+        .get_id();
+    let group_members = |keep_id| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT member.from_id FROM NormalLink AS member
+                 JOIN NormalLink AS keep ON member.to_id = keep.to_id
+                 JOIN Node AS target ON target.id = keep.to_id
+                 JOIN NodeType AS kind ON kind.type_index = target.type
+                 WHERE keep.from_id = ?1 AND kind.type = 'Group'
+                 ORDER BY member.from_id",
+            )
+            .unwrap();
+        stmt.query_map([keep_id], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let assert_removed = |index: usize, rule| {
+        assert!(conn.fetch_node_by_id_raw(rule).unwrap().is_none());
+        assert!(conn.fetch_node_by_id_raw(ids[index]).unwrap().is_none());
+        assert!(!root.0.join(files[index]).try_exists().unwrap());
+    };
+    let mut first_members = [ids[0], ids[2]];
+    let mut second_members = [ids[1], ids[3]];
+    first_members.sort_unstable();
+    second_members.sort_unstable();
+    assert_eq!(group_members(ids[2]), first_members);
+    assert_eq!(group_members(ids[3]), second_members);
+
+    let previous = fs::metadata(&tupfile).unwrap().modified().unwrap();
+    fs::write(&tupfile, remaining_rule).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&tupfile)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(previous + Duration::from_millis(250)))
+        .unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    assert_removed(0, line_rule);
+    assert_eq!(group_members(ids[2]), [ids[2]]);
+    assert_eq!(group_members(ids[3]), second_members);
+    assert_eq!(conn.fetch_parent_rule(ids[1]).unwrap(), file_rule);
+    assert!(retired.join("file.txt").is_file());
+
+    fs::remove_file(tupfile).unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    assert!(conn.fetch_node_by_id_raw(tupfile_id).unwrap().is_none());
+    assert_removed(1, file_rule);
+    assert_eq!(group_members(ids[2]), [ids[2]]);
+    assert_eq!(group_members(ids[3]), [ids[3]]);
+    for path in &files[2..] {
+        assert_eq!(fs::read_to_string(root.0.join(path)).unwrap(), *path);
+    }
+    assert_eq!(
+        fs::read_to_string(retired.join("source.txt")).unwrap(),
+        "source"
+    );
+}
+
+#[test]
 fn missing_output_schedules_producer_and_consumers_without_reparsing() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(
@@ -393,18 +551,11 @@ fn scoped_parse_keeps_sibling_tupfile_dirty_until_reparsed() {
             .unwrap();
     }
     let output = tuporc(&root.0, &["parse", "app"]);
-    let progress = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_success(output);
-    assert_eq!(
-        progress
-            .lines()
-            .filter(|line| line.starts_with("Parsing ") && line.ends_with("app/Tupfile"))
-            .count(),
-        1,
-        "{progress}"
-    );
-    assert!(!progress.contains('\x1b'), "{progress}");
-    assert!(!progress.contains("Starting.."), "{progress}");
+    assert!(!stdout.contains("Tupfile"), "{stdout}");
+    assert!(!stdout.contains('\x1b'), "{stdout}");
+    assert!(!stdout.contains("Starting.."), "{stdout}");
 
     let lib_tupfile = conn.fetch_node_by_path("./lib/Tupfile").unwrap();
     let link_generation_range = |tup_id| {
@@ -666,4 +817,55 @@ fn dollar_references_preserve_whitespace_in_variable_names() {
         rule.get_name(),
         "echo plain=[mdi/include] trailing=[] bracket=[] leading=[] function=[a b] input.c > output.o"
     );
+}
+
+#[test]
+fn reparse_of_link_include_preserves_successful_compile_rule() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-link-reparse-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    fs::write(root.0.join("source.c"), "source").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        ": source.c |> echo compile > %o |> object.o\ninclude link.tup\n",
+    ).unwrap();
+    let link = root.0.join("link.tup");
+    fs::write(&link, ": object.o |> echo old-link > %o |> program.exe\n").unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    fs::write(root.0.join("object.o"), "compiled").unwrap();
+    fs::write(root.0.join("program.exe"), "linked").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let output = conn.fetch_node_by_path("./object.o").unwrap();
+    let compile_rule = conn.fetch_parent_rule(output.get_id()).unwrap();
+    conn.mark_rule_succeeded(compile_rule).unwrap();
+    drop(conn);
+
+    fs::write(&link, ": object.o |> echo new-link > %o |> program.exe\n").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let conn = pool.get().unwrap();
+    let dirty: i64 = conn.query_row(
+        "SELECT count(*) FROM ModifyList WHERE id = ?1",
+        [compile_rule],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(dirty, 0, "unchanged compile rule was scheduled again");
+    let link_output = conn.fetch_node_by_path("./program.exe").unwrap();
+    let link_rule = conn.fetch_parent_rule(link_output.get_id()).unwrap();
+    let link_dirty: i64 = conn.query_row(
+        "SELECT count(*) FROM ModifyList WHERE id = ?1",
+        [link_rule],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(link_dirty, 1, "changed link rule was not scheduled");
 }

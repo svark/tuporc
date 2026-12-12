@@ -55,17 +55,14 @@ where id = :id
   and change = [:ModifyListChangeType:];
 -- <eos>
 
--- name: delete_from_normal_link!
--- Delete a link from the database if the from_id or the to_id is in ChangeList (change=1)
+-- name: delete_links_for_deleted_nodes_inner!
+-- Remove links involving deleted nodes and links owned by deleted Tupfiles.
 -- # Parameters
 DELETE
 FROM NormalLink
-WHERE EXISTS (
-    SELECT 1
-    FROM ChangeList CL
-    WHERE CL.change = [:DeleteListChangeType:]
-      AND (CL.id = NormalLink.from_id OR CL.id = NormalLink.to_id)
-);
+WHERE from_id IN (SELECT id FROM DeleteList)
+   OR to_id IN (SELECT id FROM DeleteList)
+   OR srcid IN (SELECT id FROM DeleteList WHERE type = (SELECT type_index FROM NodeType WHERE type = 'TupF'));
 -- <eos>
 
 -- name: delete_from_delete_list_inner!
@@ -108,16 +105,19 @@ WHERE srcid = :tup_id AND last_seen_parse <> :generation;
 -- Mark outputs no longer declared by rules from the reparsed Tupfile.
 -- # Parameters
 -- param: tup_id : i64 - id of the reparsed Tupfile
+-- param: generation : i64 - parse generation for the Tupfile
 INSERT OR REPLACE INTO ChangeList (id, type, change)
-SELECT output.id, output.type, [:DeleteListChangeType:]
-FROM Node AS rule
-JOIN Node AS output ON output.srcid = rule.id
-WHERE rule.srcid = :tup_id
-  AND rule.type = (SELECT type_index FROM NodeType WHERE type = 'Rule')
+SELECT DISTINCT output.id, output.type, [:DeleteListChangeType:]
+FROM NormalLink AS obsolete
+JOIN Node AS output ON output.id = obsolete.to_id
+WHERE obsolete.srcid = :tup_id
+  AND obsolete.last_seen_parse <> :generation
+  AND obsolete.to_type = output.type
   AND output.type = (SELECT type_index FROM NodeType WHERE type = 'GenF')
   AND NOT EXISTS (
       SELECT 1 FROM NormalLink AS link
-      WHERE link.from_id = rule.id AND link.to_id = output.id
+      WHERE link.to_id = output.id AND link.to_type = output.type
+        AND (link.srcid IS NOT :tup_id OR link.last_seen_parse = :generation)
   );
 -- <eos>
 
@@ -165,7 +165,7 @@ into ChangeList(id, type, change)
 SELECT n.id, n.type, [:DeleteListChangeType:]
 from Node n
          JOIN ChangeList dl on dl.change = [:DeleteListChangeType:] AND n.srcid = dl.id
-where n.type = (SELECT type_index from NodeType where type = 'Rule')
+where n.type IN (SELECT type_index from NodeType where type IN ('Rule', 'Task'))
   and dl.type = (SELECT type_index from NodeType where type = 'TupF');
 -- <eos>
 
@@ -174,11 +174,36 @@ where n.type = (SELECT type_index from NodeType where type = 'Rule')
 INSERT or
 REPLACE
 into ChangeList(id, type, change)
-SELECT n.id, n.type, [:DeleteListChangeType:]
-from Node n
-         JOIN ChangeList dl on dl.change = [:DeleteListChangeType:] AND dl.id = n.srcid
-where n.type = (SELECT type_index from NodeTYpe where type = 'GenF')
-  and dl.type = (SELECT type_index from NodeType where type = 'Rule');
+SELECT DISTINCT output.id, output.type, [:DeleteListChangeType:]
+FROM DeleteList AS deleted
+JOIN NormalLink AS old ON old.from_id = deleted.id
+JOIN Node AS output ON output.id = old.to_id
+WHERE deleted.type = (SELECT type_index FROM NodeType WHERE type = 'Rule')
+  AND old.to_type = output.type
+  AND output.type = (SELECT type_index FROM NodeType WHERE type = 'GenF')
+  AND NOT EXISTS (
+      SELECT 1 FROM NormalLink AS link
+      WHERE link.to_id = output.id AND link.to_type = output.type
+        AND link.from_id NOT IN (SELECT id FROM DeleteList)
+  );
+
+-- <eos>
+
+-- name: for_each_deleted_generated_file_inner&
+-- Resolve paths through raw directory rows, including directories marked for deletion.
+-- # Parameters
+WITH RECURSIVE paths(dir, path) AS (
+    SELECT n.dir, n.name
+    FROM DeleteList AS deleted
+    JOIN Node AS n ON n.id = deleted.id
+    WHERE n.type = (SELECT type_index FROM NodeType WHERE type = 'GenF')
+    UNION ALL
+    SELECT parent.dir, parent.name || '/' || paths.path
+    FROM paths
+    JOIN Node AS parent ON parent.id = paths.dir
+    WHERE parent.id <> 1
+)
+SELECT path FROM paths WHERE dir = 1;
 
 -- <eos>
 
@@ -218,9 +243,9 @@ SELECT Node.id, Node.type, [:DeleteListChangeType:]
 FROM Node
 WHERE type = (SELECT type_index FROM NodeType WHERE type = 'Group')
   AND NOT EXISTS (SELECT 1
-                  FROM LiveNormalLink
-                  WHERE Node.id = LiveNormalLink.to_id
-                     or Node.id = LiveNormalLink.from_id);
+                  FROM NormalLink
+                  WHERE Node.id = NormalLink.to_id
+                     or Node.id = NormalLink.from_id);
 -- <eos>
 
 -- name: delete_glob_with_no_ref_count_inner!

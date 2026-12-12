@@ -908,6 +908,13 @@ pub(crate) fn make_node(row: &Row) -> rusqlite::Result<Node> {
         .unwrap_or_else(|_| panic!("Invalid row type {} for node {}", rtype, name));
     Ok(Node::new(id, dirid, mtime, name, rtype))
 }
+pub(crate) fn make_full_node(row: &Row) -> rusqlite::Result<Node> {
+    let mut node = make_node(row)?;
+    node.display_str = row.get::<_, Option<String>>(5)?.unwrap_or_default();
+    node.flags = row.get::<_, Option<String>>(6)?.unwrap_or_default();
+    node.srcid = row.get::<_, Option<i64>>(7)?.unwrap_or(-1);
+    Ok(node)
+}
 pub(crate) fn make_task_node(row: &Row) -> rusqlite::Result<Node> {
     let id: i64 = row.get(0)?;
     let dirid: i64 = row.get(1)?;

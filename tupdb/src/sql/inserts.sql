@@ -92,7 +92,8 @@ WITH RECURSIVE affected(id, type) AS (
     SELECT link.to_id, link.to_type
     FROM NormalLink link
     JOIN ModifyList input ON input.id = link.from_id
-    WHERE link.is_sticky = 0
+    WHERE input.type <> (SELECT type_index FROM NodeType WHERE type = 'TupF')
+      AND link.is_sticky = 0
       AND link.to_type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task'))
       AND NOT EXISTS (SELECT 1 FROM DeleteList WHERE id = link.to_id)
     UNION

@@ -4,7 +4,6 @@ use crate::TermProgress;
 use bimap::BiMap;
 use crossbeam::channel::{Receiver, Sender};
 use eyre::{bail, eyre, Context, OptionExt, Report, Result};
-use indicatif::ProgressBar;
 use log::debug;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -529,17 +528,10 @@ impl CrossRefMaps {
         self.task_id.insert(t.into(), (db_id, par_db_id));
     }
 }
-/// Progress context for updating the terminal
-struct ProgressContext {
-    pb_ref: ProgressBar,
-    term_progress: TermProgress,
-}
-
 /// Context for resolving statements and collecting db insertions
 struct ResolveContext {
     parser: TupParser<DbPathSearcher>,
     receiver: Receiver<StatementsToResolve>,
-    progress: ProgressContext,
     poisoned: Arc<AtomicBool>,
     insert_sender: Sender<TupBuildGraphSnapshot>,
     send_error_reported: Arc<AtomicBool>,
@@ -549,7 +541,6 @@ impl ResolveContext {
     fn new(
         parser: TupParser<DbPathSearcher>,
         receiver: Receiver<StatementsToResolve>,
-        progress: ProgressContext,
         poisoned: Arc<AtomicBool>,
         insert_sender: Sender<TupBuildGraphSnapshot>,
         send_error_reported: Arc<AtomicBool>,
@@ -557,7 +548,6 @@ impl ResolveContext {
         Self {
             parser,
             receiver,
-            progress,
             poisoned,
             insert_sender,
             send_error_reported,
@@ -581,15 +571,10 @@ impl ResolveContext {
         &self.send_error_reported
     }
 
-    fn progress(&self, tup_desc: &TupPathDescriptor) -> Result<()> {
-        self.progress
-            .pb_ref
-            .set_message(format!("Resolving {}", tup_desc));
+    fn check_cancel(&self, tup_desc: &TupPathDescriptor) -> Result<()> {
         if is_cancelled() || self.poisoned.load(Ordering::SeqCst) {
-            log::warn!("cancelled while resolving tupfile {}", tup_desc);
             return Err(eyre!("cancelled while resolving tupfile {}", tup_desc));
         }
-        self.progress.term_progress.update_pb(&self.progress.pb_ref);
         Ok(())
     }
 }
@@ -610,7 +595,7 @@ fn receive_resolved_statements(
 
     while let Ok(to_resolve) = ctx.recv() {
         let tup_desc = to_resolve.get_cur_file_desc().clone();
-        log::info!("resolving statements for tupfile {:?}", tup_desc);
+        debug!("resolving statements for tupfile {:?}", tup_desc);
         let parsed = match parser
             .process_raw_statements(to_resolve)
             .wrap_err_with(|| format!("While processing statements for tupfile {tup_desc}"))
@@ -622,7 +607,7 @@ fn receive_resolved_statements(
             }
             Err(error) => return Err(error),
         };
-        ctx.progress(&tup_desc)?;
+        ctx.check_cancel(&tup_desc)?;
         collect_db_insertions(
             &conn_ref,
             parsed,
@@ -850,10 +835,14 @@ impl PathSearcher for DbPathSearcher {
         let tuprs = ["TupRules.tup", "TupRules.lua"];
         let mut add_rules = |dirid| {
             for tupr in tuprs {
-                if let Ok((dirid_, name)) = conn
-                    .fetch_closest_parent(tupr, dirid)
-                    .inspect_err(|error| crate::build_log::stderr(format_args!("Error while looking for TupRules: {error}")))
-                {
+                let result = conn.fetch_closest_parent(tupr, dirid).inspect_err(|error| {
+                    if !error.is_query_returned_no_rows() {
+                        crate::build_log::stderr(format_args!(
+                            "Error while looking for TupRules: {error}"
+                        ));
+                    }
+                });
+                if let Ok((dirid_, name)) = result {
                     debug!("tup rules node  : {} dir:{}", name, dirid_);
                     let node_dir = conn.fetch_dirpath(dirid_)
                         .unwrap_or_else(|e|
@@ -905,7 +894,7 @@ pub(crate) fn parse_tupfiles_in_db_for_dump<P: AsRef<Path>>(
             .iter()
             .filter(|x| !x.get_name().ends_with(".lua"))
             .count();
-        let pb = term_progress.make_child_len_progress_bar("_", cnt as u64);
+        term_progress.set_main_len(cnt as u64, "Parsing Tupfiles");
         let mut states_after_parse = Vec::new();
         {
             for tupfile in tupfiles
@@ -913,7 +902,6 @@ pub(crate) fn parse_tupfiles_in_db_for_dump<P: AsRef<Path>>(
                 .filter(|x| !x.get_name().ends_with(".lua"))
                 .cloned()
             {
-                pb.set_message(format!("Parsing :{}", tupfile.get_name()));
                 let res = parser.parse_tupfile_immediate(tupfile.get_name(), None);
                 let statements_to_resolve = match res {
                     Ok(s) => s,
@@ -924,19 +912,18 @@ pub(crate) fn parse_tupfiles_in_db_for_dump<P: AsRef<Path>>(
                             e.to_string()
                         );
 
-                        term_progress
-                            .abandon(&pb, format!("Error parsing tupfile {}", tupfile.get_name()));
-                        return Err(Report::from(e));
+                        return Err(Report::from(e)
+                            .wrap_err(format!("Error parsing Tupfile {}", tupfile.get_name())));
                     }
                 };
                 if let Some(val) = statements_to_resolve.fetch_var(var) {
                     states_after_parse
                         .push((statements_to_resolve.get_cur_file_desc().clone(), val));
                 }
-                pb.set_message(format!("Done parsing {}", tupfile.get_name()));
-                term_progress.progress(&pb);
+                term_progress.update_main();
             }
         }
+        term_progress.finish_main("Done parsing Tupfiles");
         Ok(states_after_parse)
     }
 }
@@ -957,15 +944,16 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
             .context("Mark rules with changed I/O")?;
         tx.keep_only_rules_tasks_and_tupfs()
             .context("Prune modify list")?;
+        if tupfiles.is_empty() {
+            let outputs = clean_deleted_nodes(&tx)?;
+            remove_generated_files(root.as_ref(), &outputs)?;
+        }
         tx.commit()?;
     }
     if tupfiles.is_empty() {
         log::warn!("No Tupfiles to parse");
         return Ok(());
     }
-    // Parser diagnostics can be written while multiple files are in flight.
-    let term_progress = TermProgress::plain();
-
     {
         let mut conn = connection.get()?;
         let tx = conn.transaction()?;
@@ -978,9 +966,14 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
         tupdb::db::create_temptables(&conn)?; // for PresentList, TupfileEntries
     }
     let db = DbPathSearcher::new(connection.clone(), root.as_ref());
+    let term_progress = TermProgress::new("Parsing Tupfiles");
+    term_progress.set_main_len(tupfiles.len() as u64, "Parsing Tupfiles");
     let result = TupParser::try_new_from(root.as_ref(), db)
         .map_err(Report::from)
-        .and_then(|parser| parse_and_add_rules_to_db(parser, &tupfiles, term_progress, keep_going));
+        .and_then(|parser| {
+            parse_and_add_rules_to_db(parser, &tupfiles, &term_progress, keep_going)
+        });
+    term_progress.finish_main("Done parsing Tupfiles");
     if result.is_err() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1276,12 +1269,11 @@ pub fn gather_tupfiles(mut conn: TupConnection) -> Result<Vec<Node>> {
 fn parse_and_add_rules_to_db(
     mut parser: TupParser<DbPathSearcher>,
     tupfiles: &[Node],
-    term_progress: TermProgress,
+    term_progress: &TermProgress,
     keep_going: bool,
 ) -> Result<()> {
     let cancel_flag = cancel_flag();
     cancel_flag.store(false, Ordering::SeqCst);
-    //let term_progress = term_progress.set_main_with_ticker("Parsing Tupfiles");
     //let mut del_stmt = conn.delete_tup_rule_links_prepare()?;
     let (sender, receiver) = crossbeam::channel::unbounded();
     let mut crossref = CrossRefMaps::default();
@@ -1319,7 +1311,7 @@ fn parse_and_add_rules_to_db(
                 scope,
                 &mut parser,
                 tupfiles,
-                &term_progress,
+                term_progress,
                 sender,
                 receiver,
                 &mut crossref,
@@ -1339,15 +1331,29 @@ fn parse_and_add_rules_to_db(
             .unwrap_or("unknown panic");
         Err(eyre!("Tupfile parser panicked: {message}"))
     });
-    result.inspect_err(|_| term_progress.abandon_main("Error during parsing"))?;
+    let parsed_tupfiles = result?;
     check_cancel()?;
     let parse_error = take_errors(&errors, keep_going);
     if !keep_going {
         if let Some(error) = parse_error {
-            term_progress.abandon_main("Error during parsing");
             return Err(error);
         }
     }
+    for &tupfile_id in &parsed_tupfiles {
+        tx.mark_unlinked_outputs(tupfile_id, generation)
+            .context("Mark undeclared outputs for deletion")?;
+        tx.delete_stale_links(tupfile_id, generation)
+            .context("Delete obsolete links for Tupfile")?;
+        tx.mark_retired_rules(tupfile_id)
+            .context("Mark retired rules and tasks for deletion")?;
+    }
+    tx.prune_modifylist_of_non_rules()?;
+    let outputs = clean_deleted_nodes(&tx)?;
+    for tupfile_id in parsed_tupfiles {
+        validate_output_producers(&tx, tupfile_id, generation)?;
+    }
+    tx.mark_rules_with_changed_io()
+        .context("Mark consumers in the updated build graph")?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1358,12 +1364,60 @@ fn parse_and_add_rules_to_db(
         "success"
     };
     tx.set_run_status("parse", status, now)?;
+    // Keep the database entries available for retry if removing an output fails.
+    remove_generated_files(&parser.get_searcher().root, &outputs)?;
     tx.commit()?;
     if let Some(error) = parse_error {
-        term_progress.abandon_main("Error during parsing");
         return Err(error);
     }
-    term_progress.finish_main("Done");
+    Ok(())
+}
+
+fn clean_deleted_nodes(tx: &TupTransaction) -> Result<Vec<PathBuf>> {
+    tx.mark_orphans_to_delete()
+        .context("Mark orphaned rules and outputs for deletion")?;
+    let outputs = tx.deleted_generated_files()?;
+    tx.delete_links_for_deleted_nodes()?;
+    tx.delete_orphaned_globs()
+        .context("Mark unreferenced globs for deletion")?;
+    tx.delete_orphaned_groups()
+        .context("Mark unreferenced groups for deletion")?;
+    tx.delete_nodes()?;
+    tx.prune_delete_list()?;
+    Ok(outputs)
+}
+
+fn remove_generated_files(root: &Path, outputs: &[PathBuf]) -> Result<()> {
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let root = root.canonicalize().context("Resolve workspace root")?;
+    for output in outputs {
+        let path = root.join(output);
+        let parent = path
+            .parent()
+            .ok_or_else(|| eyre!("Invalid output path {path:?}"))?;
+        let parent = match parent.canonicalize() {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("Resolve parent of {path:?}"));
+            }
+        };
+        if !parent.starts_with(&root) {
+            bail!("Cannot remove generated output outside the workspace: {path:?}");
+        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| eyre!("Invalid output path {path:?}"))?;
+        match fs::remove_file(parent.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("Remove generated output {path:?}"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1504,7 +1558,7 @@ fn parse_in_scope<'scope, 'b>(
     generation: i64,
     pool_threads: usize,
     first_err: &Arc<Mutex<Vec<Report>>>,
-) -> Result<(), Report>
+) -> Result<HashSet<i64>, Report>
 where
     'b: 'scope,
 {
@@ -1512,30 +1566,10 @@ where
 
     let poisoned = Arc::new(AtomicBool::new(false));
     let send_error_reported = Arc::new(AtomicBool::new(false));
-    let total_tupfiles = tupfiles
-        .iter()
-        .filter(|x| !x.get_name().ends_with(".lua"))
-        .count();
     let num_lua = tupfiles
         .iter()
         .filter(|x| x.get_name().ends_with(".lua"))
         .count();
-    let parse_pb = term_progress.make_child_len_progress_bar(
-        "Parsing tupfiles-1",
-        std::cmp::max(1, total_tupfiles) as u64,
-    );
-    let resolve_pb = term_progress.make_child_len_progress_bar(
-        "Resolving statements",
-        std::cmp::max(1, total_tupfiles) as u64,
-    );
-    let lua_pb = if num_lua == 0 {
-        None
-    } else {
-        Some(term_progress.make_child_len_progress_bar("Parsing lua build files", num_lua as u64))
-    };
-    let lua_pb_main = lua_pb.clone();
-    let pb_insert = term_progress.make_child_len_progress_bar("Inserting nodes", 1);
-
     tupfiles
         .iter()
         .filter(|x| !x.get_name().ends_with(".lua"))
@@ -1543,21 +1577,16 @@ where
         .for_each(|tupfile| {
             let parser_clone = parser.clone();
             let sender = sender.clone();
-            let pb = parse_pb.clone();
             let poisoned = poisoned.clone();
             let first_err = first_err.clone();
             let term_progress = term_progress.clone();
             s.spawn(move |_| {
-                if let Err(e) = parse_one_tupfile(
-                    tupfile,
-                    &term_progress,
-                    parser_clone,
-                    sender,
-                    &pb,
-                    poisoned.clone(),
-                    keep_going,
-                ) {
-                    term_progress.abandon(&pb, "Error parsing!".to_string());
+                if poisoned.load(Ordering::SeqCst) {
+                    return;
+                }
+                let result = parse_one_tupfile(&tupfile, parser_clone, sender);
+                term_progress.update_main();
+                if let Err(e) = result {
                     record_error(&first_err, e, keep_going, &poisoned);
                 }
             });
@@ -1568,30 +1597,15 @@ where
     {
         let poisoned = poisoned.clone();
         let first_err = first_err.clone();
-        let non_lua_count = tupfiles
-            .iter()
-            .filter(|x| !x.get_name().ends_with(".lua"))
-            .count();
-        let num_receivers = std::cmp::max(
-            1,
-            std::cmp::min(
-                pool_threads,
-                std::cmp::max(1, non_lua_count),
-            ),
-        );
+        let non_lua_count = tupfiles.len() - num_lua;
+        let num_receivers = pool_threads.min(non_lua_count).max(1);
 
         for _worker_idx in 0..num_receivers {
-            let pb_ref = resolve_pb.clone();
             let poisoned = poisoned.clone();
             let first_err = first_err.clone();
-            let term_progress = term_progress.clone();
             let ctx = ResolveContext::new(
                 parser.clone(),
                 receiver.clone(),
-                ProgressContext {
-                    pb_ref: resolve_pb.clone(),
-                    term_progress: term_progress.clone(),
-                },
                 poisoned.clone(),
                 insert_sender.clone(),
                 send_error_reported.clone(),
@@ -1602,14 +1616,12 @@ where
                         .context("Resolving statements in tupfiles")
                 };
                 if let Err(e) = result {
-                    term_progress.abandon(&pb_ref, format!("Error resolving statements! {e}"));
                     record_error(&first_err, e, keep_going, &poisoned);
                 }
             });
         }
 
         if num_lua != 0 {
-            let lua_pb_worker = lua_pb.clone();
             let mut parser_c = parser.clone();
             let insert_sender = insert_sender.clone();
             let rwbufs = parser_c.read_write_buffers().clone();
@@ -1619,7 +1631,6 @@ where
             let send_error_reported = send_error_reported.clone();
             s.spawn(move |_| {
                 let res = (|| -> Result<()> {
-                    let pb_ref = lua_pb_worker.clone().unwrap();
                     let conn = parser_c.get_searcher().conn.get()?;
                     for tupfile_lua in tupfiles
                         .iter()
@@ -1632,11 +1643,11 @@ where
                             break;
                         }
                         let path = tupfile_lua.get_name();
-                        term_progress.println(format!("Parsing {path}"));
-                        let parsed = match parser_c
+                        let result = parser_c
                             .parse(path)
-                            .wrap_err_with(|| format!("Parsing Lua {path}"))
-                        {
+                            .wrap_err_with(|| format!("Parsing Lua {path}"));
+                        term_progress.update_main();
+                        let parsed = match result {
                             Ok(parsed) => parsed,
                             Err(error) if keep_going => {
                                 record_error(&first_err, error, true, &poisoned);
@@ -1653,17 +1664,11 @@ where
                             &poisoned,
                             &send_error_reported,
                         )?;
-                        pb_ref.inc(1);
                     }
                     drop(insert_sender);
-                    pb_ref.finish_and_clear();
                     Ok(())
                 })();
                 if let Err(e) = res {
-                    term_progress.abandon(
-                        &lua_pb_worker.unwrap(),
-                        format!("Error parsing lua build files: {}", e),
-                    );
                     record_error(&first_err, e, keep_going, &poisoned);
                 }
             });
@@ -1703,10 +1708,8 @@ where
                     let tup_id = tup_link_info.get_tup_id().clone();
                     insert_nodes_wrapper(
                         tx,
-                        &term_progress,
                         crossref,
                         &rwbufs,
-                        &pb_insert,
                         &tup_id,
                         tup_link_info.get_envs_to_insert(),
                         &tup_link_info.get_nodes_to_insert(),
@@ -1719,144 +1722,60 @@ where
                     insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
                         .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;
                     parsed_tupfiles.insert(dbid);
-                    term_progress.update_pb(&pb_insert);
                 } // end recv of insert_receiver
             } // end select
         }
         check_cancel()?;
         if loop_aborted || poisoned.load(Ordering::SeqCst) {
-            term_progress.abandon(&pb_insert, "Insertion aborted");
             return if keep_going {
                 Err(eyre!("Insertion aborted"))
             } else {
-                Ok(())
+                Ok(HashSet::new())
             };
         }
-        for &tupfile_id in &parsed_tupfiles {
-            tx.delete_stale_links(tupfile_id, generation)
-                .context("Delete obsolete links for tupfile")?;
-            tx.mark_unlinked_outputs(tupfile_id)
-                .context("Mark undeclared outputs for deletion")?;
-            tx.mark_retired_rules(tupfile_id)
-                .context("Mark retired rules and tasks for deletion")?;
-        }
-        tx.mark_orphans_to_delete()
-            .context("Mark outputs left without producers")?; // cascade deletion of orphaned nodes
-        tx.delete_orphaned_globs()
-            .context("Delete rules to delete list")?;
-        tx.delete_orphaned_groups()
-            .context("Delete groups with no ref count")?;
-        tx.prune_modifylist_of_non_rules()?;
-        log::info!("Marked orphaned entries to delete");
-        tx.delete_nodes()?; // delete all marked nodes
-        tx.prune_delete_list()?; // clean up delete list after deletions
-        // Check the finished graph after obsolete producers have been removed.
-        for tupfile_id in parsed_tupfiles {
-            validate_output_producers(tx, tupfile_id, generation)?;
-        }
-        tx.mark_rules_with_changed_io()
-            .context("Mark consumers in the updated build graph")?;
-        log::info!("Deleted marked nodes");
-        pb_insert.finish_and_clear();
+        Ok(parsed_tupfiles)
     }
-
-    parse_pb.finish_and_clear();
-    resolve_pb.finish_and_clear();
-    if let Some(pb) = lua_pb_main {
-        pb.finish_and_clear();
-    }
-    let pb = term_progress.get_main();
-    term_progress.finish(&pb, "Done parsing tupfiles");
-    term_progress.clear();
-    log::info!("Finished parse phase");
-    log::info!("Finished resolving statements from parsed tupfiles");
-    Ok(())
 }
 
 fn insert_nodes_wrapper(
     tx: &mut TupTransaction,
-    term_progress: &TermProgress,
-    mut crossref: &mut CrossRefMaps,
+    crossref: &mut CrossRefMaps,
     rwbufs: &ReadWriteBufferObjects,
-    pb_insert: &ProgressBar,
     tup_id: &TupPathDescriptor,
     envs_to_insert: &HashSet<EnvDescriptor>,
     nodes: &Vec<NodeToInsert>,
 ) -> Result<(), Report> {
-    //let mut tx = c.transaction()?;
-    let insert_label = format!(
-        "Inserting nodes for {}",
-        rwbufs.get_tup_path(tup_id).as_path().display()
-    );
-    log::info!("{}", insert_label);
-    // If a Tupfile produced no rules, mark it resolved (unmark modified) but warn.
     if nodes.is_empty() {
-        log::info!(
-            "Tupfile {} produced no rules; marking as resolved",
-            insert_label
-        );
         return Ok(());
     }
-    insert_nodes(
-        tx,
-        &rwbufs,
-        &mut crossref,
-        term_progress,
-        &pb_insert,
-        insert_label.as_str(),
-        &nodes,
-        &envs_to_insert,
-    )?;
-    Ok(())
+    insert_nodes(tx, rwbufs, crossref, nodes, envs_to_insert).wrap_err_with(|| {
+        format!(
+            "Inserting nodes for {}",
+            rwbufs.get_tup_path(tup_id).as_path().display()
+        )
+    })
 }
 
 // parse a single tupfile
 fn parse_one_tupfile(
-    tupfile: Node,
-    term_progress: &TermProgress,
+    tupfile: &Node,
     mut parser_clone: TupParser<DbPathSearcher>,
     sender: Sender<StatementsToResolve>,
-    pb: &ProgressBar,
-    poisoned: Arc<AtomicBool>,
-    keep_going: bool, // keep going on error
 ) -> Result<()> {
     let tupfile_name = tupfile.get_name();
-    if poisoned.load(Ordering::SeqCst) {
-        drop(sender);
-        term_progress.abandon(&pb, format!("Aborted parsing #{tupfile_name}#"));
-        return Ok(());
-    }
-    term_progress.println(format!("Parsing {tupfile_name}"));
-    match parser_clone
-        .parse_tupfile(tupfile.get_name(), sender.clone())
+    parser_clone
+        .parse_tupfile(tupfile_name, sender)
+        .map(|_| ())
         .map_err(|error| {
             let rwbuf = parser_clone.read_write_buffers();
             let display_str = rwbuf.display_str(&error);
             eyre!(
                 "Failed to parse tupfile {}: {}\nCaused by: {}",
-                tupfile.get_name(),
+                tupfile_name,
                 display_str,
                 error
             )
-        }) {
-        Ok(_) => {
-            term_progress.update_pb(&pb);
-        }
-        Err(e) if keep_going => {
-            log::error!("{}", e);
-            pb.set_message(format!("Error parsing {}", tupfile.get_name()));
-            term_progress.update_pb(&pb);
-            return Err(e);
-        }
-        Err(e) => {
-            log::error!("{}", e);
-            drop(sender);
-            term_progress.abandon(&pb, format!("Error parsing {tupfile_name}"));
-            return Err(e);
-        }
-    }
-    drop(sender);
-    Ok(())
+        })
 }
 
 /// find node by path
@@ -2370,22 +2289,9 @@ fn insert_nodes(
     tx: &mut TupTransaction,
     read_write_buf: &ReadWriteBufferObjects,
     crossref: &mut CrossRefMaps,
-    term_progress: &TermProgress,
-    pb: &ProgressBar,
-    insert_label: &str,
     nodes: &[NodeToInsert],
     envs_to_insert: &HashSet<EnvDescriptor>,
-    //check_cancel: F,
 ) -> Result<()> {
-    let total_steps = nodes.len() + envs_to_insert.len();
-    let il = insert_label.to_string();
-    {
-        let len = std::cmp::max(1, total_steps as u64);
-        pb.set_length(len);
-        pb.set_position(0);
-        pb.set_message(Cow::Owned(il));
-    }
-
     let parent_descriptors = nodes
         .iter()
         .map(|n| (n.get_parent_id(read_write_buf), n.get_type()));
@@ -2413,9 +2319,6 @@ fn insert_nodes(
         // for an output node ensure that srcid is unique and does not conflict with existing rules
         insert_node(tx, &read_write_buf, crossref, node_to_insert)
             .wrap_err(format!("Inserting node :{:?}", node_to_insert))?;
-        {
-            term_progress.update_pb(&pb);
-        }
     }
 
     for env_var in envs_to_insert.iter() {
@@ -2434,17 +2337,8 @@ fn insert_nodes(
                 log::warn!("Error while inserting env var: {:?}", e);
             }
         }
-        term_progress.update_pb(pb);
     }
-    check_cancel()?;
-
-    pb.set_message(format!("✔ Done {}", insert_label));
-
-    if total_steps > 0 {
-        pb.set_position(total_steps as u64);
-    }
-
-    Ok(())
+    check_cancel()
 }
 
 fn collect_nodes_to_insert(

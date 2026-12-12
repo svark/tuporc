@@ -1,5 +1,6 @@
 use crate::db::{
-    db_path_str, make_node, make_rule_node, make_task_node, make_tup_node, IOClass, Node, RowType,
+    db_path_str, make_full_node, make_node, make_rule_node, make_task_node, make_tup_node, IOClass,
+    Node, RowType,
 };
 use crate::error::{AnyError, DbResult, SqlResult};
 use rusqlite::ffi;
@@ -182,7 +183,7 @@ impl LibSqlQueries for rusqlite::Connection {
 
     fn fetch_node_by_dir_and_name_raw(&self, dir: i64, name: &str) -> DbResult<Node> {
         debug_assert!(dir >= 0, "directory id missing");
-        self.fetch_node_by_dir_and_name_raw_inner(dir, name, |row| Ok(make_node(row)?))
+        self.fetch_node_by_dir_and_name_raw_inner(dir, name, |row| Ok(make_full_node(row)?))
             .map_err(Into::into)
     }
 

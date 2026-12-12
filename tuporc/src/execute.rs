@@ -6,7 +6,7 @@ use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::thread::yield_now;
 use std::time::{Duration, Instant};
@@ -45,6 +45,7 @@ struct PoisonedState {
     keep_going: bool,
     poisoned: Arc<AtomicBool>,
     errors: Arc<Mutex<Vec<Report>>>,
+    diagnostics: Arc<Mutex<Vec<String>>>,
 }
 
 impl PoisonedState {
@@ -53,6 +54,7 @@ impl PoisonedState {
             keep_going,
             poisoned: Arc::new(AtomicBool::new(false)),
             errors: Arc::new(Mutex::new(Vec::new())),
+            diagnostics: Arc::new(Mutex::new(Vec::new())),
         }
     }
     fn record_error(&self, err: Report) {
@@ -62,15 +64,38 @@ impl PoisonedState {
             self.poisoned.store(true, Ordering::SeqCst);
         }
     }
-    fn record_rule_failure(
-        &self,
-        progress: &TermProgress,
-        headline: &str,
-        details: &str,
-        has_stderr: bool,
-    ) {
-        self.record_error(eyre!("{headline} Fail{}", console::strip_ansi_codes(details)));
-        progress.println_rule(headline, Some(false), details, has_stderr);
+    fn record_rule_failure(&self, progress: &TermProgress, headline: &str, details: &str) {
+        self.record_error(eyre!(
+            "{headline} Fail{}",
+            console::strip_ansi_codes(details)
+        ));
+        progress.println_rule(headline, true, details);
+    }
+
+    fn record_diagnostics(&self, progress: &TermProgress, rule: &str, text: &str, failed: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let text = color_rule_diagnostics(text, progress.rule_style(), failed);
+        progress.eprintln(&format!("{rule} diagnostics:\n{text}"));
+        self.diagnostics.lock().push(format!("{rule}:\n{text}"));
+    }
+
+    fn finish_execution(&self, progress: &TermProgress) -> Result<()> {
+        let error = self.take_errors().or_else(|| {
+            self.should_stop()
+                .then(|| eyre!("Build stopped before all rules could be executed"))
+        });
+        let diagnostics = std::mem::take(&mut *self.diagnostics.lock());
+        if diagnostics.is_empty() {
+            return error.map_or(Ok(()), Err);
+        }
+        let summary = format!("Rule diagnostics:\n\n{}", diagnostics.join("\n\n"));
+        if let Some(error) = error {
+            return Err(eyre!("{error}\n\n{summary}"));
+        }
+        progress.eprintln(&summary);
+        Ok(())
     }
 
     fn take_errors(&self) -> Option<Report> {
@@ -695,7 +720,6 @@ struct RunningChild {
     child: Child,
     display: String,
     command_output: String,
-    is_link: bool,
     directory: PathBuf,
     required_outputs: Vec<String>,
     started: Instant,
@@ -797,7 +821,6 @@ fn execute_rule(
         child: ch,
         display: rule_label(rule_node).into_owned(),
         command_output: rule_command_output(rule_node, verbose),
-        is_link: !verbose && is_link_command(command_line),
         directory: dirpath.to_owned(),
         required_outputs,
         started: Instant::now(),
@@ -872,7 +895,7 @@ fn exec_nodes_to_run(
     let poisoned = PoisonedState::new(keep_going);
     let num_threads = std::cmp::min(connection_pool.max_size() as usize,
                                     std::cmp::min(num_threads, valid_rules.len()));
-    term_progress.set_main_len(valid_rules.len() as u64, "Executing rules");
+    term_progress.set_rule_execution_len(valid_rules.len() as u64);
     let _ = cancel_flag();
     valid_rules.sort_by(|x, y| {
         let xid = x.get_id() as i32;
@@ -1016,7 +1039,11 @@ fn exec_nodes_to_run(
                             &rule_command_output(rule_node, verbose),
                             &format!("{e:#}"),
                         );
-                        poisoned.record_rule_failure(term_progress, &rule_label(rule_node), &details, false);
+                        poisoned.record_rule_failure(
+                            term_progress,
+                            &rule_label(rule_node),
+                            &details,
+                        );
                         term_progress.update_main();
                         if poisoned.should_stop() {
                             break;
@@ -1054,13 +1081,7 @@ fn exec_nodes_to_run(
     if let Err(err) = res {
         poisoned.record_error(err);
     }
-    if let Some(err) = poisoned.take_errors() {
-        return Err(err);
-    }
-    if poisoned.should_stop() {
-        eyre::bail!("Build stopped before all rules could be executed");
-    }
-    Ok(())
+    poisoned.finish_execution(term_progress)
 }
 
 fn wait_for_children(
@@ -1110,7 +1131,6 @@ fn wait_for_children(
     let RunningChild {
         display,
         command_output,
-        is_link,
         directory,
         required_outputs,
         stdout,
@@ -1155,30 +1175,35 @@ fn wait_for_children(
     // Presence is known at process exit, before downstream rules can use these files.
     let outcome = outcome.and_then(|()| check_required_outputs(required_outputs));
     let mut output = std::mem::take(command_output);
-    let echoed_filename = outcome
+    let stdout = outcome
         .is_ok()
         .then(|| strip_filename_echo(&captured_stdout, display))
-        .flatten();
-    let show_status = !output.is_empty() || (!*is_link && echoed_filename.is_none());
-    let stdout = echoed_filename.unwrap_or(&captured_stdout).trim_end();
+        .flatten()
+        .unwrap_or(&captured_stdout);
+    let (stdout, mut diagnostics) = split_rule_stdout(stdout.trim_end());
+    if !stdout.is_empty() {
+        output.push('\n');
+        output.push_str(&stdout);
+    }
     let stderr = captured_stderr.trim_end();
-    let has_stderr = !stderr.is_empty();
-    let style = term_progress.rule_style();
-    for (text, style) in [(stdout, style.clone().green()), (stderr, style.red())] {
-        if !text.is_empty() {
-            output.push('\n');
-            output.push_str(&style.apply_to(text).to_string());
+    if !stderr.is_empty() {
+        if !diagnostics.is_empty() {
+            diagnostics.push('\n');
         }
+        diagnostics.push_str(stderr);
     }
     term_progress.update_main();
-    if let Err(reason) = outcome {
+    let failed = outcome.is_err();
+    let result = if let Err(reason) = outcome {
         let details = format_rule_failure(directory, &output, &reason);
-        poisoned.record_rule_failure(term_progress, display, &details, has_stderr);
+        poisoned.record_rule_failure(term_progress, display, &details);
         (Vec::new(), vec![id])
     } else {
-        term_progress.println_rule(display, show_status.then_some(true), &output, has_stderr);
+        term_progress.println_rule(display, false, &output);
         (vec![id], Vec::new())
-    }
+    };
+    poisoned.record_diagnostics(term_progress, display, &diagnostics, failed);
+    result
 }
 
 fn strip_filename_echo<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
@@ -1187,31 +1212,40 @@ fn strip_filename_echo<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
     (Path::new(label).extension().is_some() && first_line.trim() == label).then_some(rest)
 }
 
-fn is_link_command(command: &str) -> bool {
-    let command = command.trim_start();
-    let (executable, args) = match command.as_bytes().first() {
-        Some(b'"' | b'\'') => {
-            let Some(parts) = command[1..].split_once(&command[..1]) else {
-                return false;
+static RULE_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|:\s+)\s*(warning|(?:fatal )?error|note)(?: [a-z]+[0-9]+|\[[^\]]+\])?\s*:",
+    )
+    .unwrap()
+});
+
+fn split_rule_stdout(stdout: &str) -> (String, String) {
+    // Some tools, including MSVC, emit diagnostics on stdout.
+    let (diagnostics, output): (Vec<_>, Vec<_>) = stdout
+        .lines()
+        .partition(|line| RULE_DIAGNOSTIC.is_match(line));
+    (output.join("\n"), diagnostics.join("\n"))
+}
+
+fn color_rule_diagnostics(text: &str, style: console::Style, failed: bool) -> String {
+    let warning = style.clone().yellow();
+    let error = style.red();
+    text.lines()
+        .map(|line| {
+            let severity = RULE_DIAGNOSTIC
+                .captures(line)
+                .and_then(|matched| matched.get(1));
+            let style = match severity {
+                Some(level) if level.as_str().eq_ignore_ascii_case("warning") => &warning,
+                Some(level) if level.as_str().eq_ignore_ascii_case("note") => return line.to_owned(),
+                Some(_) => &error,
+                None if failed && !line.is_empty() => &error,
+                None => return line.to_owned(),
             };
-            parts
-        }
-        _ => command.split_at(command.find(char::is_whitespace).unwrap_or(command.len())),
-    };
-    let executable = executable.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
-    match executable.strip_suffix(".exe").unwrap_or(&executable) {
-        "link" => args.split_whitespace().any(|arg| {
-            let arg = arg.trim_start_matches(['"', '\'']).to_ascii_lowercase();
-            arg.starts_with("/out:") || arg.starts_with("-out:") || arg.starts_with('@')
-        }),
-        "lld-link" | "ld" | "ld.lld" | "ld.gold" | "mold" => true,
-        "cc" | "c++" | "gcc" | "g++" | "clang" | "clang++" | "icpc" => {
-            let mut args = args.split([';', '&', '|']).next().unwrap_or("").split_whitespace();
-            args.clone().any(|arg| arg == "-o")
-                && !args.any(|arg| matches!(arg, "-c" | "-S" | "-E" | "-M" | "-MM" | "-fsyntax-only"))
-        }
-        _ => false,
-    }
+            style.apply_to(line).to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn check_required_outputs(paths: &[String]) -> std::result::Result<(), String> {
@@ -1603,7 +1637,6 @@ fn listen_to_processes(
                             &format!(
                                 "\nCommand exited successfully. Tuporc could not verify file I/O for rule {rule_id}, process {child_id}.\n{error:#}"
                             ),
-                            false,
                         ),
                     }
                 }
@@ -1948,7 +1981,7 @@ mod execution_progress_tests {
     ) -> (PoisonedState, TermProgress, Vec<u32>, Vec<u32>) {
         let rule = Node::new_rule(1, 1, command.to_owned(), display.to_owned(), String::new(), 1);
         let progress = TermProgress::new("test");
-        progress.set_main_len(1, "Executing rules");
+        progress.set_rule_execution_len(1);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
@@ -1972,24 +2005,66 @@ mod execution_progress_tests {
     }
 
     #[test]
-    fn identifies_link_steps_without_matching_compile_or_copy_steps() {
-        for command in [
-            "link -nologo -out:app.exe main.o",
-            r#""C:\Program Files\MSVC\LINK.EXE" /OUT:lib.dll main.obj"#,
-            "lld-link @link.rsp",
-            "/usr/bin/ld -r -o combined.o a.o b.o",
-            "clang++ -o app main.o; strip app",
-        ] {
-            assert!(is_link_command(command), "{command}");
-        }
-        for command in [
-            "cl -c -Foapp.o main.cxx",
-            "clang++ -o main.o -c main.cxx",
-            "cp old.exe app.exe",
-            "link original hardlink",
-        ] {
-            assert!(!is_link_command(command), "{command}");
-        }
+    fn collects_stderr_and_msvc_stdout_diagnostics_from_a_successful_rule() {
+        let command = if uses_powershell() {
+            concat!(
+                "Write-Output 'sample.cpp'; ",
+                "Write-Output 'sample.h(36): warning C4251: DLL interface'; ",
+                "Write-Output 'memory(3347): note: see declaration'; ",
+                "Write-Output 'ordinary output'; ",
+                "[Console]::Error.WriteLine('stderr warning')"
+            )
+        } else {
+            concat!(
+                "echo sample.cpp; ",
+                "echo 'sample.h(36): warning C4251: DLL interface'; ",
+                "echo 'memory(3347): note: see declaration'; ",
+                "echo 'ordinary output'; ",
+                "echo 'stderr warning' >&2"
+            )
+        };
+        let (poisoned, progress, finished, failed) = run_rule(command, "sample.cpp", false);
+        assert_eq!(finished.len(), 1);
+        assert!(failed.is_empty());
+        assert!(poisoned.take_errors().is_none());
+        let diagnostics = poisoned.diagnostics.lock();
+        assert_eq!(diagnostics.len(), 1);
+        let text = console::strip_ansi_codes(&diagnostics[0]).into_owned();
+        drop(diagnostics);
+        assert!(text.starts_with(concat!(
+            "sample.cpp:\n",
+            "sample.h(36): warning C4251: DLL interface\n",
+            "memory(3347): note: see declaration\n"
+        )));
+        assert!(text.ends_with("\nstderr warning"));
+        assert!(!text.contains("ordinary output"));
+        poisoned.finish_execution(&progress).unwrap();
+        assert!(poisoned.diagnostics.lock().is_empty());
+    }
+
+    #[test]
+    fn colors_warnings_separately_from_errors_and_notes_on_a_failed_rule() {
+        let text = concat!(
+            "sample.h(36): warning C4251: DLL interface\n",
+            "warning[unused_imports]: unused import\n",
+            "LINK : fatal error LNK1181: cannot open input file\n",
+            "memory(3347): note: see declaration"
+        );
+        let style = console::Style::new().for_stderr();
+        let colored = color_rule_diagnostics(text, style.clone().force_styling(true), true);
+        assert_eq!(
+            colored,
+            concat!(
+                "\x1b[33msample.h(36): warning C4251: DLL interface\x1b[0m\n",
+                "\x1b[33mwarning[unused_imports]: unused import\x1b[0m\n",
+                "\x1b[31mLINK : fatal error LNK1181: cannot open input file\x1b[0m\n",
+                "memory(3347): note: see declaration"
+            )
+        );
+        assert_eq!(
+            color_rule_diagnostics(text, style.force_styling(false), true),
+            text
+        );
     }
 
     #[test]
@@ -2021,6 +2096,15 @@ mod execution_progress_tests {
         assert!(failed.is_empty());
         assert_eq!(progress.get_main().position(), 1);
         assert!(poisoned.take_errors().is_none());
+        let diagnostics = poisoned.diagnostics.lock();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0]
+                .lines()
+                .filter(|line| *line == "0123456789012345678901234567890123456789")
+                .count(),
+            4000
+        );
     }
 
     #[test]
@@ -2035,11 +2119,16 @@ mod execution_progress_tests {
             assert!(finished.is_empty());
             assert_eq!(failed.len(), 1);
             assert_eq!(progress.get_main().position(), 1);
-            let error = poisoned.take_errors().unwrap().to_string();
+            let error = poisoned
+                .finish_execution(&progress)
+                .unwrap_err()
+                .to_string();
+            let error = console::strip_ansi_codes(&error);
             assert!(error.contains("compile Fail"), "{error}");
-            assert!(error.contains("\ndiagnostic\n"), "{error}");
+            assert!(error.contains("Rule diagnostics:\n\ncompile:\n"), "{error}");
+            assert!(error.ends_with("\ndiagnostic"), "{error}");
             assert!(
-                error.contains("exited with") && error.ends_with(": 7"),
+                error.contains("exited with") && error.contains(": 7\n"),
                 "{error}"
             );
             assert_eq!(error.contains(command), verbose, "{error}");
@@ -2055,7 +2144,7 @@ mod execution_progress_tests {
         };
         let rule = Node::new_rule(1, 1, command.to_owned(), String::new(), String::new(), 1);
         let progress = TermProgress::new("test");
-        progress.set_main_len(1, "Executing rules");
+        progress.set_rule_execution_len(1);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
@@ -2397,19 +2486,18 @@ mod execution_progress_tests {
             let poisoned = PoisonedState::new(keep_going);
             let output = clean_rule_output(b"\x1b[31mcompiler diagnostic\x1b[0m\r\nnext\r\x1b[2Klast");
             assert_eq!(output, "compiler diagnostic\nnext\nlast");
-            let details = format_rule_failure(
-                Path::new("src"),
-                &format!("\n{output}"),
-                "exited with status 1",
-            );
-            poisoned.record_rule_failure(&progress, "compile", &details, true);
-            poisoned.record_rule_failure(&progress, "link", "\nmissing library", false);
-            let summary = poisoned.take_errors().unwrap().to_string();
+            let details = format_rule_failure(Path::new("src"), "", "exited with status 1");
+            poisoned.record_rule_failure(&progress, "compile", &details);
+            poisoned.record_diagnostics(&progress, "compile", &output, true);
+            poisoned.record_rule_failure(&progress, "link", "\nmissing library");
+            poisoned.record_diagnostics(&progress, "lint", "lint warning", false);
+            let summary = poisoned.finish_execution(&progress).unwrap_err().to_string();
             for expected in [
                 "Build failed (2 errors)",
                 "compile Fail",
                 "Working directory: src",
                 "compiler diagnostic",
+                "lint warning",
                 "status 1\n\nlink Fail\nmissing library",
             ] {
                 assert!(summary.contains(expected), "{summary}");

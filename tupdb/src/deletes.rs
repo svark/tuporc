@@ -1,4 +1,5 @@
 use rusqlite::{Connection, Result};
+use std::path::PathBuf;
 use tupdb_sql_macro::generate_prepared_statements;
 
 generate_prepared_statements!("sql/deletes.sql");
@@ -10,10 +11,12 @@ pub trait LibSqlDeletes {
     fn delete_monitored_by_generation_id(&self, id: i64) -> Result<usize>;
     fn unmark_modified(&self, id: i64) -> Result<usize>;
     fn delete_nodes(&self) -> Result<usize>;
+    fn delete_links_for_deleted_nodes(&self) -> Result<usize>;
+    fn deleted_generated_files(&self) -> Result<Vec<PathBuf>>;
     fn mark_orphan_dirgen_nodes(&self) -> Result<usize>;
 
     fn delete_stale_links(&self, tup_id: i64, generation: i64) -> Result<usize>;
-    fn mark_unlinked_outputs(&self, tup_id: i64) -> Result<usize>;
+    fn mark_unlinked_outputs(&self, tup_id: i64, generation: i64) -> Result<usize>;
     fn mark_retired_rules(&self, tup_id: i64) -> Result<usize>;
 
     fn mark_orphans_to_delete(&self) -> Result<()>;
@@ -70,6 +73,19 @@ impl LibSqlDeletes for Connection {
         Ok(sz)
     }
 
+    fn delete_links_for_deleted_nodes(&self) -> Result<usize> {
+        self.delete_links_for_deleted_nodes_inner()
+    }
+
+    fn deleted_generated_files(&self) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        self.for_each_deleted_generated_file_inner(|row| {
+            paths.push(PathBuf::from(row.get::<_, String>(0)?));
+            Ok(())
+        })?;
+        Ok(paths)
+    }
+
     fn mark_orphan_dirgen_nodes(&self) -> Result<usize> {
         let sz = self.mark_orphan_dirgen_nodes_inner()?;
         log::debug!("Deleted {} orphan DirGen nodes", sz);
@@ -85,8 +101,8 @@ impl LibSqlDeletes for Connection {
         );
         Ok(sz)
     }
-    fn mark_unlinked_outputs(&self, tup_id: i64) -> Result<usize> {
-        self.mark_unlinked_outputs_inner(tup_id)
+    fn mark_unlinked_outputs(&self, tup_id: i64, generation: i64) -> Result<usize> {
+        self.mark_unlinked_outputs_inner(tup_id, generation)
     }
 
     fn mark_retired_rules(&self, tup_id: i64) -> Result<usize> {

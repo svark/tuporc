@@ -229,7 +229,9 @@ impl LibSqlInserts for Connection {
                 modify = 1u8;
             }
         }
-        if existing_node.get_srcid() != node.get_srcid() {
+        if existing_node.get_srcid() != node.get_srcid()
+            && (!existing_node.is_generated() || node.is_generated())
+        {
             log::debug!(
                 "updating srcid for:{}, {} -> {}",
                 existing_node.get_name(),
@@ -313,7 +315,11 @@ impl LibSqlInserts for Connection {
             .fetch_node_by_dir_and_name_raw(node.get_dir(), node.get_name())
             .unwrap_or(Node::unknown());
         let alive_node = existing_node.is_valid() && self.is_node_present(existing_node.get_id());
-        if existing_node.get_srcid() != -1 && node.get_srcid() == -1 && alive_node {
+        if existing_node.get_srcid() != -1
+            && node.get_srcid() == -1
+            && alive_node
+            && !existing_node.is_generated()
+        {
             if existing_node.get_srcid() != node.get_srcid() {
                 // fetch previously stored rule name for better error message
                 let name = self

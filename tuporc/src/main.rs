@@ -69,34 +69,34 @@ impl TermProgress {
         TermProgress { mb, pb_main }.set_main_with_ticker(msg)
     }
 
-    pub fn plain() -> Self {
-        Self {
-            mb: MultiProgress::with_draw_target(ProgressDrawTarget::hidden()),
-            pb_main: ProgressBar::hidden(),
-        }
-    }
-
     pub fn get_main(&self) -> ProgressBar {
         self.pb_main.clone()
     }
 
-    pub fn make_child_len_progress_bar(&self, msg: &'static str, len: u64) -> ProgressBar {
-        let pb = ProgressBar::hidden();
-        pb.set_length(len);
-        pb.set_message(msg);
-        pb
+    pub fn set_main_len(&self, len: u64, msg: &'static str) {
+        self.set_counted_main(
+            len,
+            msg,
+            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}",
+        );
     }
 
-    pub fn set_main_len(&self, len: u64, msg: &'static str) {
+    pub fn set_rule_execution_len(&self, len: u64) {
+        self.set_counted_main(
+            len,
+            "Executing rules",
+            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} ETA {eta} {msg}",
+        );
+    }
+
+    fn set_counted_main(&self, len: u64, msg: &'static str, template: &str) {
         self.pb_main.reset();
         self.pb_main.set_length(len);
         self.pb_main.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}",
-            )
-            .unwrap()
-            .progress_chars("#>-")
-            .tick_strings(SPINNER_TICKS),
+            ProgressStyle::with_template(template)
+                .unwrap()
+                .progress_chars("#>-")
+                .tick_strings(SPINNER_TICKS),
         );
         self.pb_main.set_message(msg);
         self.start_ticker();
@@ -176,6 +176,15 @@ impl TermProgress {
         }
     }
 
+    fn eprintln(&self, msg: &str) {
+        if self.mb.is_hidden() {
+            build_log::stderr(format_args!("{msg}"));
+        } else {
+            build_log::line(format_args!("{msg}"));
+            self.mb.println(msg).expect("Failed to print diagnostics");
+        }
+    }
+
     fn rule_style(&self) -> console::Style {
         let style = console::Style::new().for_stderr();
         if self.mb.is_hidden() {
@@ -185,21 +194,13 @@ impl TermProgress {
         }
     }
 
-    pub fn println_rule(
-        &self,
-        headline: &str,
-        succeeded: Option<bool>,
-        details: &str,
-        has_stderr: bool,
-    ) {
-        let style = self.rule_style();
-        let line = match succeeded {
-            Some(true) => format!("{headline} {}", style.green().apply_to("Ok")),
-            Some(false) => format!("{headline} {}", style.red().apply_to("Fail")),
-            None => style.green().apply_to(headline).to_string(),
-        };
-        let separator = if has_stderr { "\n" } else { "" };
-        self.println(format!("{separator}{line}{details}"));
+    fn println_rule(&self, headline: &str, failed: bool, details: &str) {
+        if failed {
+            let status = self.rule_style().red().apply_to("Fail");
+            self.eprintln(&format!("{headline} {status}{details}"));
+        } else {
+            self.println(format!("{headline}{details}"));
+        }
     }
 
     pub fn clear(&self) {
