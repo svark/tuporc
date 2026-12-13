@@ -250,9 +250,10 @@ fn print_cycle_on_failure(
     }
 }
 
-fn prepare_for_execution(
+pub(crate) fn prepare_for_execution(
     connection_pool: TupConnectionPool,
     term_progress: &TermProgress,
+    plan: &crate::install::Plan,
 ) -> Result<(IncrementalTopo, BiHashMap<i32, incremental_topo::Node>)> {
     let mut dag = IncrementalTopo::new();
     let mut unique_node_ids = HashMap::new();
@@ -287,7 +288,14 @@ fn prepare_for_execution(
                 add_edge(from, to, false)
             }
         })?;
+        for &(from, to) in &plan.edges {
+            add_edge(from, to, false)?;
+        }
         for (from, to) in observed_edges {
+            if plan.contains(to as i64) || plan.contains(from as i64) {
+                add_edge(from, to, false)?;
+                continue;
+            }
             add_edge(from, to, true)?;
         }
     }
@@ -347,8 +355,9 @@ pub(crate) fn execute_targets(
         .reset_dynamic_io()
         .wrap_err("Clearing trace events from previous updates")?;
 
+    let plan = crate::install::Plan::load(&*connection_pool.get()?)?;
     let (dag, node_bimap) =
-        prepare_for_execution(connection_pool.clone(), &exec_options.term_progress)?;
+        prepare_for_execution(connection_pool.clone(), &exec_options.term_progress, &plan)?;
 
     let tup_connection = connection_pool.get()?;
     let target_ids = get_target_ids(&tup_connection, &root, target)?;
@@ -391,16 +400,26 @@ pub(crate) fn execute_targets(
         .into_iter()
         .map(f)
         .collect::<DbResult<Vec<Node>>>()?;
-    if rule_nodes.is_empty() {
+    if rule_nodes.is_empty() && !plan.present() {
         exec_options.term_progress.finish_main("Nothing to do");
         crate::build_log::stdout(format_args!("Nothing to do"));
         return Ok(());
     }
-    if !target.is_empty() && target_ids.is_empty() {
+    if !target.is_empty() && target_ids.is_empty() && !plan.present() {
         return Err(eyre!("No rules found for targets: {:?}", target));
     }
     drop(tup_connection);
-    rule_nodes.retain(|rule| rule_is_requested(rule.get_id(), &target_ids, &node_bimap, &dag));
+    let selected = |id| (target.is_empty() || !target_ids.is_empty())
+        && rule_is_requested(id, &target_ids, &node_bimap, &dag);
+    rule_nodes.retain(|rule| selected(rule.get_id()));
+    if plan.present() {
+        return plan.run(connection_pool, &root, target, exec_options, &dag, &node_bimap, selected,
+            rule_nodes, |batch| {
+                let io_conn = io_pool.get()?;
+                io_conn.reset_dynamic_io()?;
+                exec_nodes_to_run(connection_pool.clone(), batch, &node_bimap, &dag, &root, exec_options, io_conn)
+            }, crate::install::trace_command);
+    }
     if rule_nodes.is_empty() {
         crate::build_log::stdout(format_args!("No rules to run!"));
         return Ok(());
@@ -471,7 +490,7 @@ fn execute_rule_phases(
     Ok(())
 }
 
-fn rule_is_requested(
+pub(crate) fn rule_is_requested(
     rule_id: i64,
     targets: &HashSet<i64>,
     rule_nodes: &BiHashMap<i32, N>,
@@ -750,15 +769,25 @@ fn get_target_ids(conn: &TupConnection, root: &Path, targets: &[String]) -> Resu
         .add_abs(&dir)
         .wrap_err("While adding current directory to path list")?;
     let mut dir_ids = Vec::new();
+    let mut rule_ids = HashSet::new();
     for t in targets {
         let path_desc = dir_desc.join(t.as_str())?;
         let path = bo.get_path(&path_desc);
-        let id = conn.fetch_dirid_by_path(path.as_path())
-            .wrap_err_with(|| format!("Target not found: {}", t))?;
-        dir_ids.push(id);
+        match conn.fetch_dirid_by_path(path.as_path()) {
+            Ok(id) => dir_ids.push(id),
+            Err(error) => {
+                let owner = conn.query_row("SELECT c.task FROM InstallOutput o JOIN InstallCommand c ON c.id=o.command
+                    WHERE o.kind='file' AND o.path=?1 AND c.state!='retired'",
+                    [workspace_path(&path.to_string()).to_string_lossy().replace('\\', "/")], |r| r.get::<_,i64>(0));
+                if let Ok(id) = owner {
+                    rule_ids.insert(id);
+                } else {
+                    return Err(error).wrap_err_with(|| format!("Target not found: {}", t));
+                }
+            }
+        }
     }
     let mut visited = HashSet::new();
-    let mut rule_ids = HashSet::new();
     while let Some(dirid) = dir_ids.pop() {
         if !visited.insert(dirid) {
             continue;
@@ -1467,6 +1496,15 @@ impl<'a> ProcessIOChecker<'a> {
             }
         };
         let Some((input_id, input_type)) = input else { return Ok(()); };
+        if input_type.is_generated() && !rule.get_flags().contains(tupparser::INSTALL_FLAG)
+            && (trace.kind == EventType::Read as u8 || trace.kind == EventType::MapFile as u8)
+            && self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM LiveNode n JOIN LiveNode producer ON n.srcid=producer.id
+                 WHERE n.id=?1 AND instr(producer.flags,'i')>0)", [input_id],
+                |row| row.get::<_,bool>(0))?
+        {
+            return Err(eyre!("Regular rule {} depends on install product {}", rule.get_id(), trace.path));
+        }
         // Opening another rule's output can be a probe without reading it.
         if (input_type.is_generated() && trace.kind != EventType::Read as u8)
             || !linked_inputs.insert(input_id)
@@ -2288,7 +2326,7 @@ mod execution_progress_tests {
         ).unwrap();
 
         let progress = TermProgress::new("test");
-        let (graph, ids) = prepare_for_execution(pool.clone(), &progress).unwrap();
+        let (graph, ids) = prepare_for_execution(pool.clone(), &progress, &Default::default()).unwrap();
         assert!(graph.contains_transitive_dependency(ids.get_by_left(&1).unwrap(), ids.get_by_left(&4).unwrap()));
         assert!(graph.contains_dependency(ids.get_by_left(&5).unwrap(), ids.get_by_left(&3).unwrap()));
         let conn = pool.get().unwrap();
@@ -2301,7 +2339,7 @@ mod execution_progress_tests {
         conn.execute("INSERT INTO NormalLink VALUES (4, 1, 0, 1, 99)", []).unwrap();
         drop(conn);
 
-        let error = prepare_for_execution(pool, &progress).unwrap_err();
+        let error = prepare_for_execution(pool, &progress, &Default::default()).unwrap_err();
         assert!(error.to_string().contains("would form a cycle"));
     }
 

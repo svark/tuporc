@@ -26,6 +26,32 @@ selection and incremental rebuild checks. A failed build skips installation,
 even with `-k`. If a regular rule needs an install rule's output, make the
 producer a regular rule too.
 
+### Tracked install tasks
+
+Use `defineinstall` for a shell recipe whose inputs and outputs are discovered
+during installation. A successful `tuporc upd` runs selected tasks after the
+regular build. Running `tuporc parse` only records their definitions.
+
+```make
+defineinstall install_python :
+    $(PYTHON_EXEC) makepython $(HW_PROJ)
+endinstall
+```
+
+Each logical line runs in its own shell in the owning Tupfile's directory.
+Use a script for commands that share shell state. List prerequisite tasks
+after the optional colon, for example `defineinstall alias : install_python`.
+Prefix a line with `@` to suppress echo or `-` to continue after a nonzero
+exit and retry the line on the next update.
+
+Tuporc checks previously observed files and directory contents before
+rerunning a line. Use an empty staging directory for initial discovery.
+Tracing cannot prevent an unexpected write, and Tuporc refuses to adopt
+pre-existing files. A backend without directory enumeration support reports
+incomplete discovery and retries on each selected update. See the
+[`defineinstall` specification](docs/defineinstall.md) for the ownership,
+dependency and cleanup rules.
+
 ## Installing a directory tree
 
 Use a pair of `$(tree DIR)` expressions to declare the files copied by one command.

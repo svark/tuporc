@@ -379,7 +379,7 @@ where ML.type = 1;
 SELECT n.id, n.dir, n.name, n.display_str, n.flags, n.srcid
 from LiveNode n
          JOIN ModifyList ML on n.id = ML.id
-where ML.type = 10;
+where ML.type = 10 AND n.srcid IS NOT NULL;
 -- 10 is the  node type for a task
 -- <eos>
 
@@ -487,13 +487,13 @@ FROM sub_tree;
 
 
 -- name: for_each_rule_in_dir_inner&
--- Fetch the rule ids in a directory
+-- Fetch the rules and tasks in a directory
 -- # Parameters
 -- param: dir_id : i64 - id of the directory
 SELECT id
 FROM LiveNode
 WHERE dir = :dir_id
-  AND type = (SELECT type_index from NodeType where type = 'Rule');
+  AND type IN (SELECT type_index FROM NodeType WHERE type IN ('Rule', 'Task'));
 -- <eos>
     
 

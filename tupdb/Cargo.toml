@@ -7,7 +7,7 @@ edition = "2021"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tupdb-sql-macro = { path = "../tupdb-sql-macro" }
 log = "0.4.35"
-sha2 = "0.11.3"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 r2d2_sqlite = { version = "0.38.0" }
 r2d2 = "0.8.10"
 

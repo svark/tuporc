@@ -614,7 +614,7 @@ pub(crate) fn build_ignore(root: &Path) -> eyre::Result<Gitignore> {
         .add_line(None, ".git")?
         .add_line(None, ".tupignore")?;
     if root.join(".tupignore").is_file() {
-        let err = builder.add(".tupignore");
+        let err = builder.add(root.join(".tupignore"));
         if let Some(err) = err {
             return Err(eyre!("unable to add .tupignore: {:?}", err));
         }

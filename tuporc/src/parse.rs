@@ -1378,6 +1378,7 @@ fn parse_and_add_rules_to_db(
 fn clean_deleted_nodes(tx: &TupTransaction) -> Result<Vec<PathBuf>> {
     tx.mark_orphans_to_delete()
         .context("Mark orphaned rules and outputs for deletion")?;
+    crate::install::protect_manifests(tx)?;
     let outputs = tx.deleted_generated_files()?;
     tx.delete_links_for_deleted_nodes()?;
     tx.delete_orphaned_globs()
@@ -1441,6 +1442,7 @@ enum ParseBatch {
 /// A snapshot of the nodes and links to insert for a single tupfile
 #[derive(Debug, Clone)]
 struct TupBuildGraphSnapshot {
+    install_tasks: Vec<tupparser::transform::InstallTask>,
     tup_id: TupPathDescriptor,
     envs_to_insert: HashSet<EnvDescriptor>,
     nodes_to_insert: Vec<NodeToInsert>,
@@ -1448,12 +1450,14 @@ struct TupBuildGraphSnapshot {
 }
 impl TupBuildGraphSnapshot {
     fn new(
+        install_tasks: Vec<tupparser::transform::InstallTask>,
         tup_id: TupPathDescriptor,
         envs_to_insert: HashSet<EnvDescriptor>,
         nodes_to_insert: Vec<NodeToInsert>,
         link_collector: LinkCollector,
     ) -> Self {
         TupBuildGraphSnapshot {
+            install_tasks,
             tup_id,
             envs_to_insert,
             nodes_to_insert,
@@ -1523,6 +1527,7 @@ fn graph_snapshot(
     collect_links_from_to_globs(resolved_rules, &mut link_collector, poisoned);
     add_links_from_to_rules_and_groups(resolved_rules, &mut link_collector, poisoned);
     Ok(TupBuildGraphSnapshot::new(
+        parsed.install_tasks,
         resolved_rules.get_tupid().clone(),
         envs_to_insert,
         nodes,
@@ -1717,6 +1722,7 @@ where
                     .get_tup_db_id(&tup_id)
                     .ok_or_else(|| eyre!("Could not fetch db id for tupfile {}", &tup_id))?;
                 tx.unmark_modified(dbid)?;
+                crate::install::reconcile(tx, dbid, generation, &tup_link_info.install_tasks)?;
                 insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
                     .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;
                 parsed_tupfiles.insert(dbid);

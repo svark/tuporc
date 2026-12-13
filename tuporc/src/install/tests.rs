@@ -1,0 +1,384 @@
+use super::*;
+use manifest::{Checks, Outcome};
+use std::fs;
+use tupetw::{EventHeader, EventType::*};
+use tupparser::transform::{InstallCommand, InstallTask};
+
+struct Project(PathBuf);
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn project() -> Result<(Project, Connection)> {
+    let path = std::env::temp_dir().join(format!(
+        "tuporc-replay-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&path)?;
+    let root = Project(path);
+    fs::create_dir(root.0.join(".tup"))?;
+    let db = Connection::open(root.0.join(".tup/db"))?;
+    db.execute_batch(include_str!("../../../tupdb/src/sql/node_table.sql"))?;
+    db.execute_batch(include_str!(
+        "../../../tupdb/src/sql/dirpathbuf_temptable.sql"
+    ))?;
+    db.execute_batch(include_str!("../../../tupdb/src/sql/install.sql"))?;
+    db.execute_batch("INSERT INTO DirPathBuf VALUES(1,0,'.');
+        INSERT INTO Node(id,dir,type,name) VALUES(1,0,2,'.'),(2,1,5,'Tupfile'),(3,1,1,'build'),(4,1,4,'generated');
+        UPDATE Node SET srcid=3 WHERE id=4;")?;
+    fs::write(root.0.join("generated"), "first")?;
+    fs::create_dir(root.0.join("tree"))?;
+    fs::write(root.0.join("tree/source"), "second")?;
+    reconcile(&db, 2, 1, &[task("a"), task("b")])?;
+    protect_manifests(&db)?;
+    Ok((root, db))
+}
+
+fn task(name: &str) -> InstallTask {
+    InstallTask {
+        name: name.into(),
+        source: "Tupfile".into(),
+        line: 1,
+        env: Default::default(),
+        predecessors: vec![],
+        commands: vec![InstallCommand {
+            text: "script".into(),
+            line: 2,
+            quiet: true,
+            ignore_error: false,
+        }],
+    }
+}
+
+fn replay(
+    root: &Path,
+    db: &Connection,
+    command: &Command,
+    src: &str,
+    out: &str,
+) -> Result<Outcome> {
+    Checks::new(root)?.execute(db, command, false, |ignore| {
+        fs::copy(root.join(src), root.join(out))?;
+        let pid = (11_i64 << 32) | 2;
+        let child = (12_i64 << 32) | 5;
+        let event = |proc, kind, path: &str, n| {
+            EventHeader::new(
+                proc,
+                pid,
+                kind,
+                root.join(path).to_string_lossy().into_owned(),
+                n,
+            )
+        };
+        let events = [
+            EventHeader::new(
+                pid - 1,
+                pid - 1,
+                Write,
+                root.join("generated").to_string_lossy().into_owned(),
+                0,
+            ),
+            event(pid, ProcessCreation, "", 1),
+            event(child, ProcessCreation, "", 2),
+            event(child, Read, src, 0),
+            event(child, DirectoryEnumeration, "tree", 0),
+            event(child, Open, out, 0),
+            event(pid, ProcessDeletion, "", 1),
+            event(child, Write, out, 0),
+            event(child, ProcessDeletion, "", 0),
+        ];
+        assert!(trace::classify(root, ignore, 11, &events[..7]).is_err());
+        Ok((
+            Default::default(),
+            trace::classify(root, ignore, 11, &events)?,
+        ))
+    })
+}
+
+fn command<'a>(plan: &'a Plan, name: &str) -> &'a Command {
+    plan.commands
+        .values()
+        .find(|c| c.label.starts_with(name))
+        .unwrap()
+}
+
+#[test]
+fn legacy_fingerprint_triggers_one_refresh_with_workspace_hashes() -> Result<()> {
+    let (root, db) = project()?;
+    let plan = Plan::load(&db)?;
+    let a = command(&plan, "a");
+    db.execute(
+        "UPDATE InstallCommand SET state='clean', successful_fingerprint=?1 WHERE id=?2",
+        ("0".repeat(64), a.id),
+    )?;
+    assert_eq!(
+        replay(&root.0, &db, a, "generated", "one")?,
+        Outcome::Published
+    );
+    let expected = tupparser::transform::compute_hash(root.0.join("one"))?;
+    let (node, signature): (i64, String) = db.query_row(
+        "SELECT node,signature FROM InstallOutput WHERE command=?1",
+        [a.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(signature, expected);
+    assert_eq!(db.fetch_saved_nodesha256(node)?, expected);
+    assert_eq!(replay(&root.0, &db, a, "generated", "one")?, Outcome::Clean);
+    Ok(())
+}
+
+#[test]
+fn replay_selective_rerun_and_shared_recursive_watch() -> Result<()> {
+    let (root, db) = project()?;
+    let root = &root.0;
+    let plan = Plan::load(&db)?;
+    let a = command(&plan, "a");
+    let b = command(&plan, "b");
+    assert_eq!(
+        replay(root, &db, a, "generated", "one")?,
+        Outcome::Published
+    );
+    assert_eq!(
+        replay(root, &db, b, "tree/source", "two")?,
+        Outcome::Published
+    );
+    assert_eq!(
+        db.query_row("SELECT srcid FROM Node WHERE id=4", [], |r| r
+            .get::<_, i64>(0))?,
+        3
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM NormalLink", [], |r| r
+            .get::<_, i64>(0))?,
+        4
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM InstallRoot", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    reconcile(&db, 2, 2, &[task("a"), task("b")])?;
+    let plan = Plan::load(&db)?;
+    let a = command(&plan, "a");
+    let b = command(&plan, "b");
+    assert_eq!(replay(root, &db, a, "generated", "one")?, Outcome::Clean);
+    fs::write(root.join("generated"), "edited")?;
+    assert_eq!(
+        replay(root, &db, a, "generated", "one")?,
+        Outcome::Published
+    );
+    assert_eq!(replay(root, &db, b, "tree/source", "two")?, Outcome::Clean);
+    fs::create_dir(root.join("tree/new"))?;
+    assert_eq!(
+        replay(root, &db, a, "generated", "one")?,
+        Outcome::Published
+    );
+    assert_eq!(replay(root, &db, a, "generated", "one")?, Outcome::Clean);
+    assert_eq!(
+        replay(root, &db, b, "tree/source", "two")?,
+        Outcome::Published
+    );
+    fs::write(root.join("tree/new/input"), "new member")?;
+    assert_eq!(
+        replay(root, &db, b, "tree/source", "two")?,
+        Outcome::Published
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_failed_repair_conflicts_and_retirement() -> Result<()> {
+    let (root, db) = project()?;
+    let root = &root.0;
+    let plan = Plan::load(&db)?;
+    let a = command(&plan, "a");
+    let b = command(&plan, "b");
+    let mut checks = Checks::new(root)?;
+    replay(root, &db, a, "generated", "one")?;
+    let noop = |_: &ignore::gitignore::Gitignore| Ok((Default::default(), Default::default()));
+    assert_eq!(checks.execute(&db, a, true, noop)?, Outcome::Published);
+    assert!(replay(root, &db, b, "tree/source", "one").is_err());
+    let generation = || {
+        db.query_row(
+            "SELECT generation FROM InstallCommand WHERE id=?1",
+            [a.id],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let last = generation()?;
+    assert!(checks.execute(&db, a, false, noop).is_err());
+    assert!(checks
+        .execute(&db, a, false, |_| bail!("lost trace"))
+        .is_err());
+    assert_eq!(last, generation()?);
+    assert_eq!(
+        replay(root, &db, a, "generated", "one")?,
+        Outcome::Published
+    );
+    fs::remove_file(root.join("one"))?;
+    assert_eq!(
+        replay(root, &db, a, "generated", "one")?,
+        Outcome::Published
+    );
+    assert_eq!(
+        replay(root, &db, b, "tree/source", "two")?,
+        Outcome::Published
+    );
+    reconcile(&db, 2, 2, &[])?;
+    assert!(root.join("one").exists());
+    fs::write(root.join("two"), "external")?;
+    checks.cleanup(&db, &[])?;
+    assert!(!root.join("one").exists());
+    assert_eq!(fs::read_to_string(root.join("two"))?, "external");
+    assert!(!Plan::load(&db)?.present());
+    Ok(())
+}
+
+#[test]
+fn scheduler_waits_for_build_and_runs_named_predecessors_once() -> Result<()> {
+    use crate::execute::{prepare_for_execution, rule_is_requested};
+    let (root, db) = project()?;
+    let mut alias = task("alias");
+    alias.predecessors.push("runtime".into());
+    reconcile(&db, 2, 2, &[alias, task("runtime"), task("unrelated")])?;
+    protect_manifests(&db)?;
+    let pool = TupConnectionPool::new(root.0.join(".tup/db").to_str().unwrap(), 2);
+    let options = ExecOptions {
+        keep_going: true,
+        ..Default::default()
+    };
+    let update = |fail: bool| -> Result<Vec<String>> {
+        let plan = Plan::load(&db)?;
+        let (dag, nodes) = prepare_for_execution(pool.clone(), &options.term_progress, &plan)?;
+        let targets = HashSet::from([command(&plan, "alias").task]);
+        let selected = |id| rule_is_requested(id, &targets, &nodes, &dag);
+        let mut executed = Vec::new();
+        let rules = if fail {
+            vec![Node::new_rule(
+                3,
+                1,
+                "build".into(),
+                "".into(),
+                "".into(),
+                2,
+            )]
+        } else {
+            vec![]
+        };
+        plan.run(
+            &pool,
+            &root.0,
+            &[],
+            &options,
+            &dag,
+            &nodes,
+            selected,
+            rules,
+            |_| bail!("regular build failed"),
+            |root, _, c, _| {
+                let (input, output) = if c.label.starts_with("runtime") {
+                    ("generated", "runtime")
+                } else {
+                    assert!(c.label.starts_with("alias"));
+                    ("runtime", "alias")
+                };
+                executed.push(output.to_string());
+                fs::copy(root.join(input), root.join(output))?;
+                let mut seen = trace::Observations::default();
+                seen.reads.insert(input.into(), Read as u8);
+                seen.writes.insert(output.into());
+                Ok((Default::default(), seen))
+            },
+        )?;
+        Ok(executed)
+    };
+    assert!(update(true).is_err());
+    assert!(!root.0.join("runtime").exists());
+    assert_eq!(update(false)?, ["runtime", "alias"]);
+    assert!(update(false)?.is_empty());
+    fs::remove_file(root.0.join("runtime"))?;
+    assert_eq!(update(false)?, ["runtime", "alias"]);
+    assert!(update(false)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn replay_reassignment_and_declared_copy_invalidation() -> Result<()> {
+    let (root, db) = project()?;
+    let root = &root.0;
+    let plan = Plan::load(&db)?;
+    let a = command(&plan, "a");
+    replay(root, &db, a, "generated", "installed")?;
+    db.execute_batch(
+        "INSERT INTO Node(dir,name,type,flags,srcid) VALUES(1,'static copy',1,'i',2);
+        INSERT INTO NormalLink(from_id,to_id,is_sticky,to_type,srcid)
+        SELECT node,last_insert_rowid(),1,1,2 FROM InstallOutput;",
+    )?;
+    fs::write(root.join("generated"), "replacement")?;
+    replay(root, &db, a, "generated", "installed")?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ModifyList WHERE type=1", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    reconcile(&db, 2, 2, &[task("replacement")])?;
+    let plan = Plan::load(&db)?;
+    let replacement = command(&plan, "replacement");
+    replay(root, &db, replacement, "tree/source", "installed")?;
+    Checks::new(root)?.cleanup(&db, &[])?;
+    assert_eq!(fs::read_to_string(root.join("installed"))?, "second");
+    assert_eq!(
+        db.query_row("SELECT srcid FROM Node WHERE name='installed'", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        replacement.id
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_unproven_files_and_partial_attempts() -> Result<()> {
+    let (root, db) = project()?;
+    let root = &root.0;
+    let mut plan = Plan::load(&db)?;
+    let id = command(&plan, "a").id;
+    let a = plan.commands.get_mut(&id).unwrap();
+    a.ignore = true;
+    let mut checks = Checks::new(root)?;
+    let exit_failure = || {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(256)
+    };
+    let attempt = |path: &str| {
+        fs::write(root.join(path), "partial")?;
+        let mut seen = trace::Observations::default();
+        seen.writes.insert(path.into());
+        Ok((exit_failure(), seen))
+    };
+    fs::write(root.join("source"), "original")?;
+    assert!(checks
+        .execute(&db, a, false, |_| attempt("source"))
+        .is_err());
+    assert_eq!(
+        checks.execute(&db, a, false, |_| attempt("new"))?,
+        Outcome::Incomplete
+    );
+    assert_eq!(
+        replay(root, &db, a, "generated", "new")?,
+        Outcome::Published
+    );
+    assert_eq!(
+        checks.execute(&db, a, true, |_| attempt("partial"))?,
+        Outcome::Incomplete
+    );
+    fs::write(root.join("partial"), "external edit")?;
+    assert!(replay(root, &db, a, "generated", "partial").is_err());
+    Ok(())
+}

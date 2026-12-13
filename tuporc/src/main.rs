@@ -42,6 +42,7 @@ use tupparser::locate_file;
 mod elevation;
 mod build_log;
 mod execute;
+mod install;
 mod monitor;
 mod parse;
 mod scan;

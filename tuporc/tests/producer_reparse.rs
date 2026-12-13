@@ -1088,3 +1088,150 @@ fn reparse_of_link_include_preserves_successful_compile_rule() {
     ).unwrap();
     assert_eq!(link_dirty, 1, "changed link rule was not scheduled");
 }
+
+fn install_fixture() -> Fixture {
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-install-{}-{:?}-{}", std::process::id(), std::thread::current().id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    root
+}
+
+#[test]
+fn defineinstall_parse_reconciles_logical_commands_without_execution() {
+    let root = install_fixture();
+    let file = root.0.join("Tupfile");
+    let recipe = "PYTHON_EXEC = python\nHW_PROJ = p\ndefineinstall install_python : base\n    # hello\n    @-$(PYTHON_EXEC) makepython $(HW_PROJ)\n    echo 'a | b' | cat ; \\\n      echo done > marker\nendinstall\ndefineinstall base\nendinstall";
+    let parse = |text: &str| {
+        fs::write(&file, text.replace('\n', "\r\n")).unwrap();
+        assert_success(tuporc(&root.0, &["parse"]));
+        assert!(!root.0.join("marker").exists());
+        let db = root.0.join(".tup/db");
+        let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+        let conn = pool.get().unwrap();
+        let mut stmt = conn.prepare("SELECT id,script,quiet,ignore_error,fingerprint FROM InstallCommand WHERE state!='retired' ORDER BY ordinal").unwrap();
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let first = parse(recipe);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].1, "python makepython p");
+    assert!(first[0].2 && first[0].3);
+    assert!(first[1].1.starts_with("echo 'a | b' | cat ;"));
+    assert!(first[1].1.ends_with("echo done > marker"));
+    assert_eq!(first, parse(&format!("# harmless comment\n{recipe}")));
+    let changed = parse(&recipe.replace("HW_PROJ = p", "HW_PROJ = project"));
+    assert_eq!(changed[0].0, first[0].0);
+    assert_ne!(changed[0].4, first[0].4);
+    assert_eq!(changed[1], first[1]);
+    assert!(parse("# removed\n").is_empty());
+}
+
+#[test]
+fn defineinstall_rejects_malformed_or_unresolvable_blocks() {
+    let root = install_fixture();
+    for body in [
+        "defineinstall 123bad\nendinstall",
+        "defineinstall a\n+echo test\nendinstall",
+        "defineinstall a\n echo no_end\n",
+        "defineinstall a\ndefineinstall b\nendinstall\nendinstall",
+        "defineinstall a\nendinstall\ndefineinstall a\nendinstall",
+        "defineinstall a : unknown\nendinstall",
+        "defineinstall a : ../escape::b\nendinstall",
+        "defineinstall a : b\nendinstall\ndefineinstall b : a\nendinstall",
+    ] {
+        fs::write(root.0.join("Tupfile"), body).unwrap();
+        assert!(!tuporc(&root.0, &["parse"]).status.success(), "{body}");
+    }
+}
+
+#[test]
+fn defineinstall_retirement_waits_for_update_in_scope() {
+    let root = install_fixture();
+    for name in ["package", "other"] {
+        fs::create_dir(root.0.join(name)).unwrap();
+    }
+    let owner = root.0.join("package/Tupfile");
+    let output = root.0.join("staged");
+    fs::write(&owner, "defineinstall pkg\n    echo data\nendinstall\n").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    fs::write(&output, b"hello").unwrap();
+    {
+        let db = root.0.join(".tup/db");
+        let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+        let conn = pool.get().unwrap();
+        conn.execute_batch("INSERT INTO Node(dir,type,name,srcid)
+            SELECT 1,4,'staged',id FROM InstallCommand;").unwrap();
+        conn.execute(
+            "INSERT INTO InstallOutput SELECT srcid,id,name,'file',?1,1,1
+             FROM Node WHERE name='staged'",
+            [tupparser::transform::compute_hash(&output).unwrap()],
+        ).unwrap();
+        conn.execute_batch("INSERT INTO NormalLink(from_id,to_id,is_sticky,to_type)
+            SELECT command,node,0,4 FROM InstallOutput;
+            UPDATE InstallCommand SET state='clean',successful_fingerprint=fingerprint,generation=1;").unwrap();
+    }
+    fs::write(&owner, "defineinstall pkg\n invalid\n").unwrap();
+    assert!(!tuporc(&root.0, &["parse"]).status.success());
+    assert!(output.exists());
+    fs::remove_file(&owner).unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    assert!(output.exists());
+    {
+        let db = root.0.join(".tup/db");
+        let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+        let conn = pool.get().unwrap();
+        let state: String = conn
+            .query_row("SELECT state FROM InstallCommand", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "retired");
+    }
+    assert_success(tuporc(&root.0, &["upd", "other"]));
+    assert!(output.exists());
+    assert_success(tuporc(&root.0, &["upd", "package"]));
+    assert!(!output.exists());
+}
+
+#[test]
+#[ignore = "requires a live tracing backend and a POSIX shell"]
+fn defineinstall_live_discovery_and_clean_restart() {
+    let root = install_fixture();
+    fs::write(root.0.join("input"), "original").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        concat!(
+            ": input |> cat %f > %o |> generated\n",
+            "defineinstall alias : runtime\n",
+            "    cat installed > alias\n",
+            "endinstall\n",
+            "defineinstall runtime\n",
+            "    @echo starting\n",
+            "    cat generated > installed\n",
+            "endinstall\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["upd"]));
+    assert_eq!(
+        fs::read_to_string(root.0.join("alias")).unwrap(),
+        "original"
+    );
+    let idle = tuporc(&root.0, &["upd", "alias"]);
+    assert!(!String::from_utf8_lossy(&idle.stdout).contains("Run runtime"));
+    assert_success(idle);
+    fs::write(root.0.join("input"), "changed").unwrap();
+    assert_success(tuporc(&root.0, &["upd", "alias"]));
+    assert_eq!(fs::read_to_string(root.0.join("alias")).unwrap(), "changed");
+}

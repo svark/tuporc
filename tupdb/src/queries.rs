@@ -4,9 +4,9 @@ use crate::db::{
 };
 use crate::error::{AnyError, DbResult, SqlResult};
 use rusqlite::ffi;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tupdb_sql_macro::generate_prepared_statements;
+use xxhash_rust::xxh3::Xxh3;
 
 generate_prepared_statements!("sql/queries.sql");
 
@@ -112,7 +112,7 @@ pub trait LibSqlQueries {
     fn compute_glob_sha(&self, glob_id: i64) -> DbResult<String>;
 
     fn hash_glob_matches(&self, directory: &Path, pattern: &str) -> DbResult<String> {
-        let mut hasher = Sha256::new();
+        let mut hasher = Xxh3::new();
         hasher.update(db_path_str(directory).as_bytes());
         self.fetch_glob_matches(
             directory,
@@ -123,11 +123,7 @@ pub trait LibSqlQueries {
             },
             IOClass::File as _,
         )?;
-        Ok(hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+        Ok(format!("{:016x}", hasher.digest()))
     }
 
     fn fetch_maybe_changed_globs<F: FnMut(i64) -> DbResult<()>>(&self, f: F) -> DbResult<()>;
@@ -671,7 +667,7 @@ impl LibSqlQueries for rusqlite::Connection {
     fn for_each_rule_in_dir<F>(&self, dir_id: i64, mut f: F) -> DbResult<()> 
     where F: FnMut(i64) -> DbResult<()>
     {
-        self.fetch_rule_nodes_by_dir_inner(dir_id, |row| {
+        self.for_each_rule_in_dir_inner(dir_id, |row| {
             let rule_node_id: i64 = row.get(0)?;
             f(rule_node_id).map_err(internal_sqlite_error)?;
             Ok(())

@@ -114,6 +114,8 @@ impl TryFrom<u8> for RowType {
             Ok(Self::Excluded)
         } else if value == 9 {
             Ok(Self::Glob)
+        } else if value == 10 {
+            Ok(Self::Task)
         } else {
             Err(value)
         }
@@ -503,6 +505,7 @@ pub fn init_db() -> DbResult<()> {
                 "Failed to execute schema creation statements for .tup/db: {e}"
             ))
         })?;
+    conn.execute_batch(include_str!("sql/install.sql"))?;
     io_conn.execute_batch(include_str!("sql/dynio.sql"))
         .map_err(|e| {
             AnyError::from(format!(
@@ -760,6 +763,10 @@ fn start_connection(database_url: &str, max_pool_size: u32, expected_table: &str
 pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     let pool = start_connection(TUP_DB, pool_size, "Node")
         .wrap_error(&format!("Failed to open tup database at '{}'", TUP_DB))?;
+    let conn = pool.get()?;
+    if !is_initialized(&conn, "InstallTask") {
+        conn.execute_batch(include_str!("sql/install.sql"))?;
+    }
     Ok(pool)
 }
 pub fn start_io_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
