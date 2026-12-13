@@ -1848,6 +1848,13 @@ fn check_node_io(
                 //link_output_to_task(node_id, process_checker, file_node)?;
                 continue;
             }
+            #[cfg(windows)]
+            if Path::new(file_node)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(std::ffi::OsStr::new("pdb")))
+            {
+                continue;
+            }
             // Rules must write their declared outputs only.
             if output_matches_declared(&outs, file_node) {
                 continue;
@@ -2308,6 +2315,13 @@ mod execution_progress_tests {
         assert_eq!(observed_edges, "48");
 
         io_conn.conn.execute("DELETE FROM DynIO WHERE path_id = (SELECT id FROM DynIOPath WHERE path='./undeclared.obj')", []).unwrap();
+        #[cfg(windows)]
+        for path in ["lib/compiler.pdb", r"lib\linker.PDB"] {
+            io_conn
+                .conn
+                .insert_trace(path, 1234, 0, EventType::Write as u8, 0)
+                .unwrap();
+        }
         verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db).unwrap();
         let still_observed: bool = rule_db.query_row(
             "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=48 AND to_id=42)",
