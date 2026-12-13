@@ -519,6 +519,7 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<EventHeader>> {
         5 => EventType::Delete,
         6 => EventType::MapFile,
         7 => EventType::CreateOrOverwrite,
+        8 => EventType::DirectoryEnumeration,
         _ => bail!("Unknown ETW event type {kind}"),
     };
     Ok(Some(EventHeader::new(pid, parent, kind, path, children)))
@@ -612,12 +613,21 @@ mod tests {
     }
 
     #[test]
+    fn directory_enumerations_survive_the_helper_protocol() {
+        let event = EventHeader::new(42, 21, EventType::DirectoryEnumeration, "src/icons".into(), 0);
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, Ok(Some(event_fields(&event)))).unwrap();
+        let decoded = read_message(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(event_fields(&decoded), event_fields(&event));
+    }
+
+    #[test]
     fn event_stream_retains_process_generations_and_reports_helper_failure() {
         let event = EventHeader::new(
             (42 << 32) | 3,
             (21 << 32) | 2,
             EventType::CreateOrOverwrite,
-            "résumé.txt".into(),
+            "rÃƒÂ©sumÃƒÂ©.txt".into(),
             1,
         );
         let mut bytes = Vec::new();

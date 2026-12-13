@@ -106,7 +106,7 @@ fn logon_sid(process: HANDLE) -> Result<String> {
 }
 
 fn daemon_name(sign_in: &str) -> String {
-    format!(r"\\.\pipe\tuporc-etw-daemon-v2-{sign_in}")
+    format!(r"\\.\pipe\tuporc-etw-daemon-v3-{sign_in}")
 }
 
 struct StartupLock(Owned<HANDLE>);

@@ -146,6 +146,76 @@ fn imported_environment_values_are_available_during_parse() {
 }
 
 #[test]
+fn install_resolves_sibling_products_on_first_parse() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-clean-install-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir_all(root.0.join("lib")).unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::write(root.0.join("lib/seed"), "source").unwrap();
+    fs::create_dir(root.0.join("lib/mixed")).unwrap();
+    fs::write(root.0.join("lib/mixed/static.dll"), "input").unwrap();
+    fs::write(
+        root.0.join("lib/Tupfile"),
+        concat!(
+            ": seed |> echo dll > %o |> bin/app.dll\n",
+            ": seed |> echo mixed > %o |> mixed/built.dll\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("app/Tupfile"),
+        concat!(
+            "install : foreach ../lib/mixed/*.dll |> cp %f %o |> mixed/%b\n",
+            "install : foreach exact/app.dll |> cp %f %o |> alias/renamed.dll\n",
+            "install : ../lib/bin/app.dll |> cp %f %o |> exact/app.dll\n",
+            "install : foreach ../lib/bin/*.dll |> cp %f %o |> glob/%b\n",
+            "install : $(tree ../lib/bin) |> cp -rf ../lib/bin/. out/ |> $(tree out)\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let input = conn.fetch_node_by_path("./lib/bin/app.dll").unwrap();
+    assert!(conn.fetch_parent_rule(input.get_id()).unwrap() > 0);
+    for name in ["static", "built"] {
+        let path = format!("./app/mixed/{name}.dll");
+        assert!(conn.fetch_node_by_path(&path).is_ok(), "{path}");
+    }
+    let alias = conn.fetch_node_by_path("./app/alias/renamed.dll").unwrap();
+    assert!(conn.fetch_parent_rule(alias.get_id()).unwrap() > 0);
+    for kind in ["exact", "glob", "out"] {
+        let output = conn
+            .fetch_node_by_path(&format!("./app/{kind}/app.dll"))
+            .unwrap();
+        let owner = conn.fetch_parent_rule(output.get_id()).unwrap();
+        assert_eq!(conn.fetch_flags(owner).unwrap(), "i");
+        let links: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM NormalLink WHERE from_id = ?1 AND to_id = ?2",
+                [input.get_id(), owner],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(links, 1, "{kind}");
+    }
+    fs::write(
+        root.0.join("app/Tupfile"),
+        "install : ../lib/missing |> cp %f %o |> bad.dll\n",
+    )
+    .unwrap();
+    let failed = tuporc(&root.0, &["parse"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("missing install input"));
+}
+
+#[test]
 fn install_prefix_persists_on_expanded_rules_and_can_be_removed() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(
@@ -781,6 +851,38 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     .unwrap();
     groups.sort();
     assert_eq!(groups, ["a_lib", "b_lib"]);
+}
+
+#[test]
+fn growing_an_installed_tree_schedules_the_existing_command() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-grow-install-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir_all(root.0.join("src")).unwrap();
+    fs::create_dir(root.0.join("out")).unwrap();
+    fs::write(root.0.join("src/a"), "existing").unwrap();
+    fs::write(root.0.join("out/a"), "existing").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        "install : $(tree src) |> cp -rf src/. out/ |> $(tree out)\n",
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let command = conn.fetch_rules_to_run().unwrap()[0].get_id();
+    conn.unmark_modified(command).unwrap();
+    fs::create_dir(root.0.join("src/nested")).unwrap();
+    fs::write(root.0.join("src/nested/b"), "new").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    let pending = conn.fetch_rules_to_run().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].get_id(), command);
 }
 
 #[test]

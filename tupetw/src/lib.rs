@@ -71,6 +71,8 @@ pub enum EventType {
     Delete = 5,
     MapFile = 6,
     CreateOrOverwrite = 7,
+    /// A query for directory entries, distinct from opening a file or probing metadata.
+    DirectoryEnumeration = 8,
 }
 
 #[derive(Clone, Debug)]

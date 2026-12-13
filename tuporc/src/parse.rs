@@ -26,8 +26,8 @@ use tupdb::inserts::LibSqlInserts;
 use tupdb::queries::LibSqlQueries;
 
 use rayon::ThreadPoolBuilder;
-use tupparser::buffers::PathBuffers;
 use tupparser::buffers::{GlobPath, InputResolvedType, MatchingPath, NormalPath, SelOptions};
+use tupparser::buffers::{OutputHolder, PathBuffers};
 use tupparser::decode::{OutputHandler, PathDiscovery, PathSearcher};
 use tupparser::errors::Error;
 use tupparser::transform::{compute_dir_hash, compute_hash, StatementsToResolve};
@@ -535,7 +535,7 @@ struct ResolveContext {
     parser: TupParser<DbPathSearcher>,
     receiver: Receiver<StatementsToResolve>,
     poisoned: Arc<AtomicBool>,
-    insert_sender: Sender<TupBuildGraphSnapshot>,
+    insert_sender: Sender<ParseBatch>,
     send_error_reported: Arc<AtomicBool>,
 }
 
@@ -544,7 +544,7 @@ impl ResolveContext {
         parser: TupParser<DbPathSearcher>,
         receiver: Receiver<StatementsToResolve>,
         poisoned: Arc<AtomicBool>,
-        insert_sender: Sender<TupBuildGraphSnapshot>,
+        insert_sender: Sender<ParseBatch>,
         send_error_reported: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -566,7 +566,7 @@ impl ResolveContext {
     fn get_poisoned(&self) -> &Arc<AtomicBool> {
         &self.poisoned
     }
-    fn get_sender(&self) -> &Sender<TupBuildGraphSnapshot> {
+    fn get_sender(&self) -> &Sender<ParseBatch> {
         &self.insert_sender
     }
     fn get_send_error_reported(&self) -> &Arc<AtomicBool> {
@@ -599,7 +599,7 @@ fn receive_resolved_statements(
         let tup_desc = to_resolve.get_cur_file_desc().clone();
         debug!("resolving statements for tupfile {:?}", tup_desc);
         let parsed = match parser
-            .process_raw_statements(to_resolve)
+            .process_build_statements(to_resolve)
             .wrap_err_with(|| format!("While processing statements for tupfile {tup_desc}"))
         {
             Ok(parsed) => parsed,
@@ -793,13 +793,13 @@ impl PathDiscovery for DbPathSearcher {
             let y = y.path_descriptor();
             x.cmp(&y)
         };
-        if mps.is_empty() {
-            if sel.allows_file() {
-                mps = output_handler.discover_paths(path_buffers, glob_path)?;
-            }
+        if sel.allows_file()
+            && (mps.is_empty() || matches!(glob_path, [glob] if glob.has_glob_pattern()))
+        {
+            mps.extend(output_handler.discover_paths(path_buffers, glob_path)?);
         }
         mps.sort_by(c);
-        mps.dedup();
+        mps.dedup_by(|x, y| c(x, y).is_eq());
         Ok(mps)
     }
 }
@@ -1433,6 +1433,11 @@ fn check_cancel() -> Result<()> {
 fn is_cancelled() -> bool {
     cancel_flag().load(Ordering::SeqCst)
 }
+enum ParseBatch {
+    Ready(TupBuildGraphSnapshot),
+    Deferred(ParsedTupfile),
+}
+
 /// A snapshot of the nodes and links to insert for a single tupfile
 #[derive(Debug, Clone)]
 struct TupBuildGraphSnapshot {
@@ -1473,10 +1478,38 @@ fn collect_db_insertions(
     conn_ref: &TupConnectionRef,
     parsed: ParsedTupfile,
     rwbufs: &ReadWriteBufferObjects,
-    insert_sender: &Sender<TupBuildGraphSnapshot>,
+    insert_sender: &Sender<ParseBatch>,
     poisoned: &Arc<AtomicBool>,
     send_error_reported: &Arc<AtomicBool>,
 ) -> Result<()> {
+    let batch = if parsed.has_pending_installs() {
+        ParseBatch::Deferred(parsed)
+    } else {
+        ParseBatch::Ready(graph_snapshot(conn_ref, parsed, rwbufs, poisoned)?)
+    };
+    if poisoned.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    match insert_sender.send(batch) {
+        Ok(_) => {}
+        Err(_) => {
+            poisoned.store(true, Ordering::SeqCst);
+            if !send_error_reported.swap(true, Ordering::SeqCst) {
+                return Err(eyre!(
+                    "Failed to send graph snapshot to insert thread (receiver dropped)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn graph_snapshot(
+    conn_ref: &TupConnectionRef,
+    parsed: ParsedTupfile,
+    rwbufs: &ReadWriteBufferObjects,
+    poisoned: &Arc<AtomicBool>,
+) -> Result<TupBuildGraphSnapshot> {
     let resolved_rules = &parsed.rules;
     let (envs_to_insert, mut nodes) = collect_nodes_to_insert(&rwbufs, &parsed, poisoned)?;
 
@@ -1489,27 +1522,12 @@ fn collect_db_insertions(
     }
     collect_links_from_to_globs(resolved_rules, &mut link_collector, poisoned);
     add_links_from_to_rules_and_groups(resolved_rules, &mut link_collector, poisoned);
-    if poisoned.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-
-    match insert_sender.send(TupBuildGraphSnapshot::new(
+    Ok(TupBuildGraphSnapshot::new(
         resolved_rules.get_tupid().clone(),
         envs_to_insert,
         nodes,
         link_collector,
-    )) {
-        Ok(_) => {}
-        Err(_) => {
-            poisoned.store(true, Ordering::SeqCst);
-            if !send_error_reported.swap(true, Ordering::SeqCst) {
-                return Err(eyre!(
-                    "Failed to send graph snapshot to insert thread (receiver dropped)"
-                ));
-            }
-        }
-    }
-    Ok(())
+    ))
 }
 
 // Spawn multiple threads to parse tupfiles in parallel within a scope
@@ -1595,7 +1613,7 @@ where
         });
     drop(sender);
     // create threads to receive resolved statements and batch insert them to db
-    let (insert_sender, insert_receiver) = crossbeam::channel::unbounded::<TupBuildGraphSnapshot>();
+    let (insert_sender, insert_receiver) = crossbeam::channel::unbounded::<ParseBatch>();
     {
         let poisoned = poisoned.clone();
         let first_err = first_err.clone();
@@ -1682,6 +1700,28 @@ where
         let ticker = crossbeam::channel::tick(std::time::Duration::from_millis(500));
         let mut loop_aborted = false;
         let mut parsed_tupfiles = HashSet::new();
+        let mut deferred = Vec::new();
+        let mut declared = Vec::new();
+        let mut insert =
+            |tup_link_info: TupBuildGraphSnapshot, tx: &mut TupTransaction| -> Result<()> {
+                let tup_id = tup_link_info.get_tup_id().clone();
+                insert_nodes_wrapper(
+                    tx,
+                    crossref,
+                    &rwbufs,
+                    &tup_id,
+                    tup_link_info.get_envs_to_insert(),
+                    &tup_link_info.get_nodes_to_insert(),
+                )?;
+                let (dbid, _) = crossref
+                    .get_tup_db_id(&tup_id)
+                    .ok_or_else(|| eyre!("Could not fetch db id for tupfile {}", &tup_id))?;
+                tx.unmark_modified(dbid)?;
+                insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
+                    .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;
+                parsed_tupfiles.insert(dbid);
+                Ok(())
+            };
         loop {
             crossbeam::select! {
                 recv(ticker) -> _ => {
@@ -1706,24 +1746,17 @@ where
                             break;
                         }
                     };
-                    let tup_link_info = nodes_batch;
-                    let tup_id = tup_link_info.get_tup_id().clone();
-                    insert_nodes_wrapper(
-                        tx,
-                        crossref,
-                        &rwbufs,
-                        &tup_id,
-                        tup_link_info.get_envs_to_insert(),
-                        &tup_link_info.get_nodes_to_insert(),
-                    )?;
-                    let (dbid, _) = crossref
-                        .get_tup_db_id(&tup_id)
-                        .ok_or_else(|| eyre!("Could not fetch db id for tupfile {}", &tup_id))?;
-                    tx.unmark_modified(dbid)?;
-                    //check_uniqueness_of_parent_rule(&tx.connection(), &rwbufs, &outs, crossref)?;
-                    insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
-                        .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;
-                    parsed_tupfiles.insert(dbid);
+                    match nodes_batch {
+                        ParseBatch::Ready(snapshot) => {
+                            for node in snapshot.get_nodes_to_insert() {
+                                if let NodeToInsert::GeneratedFile(path, SrcId::RuleId(rule), _) = node {
+                                    declared.push((path.clone(), rule.clone()));
+                                }
+                            }
+                            insert(snapshot, tx)?;
+                        }
+                        ParseBatch::Deferred(parsed) => deferred.push(parsed),
+                    }
                 } // end recv of insert_receiver
             } // end select
         }
@@ -1734,6 +1767,25 @@ where
             } else {
                 Ok(HashSet::new())
             };
+        }
+        // Reader connections cannot see nodes in the open write transaction. Index
+        // the declared products so a clean build sees the same inputs as a warm one.
+        if !deferred.is_empty() {
+            let mut outputs = OutputHolder::new();
+            for (path, rule) in declared {
+                outputs.add_output(&path);
+                outputs.add_children(&rwbufs.get().get_parent_id(&path), vec![path.clone()]);
+                outputs.add_parent_rule(&path, rule);
+            }
+            for parsed in &deferred {
+                outputs.merge_self_with(rwbufs.get(), &parsed.outputs)?;
+            }
+            parser.resolve_installs(&mut deferred, &mut outputs)?;
+            for parsed in deferred {
+                check_cancel()?;
+                let snapshot = graph_snapshot(&tx.connection(), parsed, &rwbufs, &poisoned)?;
+                insert(snapshot, tx)?;
+            }
         }
         Ok(parsed_tupfiles)
     }
@@ -2311,6 +2363,7 @@ fn insert_nodes(
         }
     }
     let node_cnt = nodes.len();
+    let mut missing_installs = HashSet::new();
     let sqrt_node_cnt = (node_cnt as f64).sqrt() as usize + 1;
     for (i, node_to_insert) in nodes.iter().enumerate() {
         if i % sqrt_node_cnt == 0 {
@@ -2321,6 +2374,15 @@ fn insert_nodes(
         // for an output node ensure that srcid is unique and does not conflict with existing rules
         insert_node(tx, &read_write_buf, crossref, node_to_insert)
             .wrap_err(format!("Inserting node :{:?}", node_to_insert))?;
+        // Growing a tree leaves its command unchanged. Newly declared outputs
+        // start as unborn, so the normal deleted-output scan cannot dirty it.
+        if let NodeToInsert::GeneratedFile(_, SrcId::RuleId(rule), None) = node_to_insert {
+            if read_write_buf.get_rule(rule).get_flags().contains(tupparser::INSTALL_FLAG)
+                && missing_installs.insert(rule)
+            {
+                tx.mark_modified(crossref.get_rule_db_id_ok(rule)?.0, &Rule)?;
+            }
+        }
     }
 
     for env_var in envs_to_insert.iter() {

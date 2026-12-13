@@ -332,13 +332,15 @@ impl DynDepTracker {
                 let opcode = event.opcode();
                 const MAP_FILE_OPCODE: u8 = 37;
                 const CREATE_OPCODE: u8 = 64;
+                // FileIo_DirEnum. A directory change notification (77) isn't a listing.
+                const DIR_ENUM_OPCODE: u8 = 72;
                 const OPERATION_END_OPCODE: u8 = 76;
                 let header_pid = event.process_id();
                 let is_tracked = |pid| {
                     pid != root_process_id && processtreeids_disc_io.contains(&pid)
                 };
                 if !matches!(opcode, 0 | 32 | 35 | 36 | MAP_FILE_OPCODE | 66 | OPERATION_END_OPCODE)
-                    && !(is_tracked(header_pid) && matches!(opcode, 64 | 67..=70))
+                    && !(is_tracked(header_pid) && matches!(opcode, 64 | 67..=70 | DIR_ENUM_OPCODE))
                 {
                     return;
                 }
@@ -443,6 +445,7 @@ impl DynDepTracker {
                     return;
                 } else {
                     let kind = match opcode {
+                        DIR_ENUM_OPCODE => EventType::DirectoryEnumeration,
                         67 => EventType::Read,
                         68 => EventType::Write,
                         70 => EventType::Delete,

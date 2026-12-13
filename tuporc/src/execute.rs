@@ -1545,6 +1545,7 @@ impl<'b> IoConn<'b> {
             | EventType::Write
             | EventType::Delete
             | EventType::MapFile
+            | EventType::DirectoryEnumeration
             | EventType::CreateOrOverwrite => {
                 // only add paths relative to root
                 if let Some(rel_path) = pathdiff::diff_paths(Path::new(file_path.as_str()), root) {
