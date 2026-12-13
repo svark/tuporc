@@ -111,6 +111,25 @@ pub trait LibSqlQueries {
 
     fn compute_glob_sha(&self, glob_id: i64) -> DbResult<String>;
 
+    fn hash_glob_matches(&self, directory: &Path, pattern: &str) -> DbResult<String> {
+        let mut hasher = Sha256::new();
+        hasher.update(db_path_str(directory).as_bytes());
+        self.fetch_glob_matches(
+            directory,
+            pattern,
+            |node| {
+                hasher.update(node.get_name().as_bytes());
+                Ok(())
+            },
+            IOClass::File as _,
+        )?;
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
+    }
+
     fn fetch_maybe_changed_globs<F: FnMut(i64) -> DbResult<()>>(&self, f: F) -> DbResult<()>;
 
     fn fetch_modified_globs(&self) -> DbResult<Vec<(i64, String)>>;
@@ -456,35 +475,10 @@ impl LibSqlQueries for rusqlite::Connection {
         Ok(())
     }
     fn compute_glob_sha(&self, glob_id: i64) -> DbResult<String> {
-        let mut sha = String::new();
-        let mut hasher = Sha256::new();
-        self.for_node_with_id(glob_id, |n: Node| {
-            let glob_name = n.get_name();
-            let glob_dir_pattern = n.get_display_str();
-            let glob_dir_id = n.get_dir();
-            let path = self.fetch_dirpath(glob_dir_id)?;
-            let parent = path.as_path();
-            let db_path = db_path_str(parent);
-            hasher.update(db_path.as_str().as_bytes());
-
-            self.fetch_glob_matches(
-                &path,
-                &format!("{}/{}", glob_dir_pattern, glob_name),
-                |matching_node: Node| {
-                    hasher.update(matching_node.get_name().as_bytes()); // name here is the full path from build root
-                    Ok(())
-                },
-                IOClass::File as _,
-            )?;
-            let new_sha = hasher
-                .finalize_reset()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
-            sha = new_sha;
-            Ok(())
-        })?;
-        Ok(sha)
+        let Some(glob) = self.fetch_node_by_id(glob_id)? else {
+            return Ok(String::new());
+        };
+        self.hash_glob_matches(&self.fetch_dirpath(glob.get_dir())?, glob.get_name())
     }
     fn fetch_maybe_changed_globs<F: FnMut(i64) -> DbResult<()>>(&self, mut f: F) -> DbResult<()> {
         self.fetch_maybe_changed_globs_inner(|row| {

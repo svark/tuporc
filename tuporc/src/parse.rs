@@ -30,9 +30,7 @@ use tupparser::buffers::PathBuffers;
 use tupparser::buffers::{GlobPath, InputResolvedType, MatchingPath, NormalPath, SelOptions};
 use tupparser::decode::{OutputHandler, PathDiscovery, PathSearcher};
 use tupparser::errors::Error;
-use tupparser::transform::{
-    compute_dir_hash, compute_glob_hash, compute_hash, StatementsToResolve,
-};
+use tupparser::transform::{compute_dir_hash, compute_hash, StatementsToResolve};
 use tupparser::{
     EnvDescriptor, GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RuleDescriptor,
     RuleRefDescriptor, TaskDescriptor, TupPathDescriptor,
@@ -126,7 +124,8 @@ impl NodeToInsert {
                 .get_path(p)
                 .file_name()
                 .to_string(),
-            NodeToInsert::Glob(g, _, _) => read_write_buffer_objects.get_name(g),
+            // Preserve the entire relative pattern so **/* and * have distinct nodes.
+            NodeToInsert::Glob(g, _, _) => read_write_buffer_objects.get().get_glob_name(g),
             NodeToInsert::ExcludedFile(e) => read_write_buffer_objects.get_name(e),
             NodeToInsert::Dir(p, _) => read_write_buffer_objects.get_name(p),
             NodeToInsert::DirGen(p, _) => read_write_buffer_objects.get_name(p),
@@ -236,7 +235,6 @@ impl NodeToInsert {
                 display
             }
             NodeToInsert::Env(e) => read_write_buffer_objects.get_env_value(e),
-            NodeToInsert::Glob(g, _, _) => read_write_buffer_objects.get_recursive_glob_str(g),
             _ => "".to_string(),
         }
     }
@@ -283,7 +281,11 @@ impl NodeToInsert {
             sha
         };
         let compute_sha_for_glob = |p: &PathDescriptor| {
-            let sha = compute_glob_hash(&ConnWrapper::new(conn), path_buffers, p).ok();
+            let prefix = path_buffers.get_glob_prefix(p);
+            let pattern = path_buffers.get_glob_name(p);
+            let sha = conn
+                .hash_glob_matches(path_buffers.get_path_ref(&prefix), &pattern)
+                .ok();
             debug!("sha for {:?} is {:?}", p, sha);
             sha
         };

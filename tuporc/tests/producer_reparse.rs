@@ -146,6 +146,50 @@ fn imported_environment_values_are_available_during_parse() {
 }
 
 #[test]
+fn install_prefix_persists_on_expanded_rules_and_can_be_removed() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-install-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    fs::write(root.0.join("source.txt"), "source").unwrap();
+    let tupfile = root.0.join("Tupfile");
+    let rules = concat!(
+        "EXEC := app.exe\nCP := cp\nINSTALL_DIR := bin\n",
+        ": source.txt |> build %f %o |> $(EXEC)\n",
+        "install : $(EXEC) |> $(CP) -f %f %o |> $(INSTALL_DIR)/%b\n",
+        "!copy = |> ^p Copy %f^ cp %f %o |>\n",
+        "install : foreach source.txt |> !copy |> share/%b\n",
+    );
+    fs::write(&tupfile, rules).unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let flags = |path: &str| {
+        let output = conn.fetch_node_by_path(path).unwrap();
+        let owner = conn.fetch_parent_rule(output.get_id()).unwrap();
+        conn.fetch_flags(owner).unwrap()
+    };
+    assert_eq!(flags("./app.exe"), "");
+    assert_eq!(flags("./bin/app.exe"), "i");
+    assert_eq!(flags("./share/source.txt"), "pi");
+    let pending = conn.fetch_rules_to_run().unwrap();
+    assert!(pending
+        .iter()
+        .any(|rule| rule.get_name() == "cp -f app.exe bin/app.exe" && rule.get_flags() == "i"));
+
+    fs::write(&tupfile, rules.replace("install :", ":")).unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    assert_eq!(flags("./bin/app.exe"), "");
+    assert_eq!(flags("./share/source.txt"), "p");
+}
+
+#[test]
 fn reparse_replaces_obsolete_producer_but_rejects_second_owner() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(
@@ -737,6 +781,79 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     .unwrap();
     groups.sort();
     assert_eq!(groups, ["a_lib", "b_lib"]);
+}
+
+#[test]
+fn tree_copy_tracks_files_and_reparses_on_membership_changes() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let root = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-tree-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    let source = root.0.join("src/resources");
+    fs::create_dir_all(source.join("icons")).unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        concat!(
+            "CP := cp\nSOURCE_DIR := src\nDEST_DIR := install\n",
+            ": $(tree $(SOURCE_DIR)/resources) \\\n",
+            "    |> $(CP) -rf $(SOURCE_DIR)/resources $(DEST_DIR) \\\n",
+            "    |> $(tree $(DEST_DIR)/resources)\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["init"]));
+    assert_success(tuporc(&root.0, &["parse"]));
+
+    let check = |paths: &[&str]| {
+        assert_success(tuporc(&root.0, &["parse"]));
+        let db = root.0.join(".tup/db");
+        let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+        let conn = pool.get().unwrap();
+        let out = conn.fetch_node_by_path("./install/resources/logo").unwrap();
+        let dir = conn.fetch_dirid_by_path("./src/resources").unwrap();
+        let glob = conn.fetch_node_by_dir_and_name(dir, "**/*").unwrap();
+        let producer = conn.fetch_parent_rule(out.get_id()).unwrap();
+        let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
+        assert_eq!(rule.get_name(), "cp -rf src/resources install");
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        conn.for_each_rule_input(producer, |node| {
+            inputs.push(node.get_name().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        conn.for_each_rule_output(producer, |node| {
+            outputs.push(node.get_name().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        inputs.sort();
+        outputs.sort();
+        let expected = |base: &str| {
+            paths
+                .iter()
+                .map(|path| format!("./{base}/resources/{path}"))
+                .collect::<Vec<_>>()
+        };
+        let mut expected_inputs = vec!["./Tupfile".to_owned()];
+        expected_inputs.extend(expected("src"));
+        assert_eq!(inputs, expected_inputs);
+        assert_eq!(outputs, expected("install"));
+        let hash = conn.compute_glob_sha(glob.get_id()).unwrap();
+        assert_eq!(hash, conn.fetch_saved_nodesha256(glob.get_id()).unwrap());
+        hash
+    };
+    fs::write(source.join("logo"), "top").unwrap();
+    fs::write(source.join("icons/logo"), "nested").unwrap();
+    let before = check(&["icons/logo", "logo"]);
+    fs::create_dir_all(source.join("new/sub")).unwrap();
+    fs::write(source.join("new/sub/a file.txt"), "added").unwrap();
+    let after = check(&["icons/logo", "logo", "new/sub/a file.txt"]);
+    assert_ne!(before, after);
+    fs::remove_file(source.join("icons/logo")).unwrap();
+    check(&["logo", "new/sub/a file.txt"]);
 }
 
 #[test]

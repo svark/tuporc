@@ -341,8 +341,9 @@ pub(crate) fn execute_targets(
     root: PathBuf,
     exec_options: &ExecOptions,
 ) -> Result<()> {
-    let io_conn = start_io_connection(1)?.get()?;
-    io_conn
+    let io_pool = start_io_connection(1)?;
+    io_pool
+        .get()?
         .reset_dynamic_io()
         .wrap_err("Clearing trace events from previous updates")?;
 
@@ -386,7 +387,7 @@ pub(crate) fn execute_targets(
     };
     let mut rule_nodes = tup_connection.fetch_rules_to_run()?;
     rule_nodes.extend(tup_connection.fetch_tasks_to_run()?);
-    let rule_nodes = rule_nodes
+    let mut rule_nodes = rule_nodes
         .into_iter()
         .map(f)
         .collect::<DbResult<Vec<Node>>>()?;
@@ -399,17 +400,74 @@ pub(crate) fn execute_targets(
         return Err(eyre!("No rules found for targets: {:?}", target));
     }
     drop(tup_connection);
-    let _ = exec_nodes_to_run(
-        connection_pool.clone(),
-        rule_nodes,
-        &node_bimap,
-        &dag,
-        root.as_path(),
-        &target_ids,
-        &exec_options,
-        io_conn,
-    )?;
+    rule_nodes.retain(|rule| rule_is_requested(rule.get_id(), &target_ids, &node_bimap, &dag));
+    if rule_nodes.is_empty() {
+        crate::build_log::stdout(format_args!("No rules to run!"));
+        return Ok(());
+    }
+    execute_rule_phases(rule_nodes, &node_bimap, &dag, |phase, rules| {
+        let io_conn = io_pool.get()?;
+        if phase == RulePhase::Install {
+            // Each trace session can reuse process IDs and generation numbers.
+            io_conn.reset_dynamic_io()?;
+            crate::build_log::stdout(format_args!("Executing install rules"));
+        }
+        exec_nodes_to_run(
+            connection_pool.clone(),
+            rules,
+            &node_bimap,
+            &dag,
+            &root,
+            exec_options,
+            io_conn,
+        )
+    })
+}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RulePhase {
+    Build,
+    Install,
+}
+
+fn execute_rule_phases(
+    rules: Vec<Node>,
+    nodes: &BiHashMap<i32, N>,
+    dag: &IncrementalTopo,
+    mut execute: impl FnMut(RulePhase, Vec<Node>) -> Result<()>,
+) -> Result<()> {
+    let (install, build): (Vec<_>, Vec<_>) = rules
+        .into_iter()
+        .partition(|rule| rule.get_flags().contains(tupparser::INSTALL_FLAG));
+
+    // A phase boundary must never reverse a dependency through a file or group.
+    if !install.is_empty() && !build.is_empty() {
+        let consumers: HashMap<_, _> = build.iter().map(|r| (r.get_id() as i32, r)).collect();
+        for producer in &install {
+            let Some(node) = nodes.get_by_left(&(producer.get_id() as i32)) else {
+                continue;
+            };
+            for (_, descendant) in dag.descendants_unsorted(node)? {
+                if let Some(consumer) = nodes
+                    .get_by_right(&descendant)
+                    .and_then(|id| consumers.get(id))
+                {
+                    return Err(eyre!(
+                        "Regular rule '{}' depends on install rule '{}'",
+                        rule_label(consumer),
+                        rule_label(producer)
+                    ));
+                }
+            }
+        }
+    }
+    // Execution returns only after trace verification, even with -k.
+    if !build.is_empty() {
+        execute(RulePhase::Build, build)?;
+    }
+    if !install.is_empty() {
+        execute(RulePhase::Install, install)?;
+    }
     Ok(())
 }
 
@@ -832,11 +890,10 @@ fn execute_rule(
 
 fn exec_nodes_to_run(
     connection_pool: TupConnectionPool,
-    rule_nodes: Vec<Node>,
+    mut valid_rules: Vec<Node>,
     fwd_refs: &BiMap<i32, incremental_topo::Node>,
     dag: &IncrementalTopo,
     root: &Path,
-    target_ids: &HashSet<i64>,
     exec_options: &ExecOptions,
     io_conn: TupConnection,
 ) -> Result<()> {
@@ -850,12 +907,6 @@ fn exec_nodes_to_run(
     let (trace_sender, trace_receiver) = crossbeam::channel::unbounded();
     let (completed_child_id_sender, completed_child_id_receiver) = crossbeam::channel::unbounded();
     let (spawned_child_id_sender, spawned_child_id_receiver) = crossbeam::channel::unbounded();
-    let mut valid_rules = rule_nodes;
-    valid_rules.retain(|rule| rule_is_requested(rule.get_id(), target_ids, fwd_refs, dag));
-    if valid_rules.is_empty() {
-        crate::build_log::stdout(format_args!("No rules to run!"));
-        return Ok(());
-    }
     let mut topo_order = HashMap::new();
     let rule_ids = valid_rules
         .iter()
@@ -863,11 +914,12 @@ fn exec_nodes_to_run(
         .collect::<std::collections::BTreeSet<i32>>();
     for r in valid_rules.iter() {
         let id = r.get_id() as i32;
+        // Rules without file links can still run in the first batch of their phase.
+        topo_order.entry(id).or_insert(0);
         debug!("checking rule {} descendants in dag", id);
         fwd_refs
             .get_by_left(&id)
             .map(|rule_node_in_dag| -> Result<()> {
-                let _ = topo_order.entry(id).or_insert(0);
                 dag.descendants_unsorted(rule_node_in_dag)
                     .map(|x| {
                         x.for_each(|(order, ref dag_node)| {
@@ -1936,6 +1988,56 @@ mod execution_progress_tests {
         let result = verify_node_io(pid, generation, rule, name, io, &mut batch, &mut ObservedPathNodes::new(), None)?;
         batch.commit()?;
         result
+    }
+
+    #[test]
+    fn install_waits_for_all_build_rules_and_skips_failed_builds() {
+        let mut dag = IncrementalTopo::new();
+        let mut nodes = BiHashMap::new();
+        for id in 1..=4 {
+            nodes.insert(id, dag.add_node());
+        }
+        // Build 1 produces file 2 for install 3. Build 4 is independent.
+        let node = |id| nodes.get_by_left(&id).unwrap();
+        dag.add_dependency(node(1), node(2)).unwrap();
+        dag.add_dependency(node(2), node(3)).unwrap();
+        let rule = |id, flags: &str| {
+            Node::new_rule(id, 1, format!("rule {id}"), String::new(), flags.into(), 1)
+        };
+        let rules = || vec![rule(3, "pi"), rule(1, ""), rule(4, "p")];
+        let mut calls = Vec::new();
+        execute_rule_phases(rules(), &nodes, &dag, |phase, batch| {
+            calls.push((phase, batch.iter().map(Node::get_id).collect::<Vec<_>>()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                (RulePhase::Build, vec![1, 4]),
+                (RulePhase::Install, vec![3])
+            ]
+        );
+
+        let error = execute_rule_phases(rules(), &nodes, &dag, |phase, _| {
+            assert_eq!(phase, RulePhase::Build);
+            Err(eyre!("verification failed"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "verification failed");
+
+        let error = execute_rule_phases(vec![rule(3, "i")], &nodes, &dag, |phase, _| {
+            assert_eq!(phase, RulePhase::Install);
+            Err(eyre!("install failed"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "install failed");
+
+        let error = execute_rule_phases(vec![rule(1, "i"), rule(3, "")], &nodes, &dag, |_, _| {
+            panic!("invalid dependency should fail before any rules run")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("depends on install rule"));
     }
 
     #[test]
