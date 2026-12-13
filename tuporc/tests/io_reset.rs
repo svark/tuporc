@@ -24,6 +24,70 @@ fn assert_success(output: Output) {
 }
 
 #[test]
+fn update_reports_phase_timings_when_requested() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "tuporc-timings-{}-{}",
+        std::process::id(),
+        timestamp.as_nanos()
+    )));
+    fs::create_dir(&fixture.0).unwrap();
+    let tuporc = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tuporc"))
+            .args(args)
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap()
+    };
+    let elapsed_seconds = |field: &str, label: &str| {
+        let elapsed = field
+            .strip_prefix(label)
+            .unwrap()
+            .strip_suffix('s')
+            .unwrap();
+        elapsed.parse::<f64>().unwrap()
+    };
+    let summary_prefix = "Build timings: ";
+    assert_success(tuporc(&["init"]));
+
+    let output = tuporc(&["upd"]);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(summary_prefix));
+    assert_success(output);
+
+    let output = tuporc(&["upd", "--timings", "--log-file", "build.log"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let summary = stdout.lines().last().unwrap();
+    let phases: Vec<_> = summary
+        .strip_prefix(summary_prefix)
+        .unwrap()
+        .split(", ")
+        .collect();
+    assert_eq!(phases.len(), 4, "{summary}");
+    let total = elapsed_seconds(phases[3], "total ");
+    for (field, label) in phases.iter().zip(["scan ", "parse ", "target runs "]) {
+        let elapsed = elapsed_seconds(field, label);
+        assert!((0.0..=total).contains(&elapsed), "{summary}");
+    }
+    let log = fs::read_to_string(fixture.0.join("build.log")).unwrap();
+    assert_eq!(log.lines().last(), Some(summary));
+    assert_success(output);
+
+    let output = tuporc(&["upd", "--timings", "--skip-scan"]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Build timings: scan skipped, parse "));
+    assert_success(output);
+
+    fs::write(fixture.0.join("Tupfile.lua"), "error('broken Lua rule')\n").unwrap();
+    let output = tuporc(&["upd", "--timings"]);
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let summary = stdout.lines().last().unwrap();
+    assert!(summary.starts_with(summary_prefix), "{stdout}");
+    let (phases, total) = summary.rsplit_once(", ").unwrap();
+    assert!(phases.ends_with(", target runs not run"), "{stdout}");
+    assert!(elapsed_seconds(total, "total ") >= 0.0, "{stdout}");
+}
+
+#[test]
 fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let fixture = Fixture(std::env::temp_dir().join(format!(
@@ -114,8 +178,16 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
     assert!(!missing.status.success());
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("Target not found: missing-target"), "{stderr}");
+    assert!(
+        !stderr.lines().any(|line| line.trim() == "Location:"),
+        "{stderr}"
+    );
     let contents = fs::read_to_string(&log).unwrap();
     assert!(contents.contains("Target not found: missing-target"));
+    assert!(
+        !contents.lines().any(|line| line.trim() == "Location:"),
+        "{contents}"
+    );
     assert!(!contents.contains("Updating db new-target"));
 
     conn.insert_trace("current.obj", 42, 0, 2, 0).unwrap();

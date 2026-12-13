@@ -265,41 +265,12 @@ fn trace_client(
     })
 }
 
-// Windows locks a running image. Give the daemon its own file beside the build.
 fn stage_daemon(exe: &Path, sign_in: &str) -> io::Result<PathBuf> {
-    let directory = exe.with_file_name("etw-daemon").join(sign_in);
-    fs::create_dir_all(&directory)?;
-    for entry in fs::read_dir(&directory)? {
-        let path = entry?.path();
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("tuporc-etw-daemon-") && name.ends_with(".exe"))
-        {
-            // An older daemon may still be draining active sessions.
-            let _ = fs::remove_file(path);
-        }
-    }
-
-    let mut source = File::open(exe)?;
-    let pid = std::process::id();
-    let mut index = 0;
-    loop {
-        let path = directory.join(format!("tuporc-etw-daemon-{pid}-{index}.exe"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut image) => {
-                let copied = io::copy(&mut source, &mut image);
-                drop(image);
-                if let Err(error) = copied {
-                    let _ = fs::remove_file(&path);
-                    return Err(error);
-                }
-                return Ok(path);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => index += 1,
-            Err(error) => return Err(error),
-        }
-    }
+    super::stage_background_executable(
+        exe,
+        &exe.with_file_name("etw-daemon").join(sign_in),
+        "tuporc-etw-daemon-",
+    )
 }
 
 pub(super) fn with_peer<T>(

@@ -1,5 +1,5 @@
 use std::env;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
@@ -40,6 +40,46 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 mod daemon;
 pub(crate) use daemon::{manage_daemon, trace_daemon, DaemonAction};
+
+// Windows locks a running executable. Give background processes their own images.
+pub(crate) fn stage_background_executable(
+    exe: &Path,
+    directory: &Path,
+    prefix: &str,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(directory)?;
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(prefix) && name.ends_with(".exe"))
+        {
+            // An older process may still be exiting.
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    let mut source = File::open(exe)?;
+    let pid = std::process::id();
+    let mut index = 0;
+    loop {
+        let path = directory.join(format!("{prefix}{pid}-{index}.exe"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut image) => {
+                let copied = io::copy(&mut source, &mut image);
+                drop(image);
+                if let Err(error) = copied {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const TRACE_DRAIN_TIMEOUT_MS: u32 = 60_000;

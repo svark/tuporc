@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam::channel::unbounded;
 use eyre::{bail, Context, Result};
@@ -17,7 +17,7 @@ use tupdb::queries::LibSqlQueries;
 use tupparser::buffers::{BufferObjects, PathBuffers};
 
 use crate::parse::{cancel_flag, insert_path, remove_path_tx, CrossRefMaps};
-use crate::scan::{build_ignore, scan_root};
+use crate::scan::{build_ignore, scan_root, TUP_CONFIG};
 use crate::TermProgress;
 
 const MONITOR_LOCK: &str = ".tup/mon_lock";
@@ -25,6 +25,9 @@ const WORKSPACE_LOCK: &str = ".tup/workspace_lock";
 const READY_LOCK: &str = ".tup/mon_ready";
 const CONTROL_LOCK: &str = ".tup/mon_control";
 const MONITOR_LOG: &str = ".tup/monitor.log";
+const SYNC_PREFIX: &str = "monitor-sync-";
+const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+const SYNC_POLL: Duration = Duration::from_millis(10);
 const POLL: Duration = Duration::from_millis(250);
 
 #[derive(clap::Subcommand)]
@@ -113,6 +116,34 @@ fn print_state(root: &Path, state: State) {
     println!("Workspace monitor is {status} in {}", root.display());
 }
 
+pub(crate) fn synchronize(root: &Path) -> Result<Option<Duration>> {
+    if state(root)? != State::Running {
+        return Ok(None);
+    }
+
+    // The request goes through the same filesystem watcher as source changes.
+    // The monitor acknowledges it only after committing preceding events.
+    let started = Instant::now();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!("{SYNC_PREFIX}{}-{nonce}.request", std::process::id());
+    let request = root.join(".tup").join(name);
+    let reply = request.with_extension("ack");
+    File::create_new(&request)?;
+    while started.elapsed() < SYNC_TIMEOUT {
+        if reply.is_file() {
+            let _ = fs::remove_file(&reply);
+            return Ok(Some(started.elapsed()));
+        }
+        thread::sleep(SYNC_POLL);
+    }
+    let _ = fs::remove_file(&request);
+    let _ = fs::remove_file(&reply);
+    Ok(None)
+}
+
 fn start(root: &Path, pool_size: u32) -> Result<()> {
     #[cfg(windows)]
     crate::elevation::require_unelevated()?;
@@ -131,7 +162,15 @@ fn start(root: &Path, pool_size: u32) -> Result<()> {
         .create(true)
         .append(true)
         .open(root.join(MONITOR_LOG))?;
-    let mut command = Command::new(current_exe()?);
+    let exe = current_exe()?;
+    #[cfg(windows)]
+    let exe = crate::elevation::stage_background_executable(
+        &exe,
+        &root.join(".tup/monitor-bin"),
+        "tuporc-monitor-",
+    )
+    .wrap_err("Could not stage the workspace monitor executable")?;
+    let mut command = Command::new(&exe);
     command
         .args(["--db-pool-size", &pool_size.to_string(), "monitor", "run"])
         .current_dir(root)
@@ -169,6 +208,10 @@ fn start(root: &Path, pool_size: u32) -> Result<()> {
 
     let mut child = command
         .spawn()
+        .inspect_err(|_| {
+            #[cfg(windows)]
+            let _ = fs::remove_file(&exe);
+        })
         .wrap_err("Could not launch the workspace monitor")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -259,19 +302,18 @@ fn run(root: &Path, pool_size: u32) -> Result<()> {
     println!("Monitoring {}", root.display());
 
     let buffer = BufferObjects::new(root.to_path_buf());
-    let mut pending = BTreeSet::new();
-    let mut rescan = false;
+    let mut changes = Changes::default();
     while !should_stop(&conn)? {
         loop {
-            let event = if pending.is_empty() && !rescan {
+            let event = if changes.is_empty() {
                 events.recv_timeout(POLL).ok()
             } else {
                 events.try_recv().ok()
             };
             let Some(event) = event else { break };
-            collect_changes(event, root, &ignore, &mut pending, &mut rescan);
+            collect_changes(event, root, &ignore, &mut changes);
             // A continuously active workspace must not delay a stop request.
-            if !pending.is_empty() || rescan {
+            if !changes.is_empty() {
                 break;
             }
             if should_stop(&conn)? {
@@ -279,9 +321,9 @@ fn run(root: &Path, pool_size: u32) -> Result<()> {
             }
         }
         for event in events.try_iter().take(1024) {
-            collect_changes(event, root, &ignore, &mut pending, &mut rescan);
+            collect_changes(event, root, &ignore, &mut changes);
         }
-        if pending.is_empty() && !rescan {
+        if changes.is_empty() {
             continue;
         }
         if !acquire(&workspace_lock)? {
@@ -289,60 +331,85 @@ fn run(root: &Path, pool_size: u32) -> Result<()> {
             continue;
         }
 
-        if !rescan {
-            rescan = apply_changes(&mut conn, root, &buffer, &pending)?;
+        if !changes.rescan && !changes.paths.is_empty() {
+            changes.rescan = apply_changes(&mut conn, root, &buffer, &changes.paths)?;
         }
-        if rescan {
+        if changes.rescan {
             ignore = build_ignore(root)?;
             drop(conn);
             scan_root(root, pool.clone(), &progress)?;
             conn = pool.get()?;
             create_dirpathbuf_temptable(&mut conn)?;
         }
-        pending.clear();
-        rescan = false;
+        for request in changes.requests {
+            // A timed-out updater may already have removed its request.
+            if let Err(error) = fs::rename(&request, request.with_extension("ack")) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    log::warn!("Could not acknowledge monitor request: {error}");
+                }
+            }
+        }
+        changes = Changes::default();
         workspace_lock.unlock()?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Changes {
+    paths: BTreeSet<PathBuf>,
+    requests: BTreeSet<PathBuf>,
+    rescan: bool,
+}
+
+impl Changes {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.requests.is_empty() && !self.rescan
+    }
 }
 
 fn collect_changes(
     event: notify::Result<Event>,
     root: &Path,
     ignore: &Gitignore,
-    pending: &mut BTreeSet<PathBuf>,
-    rescan: &mut bool,
+    changes: &mut Changes,
 ) {
     let event = match event {
         Ok(event) => event,
         Err(error) => {
             log::warn!("Workspace watch failed: {error}");
-            *rescan = true;
+            changes.rescan = true;
             return;
         }
     };
-    if event.need_rescan() {
-        *rescan = true;
-    }
-    if !matches!(
-        event.kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-    ) {
-        return;
-    }
-    for path in event.paths {
-        let Ok(path) = path.strip_prefix(root) else {
+    changes.rescan |= event.need_rescan();
+    for absolute in event.paths {
+        let Ok(path) = absolute.strip_prefix(root) else {
             continue;
         };
-        if path == Path::new(".tupignore") {
-            *rescan = true;
+        if path.starts_with(".tup") {
+            if matches!(event.kind, EventKind::Any | EventKind::Create(_))
+                && path.parent() == Some(Path::new(".tup"))
+                && path.file_name().and_then(|name| name.to_str()).is_some_and(
+                    |name| name.starts_with(SYNC_PREFIX) && name.ends_with(".request"),
+                )
+            {
+                changes.requests.insert(absolute);
+            }
+            continue;
+        }
+        if !matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+        ) {
+            continue;
+        }
+        if path == Path::new(".tupignore") || path == Path::new(TUP_CONFIG) {
+            changes.rescan = true;
         } else if !path.as_os_str().is_empty()
-            && !path.starts_with(".tup")
-            && !ignore
-                .matched_path_or_any_parents(path, root.join(path).is_dir())
-                .is_ignore()
+            && !ignore.matched_path_or_any_parents(path, absolute.is_dir()).is_ignore()
         {
-            pending.insert(Path::new(".").join(path));
+            changes.paths.insert(Path::new(".").join(path));
         }
     }
 }

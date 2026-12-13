@@ -166,20 +166,33 @@ fn monitored_header_schedules_compile_and_link_without_reparsing() {
         conn.unmark_modified(rule.get_id()).unwrap();
     }
     fs::write(&header, "changed header").unwrap();
-    wait_for(|| {
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM ModifyList JOIN Node USING (id) WHERE name = 'input.h')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap()
-    });
-
-    workspace.run(root, &["parse", "--skip-scan"]);
+    workspace.run(root, &["parse"]);
     let rules = conn.fetch_rules_to_run().unwrap();
     let mut commands = rules.iter().map(|rule| rule.get_name()).collect::<Vec<_>>();
     commands.sort_unstable();
     assert_eq!(commands, ["echo compile > out.o", "echo link > out.lib"]);
+}
+
+#[test]
+fn update_skips_the_scan_with_a_running_monitor() {
+    let workspace = Workspace::new();
+    let root = &workspace.0;
+
+    let output = workspace.run(root, &["upd", "--timings"]);
+    let timing = String::from_utf8_lossy(&output.stdout);
+    assert!(timing.contains("Build timings: scan "), "{timing}");
+    assert!(!timing.contains("scan skipped"), "{timing}");
+
+    workspace.run(root, &["monitor", "start"]);
+    wait_for(|| workspace.status().contains("monitor is running"));
+    #[cfg(windows)]
+    assert!(fs::read_dir(root.join(".tup/monitor-bin"))
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("tuporc-monitor-")));
+
+    let output = workspace.run(root, &["upd", "--timings"]);
+    let timing = String::from_utf8_lossy(&output.stdout);
+    assert!(timing.contains("scan skipped (monitor sync"), "{timing}");
 }
 
 #[test]

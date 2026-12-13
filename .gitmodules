@@ -1,6 +1,3 @@
 [submodule "tuprs"]
 	path = tuprs
 	url = https://github.com/svark/tuprs
-[submodule "tuplua"]
-	path = tuplua
-	url = https://github.com/svark/lua-src-rs

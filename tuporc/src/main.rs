@@ -21,7 +21,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use eyre::{eyre, Context, Result};
@@ -278,6 +279,10 @@ enum Action {
         /// Write build messages to this path relative to the workspace root.
         #[arg(long)]
         log_file: Option<PathBuf>,
+
+        /// Print elapsed times for scanning, parsing, and running targets.
+        #[arg(long)]
+        timings: bool,
     },
     #[cfg(windows)]
     #[clap(about = "Manage the per-sign-in ETW daemon")]
@@ -312,11 +317,61 @@ fn is_tupfile<S: AsRef<str>>(s: S) -> bool {
     s.as_ref().eq("Tupfile") || s.as_ref().eq("Tupfile.lua")
 }
 
-fn main() -> Result<()> {
-    run().inspect_err(|error| build_log::line(format_args!("Error: {error:?}")))
+#[derive(Default)]
+struct BuildTimings {
+    skip_scan: bool,
+    monitor_sync: Option<Duration>,
+    scan: Option<Duration>,
+    parse: Option<Duration>,
+    targets: Option<Duration>,
 }
 
-fn run() -> Result<()> {
+impl BuildTimings {
+    fn measure<T>(elapsed: &mut Option<Duration>, phase: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = phase();
+        *elapsed = Some(start.elapsed());
+        result
+    }
+
+    fn print(&self, total: Duration) {
+        let format_elapsed = |elapsed: Option<Duration>| match elapsed {
+            Some(duration) => format!("{:.3}s", duration.as_secs_f64()),
+            None => "not run".to_owned(),
+        };
+        let scan = if let Some(sync) = self.monitor_sync {
+            format!("skipped (monitor sync {:.3}s)", sync.as_secs_f64())
+        } else if self.skip_scan {
+            "skipped".to_owned()
+        } else {
+            format_elapsed(self.scan)
+        };
+        build_log::stdout(format_args!(
+            "Build timings: scan {scan}, parse {}, target runs {}, total {:.3}s",
+            format_elapsed(self.parse),
+            format_elapsed(self.targets),
+            total.as_secs_f64(),
+        ));
+    }
+}
+
+fn main() -> ExitCode {
+    let start = Instant::now();
+    let mut timings = None;
+    let status = match run(&mut timings) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            build_log::stderr(format_args!("Error: {error:#}"));
+            ExitCode::FAILURE
+        }
+    };
+    if let Some(timings) = timings {
+        timings.print(start.elapsed());
+    }
+    status
+}
+
+fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
     let args = Args::parse();
     #[cfg(windows)]
     if let Some(bootstrap) = args.trace_helper {
@@ -337,6 +392,7 @@ fn run() -> Result<()> {
             skip_scan: false,
             timeout: 3600,
             log_file: None,
+            timings: false,
         })
     }) {
         match act {
@@ -409,22 +465,18 @@ fn run() -> Result<()> {
                     );
                 }
 
-                let _parse_lock = lock_for_build(&root)?;
+                let (_build_lock, _workspace_lock, monitor_sync) =
+                    lock_for_update(&root, skip_scan)?;
+                let skip_scan = skip_scan || monitor_sync.is_some();
                 let pool = start_tup_connection(args.db_pool_size)
                     .wrap_err("Parse action: could not establish connection to .tup/db")?;
                 let tupfiles = {
                     let term_progress = TermProgress::new("Scanning ");
-                    let tupfiles = scan_and_get_modified_tupfiles(
-                        &root,
-                        pool.clone(),
-                        &term_progress,
-                        skip_scan,
-                        &target,
-                    )
-                    .inspect_err(|e| {
-                        term_progress.abandon_main(format!("Scan failed with error:{}", e))
-                    })?;
-                    tupfiles
+                    scan_for_modified_tupfiles(&root, &pool, &term_progress, skip_scan)
+                        .and_then(|()| get_modified_tupfiles(&pool, &target))
+                        .inspect_err(|e| {
+                            term_progress.abandon_main(format!("Scan failed with error:{}", e))
+                        })?
                 };
                 parse_tupfiles_in_db(pool, tupfiles, root.as_path(), keep_going)?;
             }
@@ -435,11 +487,13 @@ fn run() -> Result<()> {
                 skip_scan,
                 timeout,
                 log_file,
+                timings,
             } => {
                 #[cfg(windows)]
                 elevation::require_unelevated()?;
                 let root = change_root_update_targets(&mut target)?;
-                let _build_lock = lock_for_build(&root)?;
+                let (_build_lock, _workspace_lock, monitor_sync) =
+                    lock_for_update(&root, skip_scan)?;
                 if let Some(path) = log_file {
                     let path = root.join(path);
                     build_log::start(&path)
@@ -447,6 +501,12 @@ fn run() -> Result<()> {
                 }
                 build_log::stdout(format_args!("Updating db {}", target.join(" ")));
                 let term_progress = TermProgress::new("Building ");
+                let mut build_timings = BuildTimings {
+                    skip_scan,
+                    monitor_sync,
+                    ..BuildTimings::default()
+                };
+                let skip_scan = skip_scan || monitor_sync.is_some();
                 {
                     let connection_pool = start_tup_connection(args.db_pool_size)
                         .wrap_err("Update action: could not establish connection to .tup/db")?;
@@ -462,15 +522,24 @@ fn run() -> Result<()> {
                         tx.commit()?;
                     }
                     let result = (|| -> Result<()> {
-                        // Refresh producers outside the requested targets before selecting rules.
-                        let tupfiles = scan_and_get_modified_tupfiles(
-                            &root,
-                            connection_pool.clone(),
-                            &term_progress,
-                            skip_scan,
-                            &[],
-                        )?;
-                        parse_tupfiles_in_db(connection_pool.clone(), tupfiles, &root, keep_going)?;
+                        BuildTimings::measure(&mut build_timings.scan, || {
+                            scan_for_modified_tupfiles(
+                                &root,
+                                &connection_pool,
+                                &term_progress,
+                                skip_scan,
+                            )
+                        })?;
+                        BuildTimings::measure(&mut build_timings.parse, || {
+                            // Refresh producers outside the requested targets before selecting rules.
+                            let tupfiles = get_modified_tupfiles(&connection_pool, &[])?;
+                            parse_tupfiles_in_db(
+                                connection_pool.clone(),
+                                tupfiles,
+                                &root,
+                                keep_going,
+                            )
+                        })?;
                         let exec_options = execute::ExecOptions {
                             keep_going,
                             verbose: args.verbose,
@@ -478,7 +547,9 @@ fn run() -> Result<()> {
                             term_progress: TermProgress::new("Executing "),
                             timeout: Duration::from_secs(timeout),
                         };
-                        execute::execute_targets(&connection_pool, &target, root, &exec_options)
+                        BuildTimings::measure(&mut build_timings.targets, || {
+                            execute::execute_targets(&connection_pool, &target, root, &exec_options)
+                        })
                     })();
 
                     let status = if result.is_ok() { "success" } else { "failed" };
@@ -490,6 +561,9 @@ fn run() -> Result<()> {
                         .get()
                         .map_err(eyre::Report::from)
                         .and_then(|conn| conn.set_run_status("update", status, now).map_err(Into::into));
+                    if timings {
+                        *timing_summary = Some(build_timings);
+                    }
                     if let Err(error) = result {
                         if let Err(status_error) = status_result {
                             log::warn!("Could not record build failure: {status_error}");
@@ -598,19 +672,24 @@ fn change_root() -> Result<()> {
     })
 }
 
-fn scan_and_get_modified_tupfiles(
-    root: &PathBuf,
-    connection_pool: TupConnectionPool,
+fn scan_for_modified_tupfiles(
+    root: &Path,
+    connection_pool: &TupConnectionPool,
     term_progress: &TermProgress,
     skip_scan: bool,
-    targets: &[String],
-) -> Result<Vec<Node>> {
+) -> Result<()> {
     if !skip_scan {
-        scan::scan_root(root.as_path(), connection_pool.clone(), &term_progress)
+        scan::scan_root(root, connection_pool.clone(), term_progress)
             .wrap_err("Scan failed while preparing modified tupfiles list")?;
     }
     term_progress.finish_main("Finished scanning");
+    Ok(())
+}
 
+fn get_modified_tupfiles(
+    connection_pool: &TupConnectionPool,
+    targets: &[String],
+) -> Result<Vec<Node>> {
     let mut conn = connection_pool
         .get()
         .wrap_err("Failed to get database connection from pool")?;
@@ -643,6 +722,24 @@ fn scan_and_get_all_tupfiles(
 const BUILD_LOCK_PATH: &str = ".tup/build_lock";
 
 fn lock_for_build(root: &Path) -> Result<(File, File)> {
+    Ok((lock_build(root)?, lock_workspace(root)?))
+}
+
+fn lock_for_update(root: &Path, skip_scan: bool) -> Result<(File, File, Option<Duration>)> {
+    let build = lock_build(root)?;
+    // The monitor needs the workspace lock to commit and acknowledge changes.
+    let sync = if skip_scan {
+        None
+    } else {
+        monitor::synchronize(root).unwrap_or_else(|error| {
+            log::warn!("Could not synchronize with the workspace monitor: {error:#}");
+            None
+        })
+    };
+    Ok((build, lock_workspace(root)?, sync))
+}
+
+fn lock_build(root: &Path) -> Result<File> {
     let lock_file_path = root.join(BUILD_LOCK_PATH);
     let file = OpenOptions::new()
         .write(true)
@@ -664,8 +761,7 @@ fn lock_for_build(root: &Path) -> Result<(File, File)> {
             return Err(error).wrap_err("Failed to acquire the workspace build lock");
         }
     }
-    // Build commands reject other builds and wait for scans and monitor writes.
-    Ok((file, lock_workspace(root)?))
+    Ok(file)
 }
 
 fn lock_workspace(root: &Path) -> Result<File> {
