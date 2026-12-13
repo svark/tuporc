@@ -1,2 +1,2 @@
 [alias]
-brd = "cargo build --profile release-with-debug"
+brd = "build --profile release-with-debug"
