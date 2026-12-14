@@ -28,7 +28,7 @@ use tupdb::queries::LibSqlQueries;
 use rayon::ThreadPoolBuilder;
 use tupparser::buffers::{GlobPath, InputResolvedType, MatchingPath, NormalPath, SelOptions};
 use tupparser::buffers::{OutputHolder, PathBuffers};
-use tupparser::decode::{OutputHandler, PathDiscovery, PathSearcher};
+use tupparser::decode::{DirSearcher, OutputHandler, PathDiscovery, PathSearcher};
 use tupparser::errors::Error;
 use tupparser::transform::{compute_dir_hash, compute_hash, StatementsToResolve};
 use tupparser::{
@@ -880,6 +880,27 @@ impl PathSearcher for DbPathSearcher {
             .unwrap_or((false, -1, Dir));
         (node.0 && node.2.is_file(), node.1)
     }
+}
+
+pub(crate) fn task_recipes(tupfile: &Path, names: &[String]) -> Result<Vec<String>> {
+    let path = std::path::absolute(tupfile)?;
+    let dir = path.parent().ok_or_eyre("Expected a Tupfile path")?;
+    let root = tupparser::locate_file(dir, "Tupfile.ini", "")
+        .map_or_else(|| dir.to_owned(), |(_, root)| root);
+    let searcher = Arc::new(parking_lot::RwLock::new(DirSearcher::new_at(&root)));
+    let mut parser = TupParser::new_from(root, searcher);
+    let parsed = parser.parse(&path)?;
+    let parent = parsed.rules.get_tupid().get_parent_descriptor();
+    let buffers = parser.read_write_buffers();
+    let mut lines = Vec::new();
+    for name in names {
+        let task = buffers
+            .get()
+            .try_get_task_desc(&parent, name)
+            .ok_or_else(|| eyre!("Task '{name}' not found in {}", tupfile.display()))?;
+        lines.extend(buffers.get_task(&task).get_recipe());
+    }
+    Ok(lines)
 }
 
 pub(crate) fn parse_tupfiles_in_db_for_dump<P: AsRef<Path>>(

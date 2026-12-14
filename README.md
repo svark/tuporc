@@ -18,6 +18,23 @@ During a build, Tuporc shows one progress indicator and prints each completed ru
 output above it. Failed rules are labeled with their working directory, command, and failure
 reason; the same rule output is available when output is redirected.
 
+## Previewing a task recipe
+
+Run `tuporc print-task greet` to print the shell recipe for a named task in
+the current directory's `Tupfile`. For example, this prints `echo hello`.
+
+```make
+MESSAGE := hello
+definetask greet:
+  echo $(MESSAGE)
+endtask
+```
+
+Use `tuporc print-task -f app/Tupfile check package` to print multiple
+recipes in the order given. Only the requested recipes are printed.
+The command needs no build database and runs no tasks or build rules.
+Normal parse-time expressions such as `$(shell ...)` are still evaluated.
+
 ## Installing after a successful build
 
 Prefix a rule with `install` to defer it until `tuporc install` has finished all

@@ -32,6 +32,49 @@ fn assert_success(output: Output) {
 }
 
 #[test]
+fn print_task_expands_only_the_requested_recipes_without_running_them() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(root.path().join("Tupfile.ini"), "").unwrap();
+    fs::write(root.path().join("tup.config"), "MSG = hello\n").unwrap();
+    fs::write(
+        dir.join("Tupfile"),
+        concat!(
+            "OUT := marker\n",
+            "definetask before:\n  echo before\nendtask\n",
+            "definetask greet: &task{before}\n",
+            "  echo $(MSG) > $(OUT)\n  echo done\nendtask\n",
+            "definetask other:\n  echo other\nendtask\n",
+        ),
+    )
+    .unwrap();
+
+    let output = tuporc(&dir, &["print-task", "greet"]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "echo hello > marker\necho done\n"
+    );
+    assert_success(output);
+    assert!(!dir.join("marker").exists());
+
+    let output = tuporc(
+        root.path(),
+        &["print-task", "-f", "app/Tupfile", "other", "before"],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "echo other\necho before\n"
+    );
+    assert_success(output);
+
+    let output = tuporc(&dir, &["print-task", "greet", "missing"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing"));
+}
+
+#[test]
 fn parse_output_only_names_tupfiles_with_errors() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(

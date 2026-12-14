@@ -261,6 +261,16 @@ enum Action {
         num_jobs: usize,
     },
 
+    /// Print expanded definetask shell recipes without running them.
+    PrintTask {
+        /// Task names in the order to print
+        #[arg(required = true)]
+        name: Vec<String>,
+        /// Tupfile containing the tasks
+        #[arg(short = 'f', long, default_value = "Tupfile")]
+        tupfile: PathBuf,
+    },
+
     /// Build selected targets without installing (default).
     Build(BuildArgs),
 
@@ -485,6 +495,12 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                         })?
                 };
                 parse_tupfiles_in_db(pool, tupfiles, root.as_path(), keep_going)?;
+            }
+            Action::PrintTask { name, tupfile } => {
+                for line in parse::task_recipes(&tupfile, &name)? {
+                    println!("{}", line.trim_start());
+                }
+                return Ok(());
             }
             Action::Build(options) | Action::Install(options) => {
                 let BuildArgs {
