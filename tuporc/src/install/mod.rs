@@ -11,23 +11,27 @@ use crate::execute::ExecOptions;
 use bimap::BiHashMap;
 use eyre::{bail, eyre, Result, WrapErr};
 use incremental_topo::{IncrementalTopo, Node as Vertex};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tupdb::db::{Node, TupConnectionPool};
+use tupdb::install_definitions::Tupinstall_definitionsSql;
+use tupdb::install_manifest::Tupinstall_manifestSql;
+use tupdb::install_plan::Tupinstall_planSql;
 use tupdb::queries::LibSqlQueries;
 use xxhash_rust::xxh3::Xxh3;
 
-fn rows<T>(
-    db: &Connection,
-    sql: &str,
-    params: impl rusqlite::Params,
-    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+fn collect_rows<T>(
+    query: impl FnOnce(
+        &mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()>,
+    mut read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>> {
-    let mut stmt = db.prepare(sql)?;
-    let result = stmt
-        .query_map(params, read)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut result = Vec::new();
+    query(&mut |row| {
+        result.push(read(row)?);
+        Ok(())
+    })?;
     Ok(result)
 }
 
@@ -92,7 +96,7 @@ pub(crate) struct Plan {
     predecessors: HashMap<i64, Vec<i64>>,
     pub edges: Vec<(i32, i32)>,
     order: HashMap<i64, (String, String, i64)>,
-    static_rules: HashSet<i64>,
+    install_nodes: BTreeSet<i64>,
     retired: bool,
 }
 
@@ -100,13 +104,23 @@ impl Plan {
     pub fn present(&self) -> bool {
         !self.anchors.is_empty() || self.retired
     }
+    // Build-only selection needs the phase boundary, but no recipes or watches.
+    pub fn build_only(db: &Connection) -> Result<Self> {
+        let install_nodes = collect_rows(
+            |f| db.for_each_install_graph_node(f),
+            |r| r.get(0),
+        )?;
+        Ok(Self {
+            install_nodes: install_nodes.into_iter().collect(),
+            ..Self::default()
+        })
+    }
+
     pub fn load(db: &Connection) -> Result<Self> {
         let mut plan = Self::default();
-        plan.retired=db.query_row("SELECT EXISTS(SELECT 1 FROM InstallCommand WHERE state='retired') OR EXISTS(SELECT 1 FROM InstallTask WHERE NOT active)",[],|r|r.get(0))?;
-        let tasks = rows(
-            db,
-            "SELECT id,dir,name,source FROM InstallTask WHERE active ORDER BY dir,name",
-            [],
+        plan.retired = db.has_retired_install_work(|r| r.get(0))?;
+        let tasks = collect_rows(
+            |f| db.for_each_active_install_task(f),
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -117,16 +131,12 @@ impl Plan {
             },
         )?;
         for (task, dir, name, source) in tasks {
-            let deps = rows(
-                db,
-                "SELECT predecessor FROM InstallPredecessor WHERE task=?1",
-                [task],
+            let deps = collect_rows(
+                |f| db.for_each_bound_install_predecessor(task, f),
                 |r| r.get::<_, i64>(0),
             )?;
-            let env: BTreeMap<String, String> = rows(
-                db,
-                "SELECT key FROM InstallEnv WHERE task=?1",
-                [task],
+            let env: BTreeMap<String, String> = collect_rows(
+                |f| db.for_each_install_env_key(task, f),
                 |r| {
                     let key: String = r.get(0)?;
                     let value = std::env::var(&key).unwrap_or_default();
@@ -135,11 +145,8 @@ impl Plan {
             )?
             .into_iter()
             .collect();
-            let commands = rows(
-                db,
-                "SELECT id,ordinal,line,script,quiet,ignore_error FROM InstallCommand
-                WHERE task=?1 AND state!='retired' ORDER BY ordinal",
-                [task],
+            let commands = collect_rows(
+                |f| db.for_each_planned_install_command(task, f),
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -185,10 +192,8 @@ impl Plan {
             plan.predecessors.insert(task, deps);
         }
         if plan.present() {
-            plan.static_rules = rows(
-                db,
-                "SELECT id FROM LiveNode WHERE type=1 AND instr(flags,'i')>0",
-                [],
+            plan.install_nodes = collect_rows(
+                |f| db.for_each_static_install_rule(f),
                 |r| r.get(0),
             )?
             .into_iter()
@@ -196,18 +201,12 @@ impl Plan {
         }
         // Include newly declared products of a watched tree before selecting build rules.
         if !plan.commands.is_empty() {
-            let products = rows(
-                db,
-                "SELECT n.srcid,d.name||'/'||n.name FROM Node n JOIN DirPathBuf d ON n.dir=d.id
-                WHERE n.type=4 AND n.srcid IS NOT NULL",
-                [],
+            let products = collect_rows(
+                |f| db.for_each_generated_product(f),
                 |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?)),
             )?;
-            let watches = rows(
-                db,
-                "SELECT w.command,r.path FROM InstallWatch w JOIN InstallRoot r ON r.id=w.root
-                UNION SELECT command,path FROM InstallInput",
-                [],
+            let watches = collect_rows(
+                |f| db.for_each_install_consumed_path(f),
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )?;
             let mut consumers = HashMap::<PathBuf, Vec<i32>>::new();
@@ -242,7 +241,44 @@ impl Plan {
     }
 
     pub fn contains(&self, id: i64) -> bool {
-        self.order.contains_key(&id) || self.static_rules.contains(&id)
+        self.order.contains_key(&id) || self.install_nodes.contains(&id)
+    }
+
+    pub fn validate_build(
+        &self,
+        rules: &[Node],
+        dag: &IncrementalTopo,
+        nodes: &BiHashMap<i32, Vertex>,
+    ) -> Result<()> {
+        if !self.install_nodes.is_empty() {
+            let builds = rules.iter().map(Node::get_id).collect();
+            Self::dependencies(&self.install_nodes, &builds, dag, nodes)?;
+        }
+        Ok(())
+    }
+
+    fn dependencies(
+        work: &BTreeSet<i64>,
+        builds: &HashSet<i64>,
+        dag: &IncrementalTopo,
+        nodes: &BiHashMap<i32, Vertex>,
+    ) -> Result<HashMap<i64, HashSet<i64>>> {
+        let mut deps: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for &id in work {
+            let Some(n) = nodes.get_by_left(&(id as i32)) else {
+                continue;
+            };
+            for (_, v) in dag.descendants_unsorted(n)? {
+                let child = *nodes.get_by_right(&v).unwrap() as i64;
+                if builds.contains(&child) {
+                    bail!("Regular rule {child} depends on install command {id}");
+                }
+                if work.contains(&child) {
+                    deps.entry(child).or_default().insert(id);
+                }
+            }
+        }
+        Ok(deps)
     }
 
     pub fn run(
@@ -277,33 +313,17 @@ impl Plan {
             .keys()
             .copied()
             .filter(|&id| selected(id))
-            .chain(self.static_rules.iter().copied().filter(|&id| selected(id)))
+            .chain(self.install_nodes.iter().copied().filter(|&id| selected(id)))
             .collect();
-        let mut deps: HashMap<i64, HashSet<i64>> = HashMap::new();
         let db = pool.get()?;
-        let builds: HashSet<_> = rows(
-            &db,
-            "SELECT id FROM LiveNode WHERE type=1 AND instr(coalesce(flags,''),'i')=0",
-            [],
+        let builds: HashSet<_> = collect_rows(
+            |f| db.for_each_regular_build_rule(f),
             |r| r.get::<_, i64>(0),
         )?
         .into_iter()
         .collect();
-        for &id in &work {
-            let Some(n) = nodes.get_by_left(&(id as i32)) else {
-                continue;
-            };
-            for (_, v) in dag.descendants_unsorted(n)? {
-                let child = *nodes.get_by_right(&v).unwrap() as i64;
-                if builds.contains(&child) {
-                    bail!("Regular rule {child} depends on install command {id}");
-                }
-                if work.contains(&child) {
-                    deps.entry(child).or_default().insert(id);
-                }
-            }
-        }
         drop(db);
+        let deps = Self::dependencies(&work, &builds, dag, nodes)?;
         if !regular.is_empty() {
             run_static(regular)?;
         }
@@ -386,11 +406,7 @@ impl Plan {
                     Some(copy) => copy,
                     None => {
                         let db = pool.get()?;
-                        if !db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM ModifyList WHERE id=?1)",
-                            [id],
-                            |r| r.get::<_, bool>(0),
-                        )? {
+                        if !db.is_install_rule_modified(id, |r| r.get(0))? {
                             continue;
                         }
                         let Some(rule) = db
@@ -417,10 +433,7 @@ impl Plan {
         checks.refresh();
         for id in executed {
             if let Some(reason) = checks.reason(&db, &self.commands[&id])? {
-                db.execute(
-                    "UPDATE InstallCommand SET state='dirty',reason=?2 WHERE id=?1",
-                    params![id, reason],
-                )?;
+                db.mark_install_command_dirty(id, &reason)?;
                 errors.push(format!(
                     "{} invalidated after execution: {reason}. Add an explicit install predecessor",
                     self.commands[&id].label

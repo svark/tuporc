@@ -17,4 +17,6 @@ pub mod deletes;
 pub mod error;
 pub mod inserts;
 pub mod install_definitions;
+pub mod install_manifest;
+pub mod install_plan;
 pub mod queries;

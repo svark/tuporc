@@ -155,6 +155,7 @@ pub fn generate_prepared_statements(input: TokenStream) -> TokenStream {
             .map(|(name, type_str)| {
                 let param_name = format_ident!("{}", name);
                 let param_type = match type_str.trim() {
+                    t if t.starts_with("Option<i64>") => quote!(Option<i64>),
                     t if t.contains("i64") => quote!(i64),
                     t if t.contains("i32") => quote!(i32),
                     t if t.contains("u8") => quote!(u8),

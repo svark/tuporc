@@ -598,7 +598,7 @@ fn fresh_targeted_update_parses_a_sibling_library_producer() {
     )
     .unwrap();
     // The missing second target stops execution after parsing without starting tracing.
-    let update = tuporc(&root.0, &["upd", "app", "missing-target"]);
+    let update = tuporc(&root.0, &["build", "app", "missing-target"]);
     let stderr = String::from_utf8_lossy(&update.stderr);
     assert!(
         !update.status.success() && stderr.contains("Target not found: missing-target"),
@@ -1158,7 +1158,7 @@ fn defineinstall_rejects_malformed_or_unresolvable_blocks() {
 }
 
 #[test]
-fn defineinstall_retirement_waits_for_update_in_scope() {
+fn defineinstall_retirement_waits_for_install_in_scope() {
     let root = install_fixture();
     for name in ["package", "other"] {
         fs::create_dir(root.0.join(name)).unwrap();
@@ -1198,40 +1198,120 @@ fn defineinstall_retirement_waits_for_update_in_scope() {
             .unwrap();
         assert_eq!(state, "retired");
     }
-    assert_success(tuporc(&root.0, &["upd", "other"]));
+    assert_success(tuporc(&root.0, &["build", "package"]));
     assert!(output.exists());
-    assert_success(tuporc(&root.0, &["upd", "package"]));
+    assert_success(tuporc(&root.0, &["install", "other"]));
+    assert!(output.exists());
+    assert_success(tuporc(&root.0, &["install", "package"]));
     assert!(!output.exists());
+}
+
+#[test]
+fn build_defers_static_install_rules() {
+    let root = install_fixture();
+    fs::write(root.0.join("input.txt"), "source").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        "install : input.txt |> cp %f %o |> staged.txt\n",
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["build"]));
+    assert_success(tuporc(&root.0, &[]));
+    assert!(!root.0.join("staged.txt").exists());
+    let db = root.0.join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let pending = conn.fetch_rules_to_run().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].get_flags().contains('i'));
+}
+
+#[test]
+fn scoped_build_skips_producers_needed_only_for_install() {
+    let root = install_fixture();
+    let package = root.0.join("package");
+    fs::create_dir(&package).unwrap();
+    fs::write(root.0.join("input.txt"), "abc").unwrap();
+    fs::write(root.0.join("Tupfile"), ": input.txt |> cp %f %o |> generated.txt\n").unwrap();
+    fs::write(
+        package.join("Tupfile"),
+        "install : ../generated.txt |> cp %f %o |> staged.txt\n",
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &["build", "package"]));
+    assert!(!root.0.join("generated.txt").exists());
+    assert!(!package.join("staged.txt").exists());
+}
+
+#[test]
+fn build_rejects_a_regular_consumer_of_an_install_output() {
+    let root = install_fixture();
+    fs::write(root.0.join("input.txt"), "source").unwrap();
+    fs::write(root.0.join("staged.txt"), "previous install").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        "install : input.txt |> cp %f %o |> staged.txt\n: staged.txt |> cp %f %o |> regular.txt\n",
+    )
+    .unwrap();
+    let result = tuporc(&root.0, &["build"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success() && stderr.contains("depends on install"), "{stderr}");
+    assert!(!root.0.join("regular.txt").exists());
+}
+
+#[test]
+fn install_runs_pending_copies_even_when_the_build_is_idle() {
+    let root = install_fixture();
+    let input = root.0.join("input");
+    let output = root.0.join("staged");
+    fs::write(&input, "first").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        "defineinstall pkg\n    tup-install-copy [\"file\", \"input\", \"staged\"]\nendinstall\n",
+    )
+    .unwrap();
+    assert_success(tuporc(&root.0, &[]));
+    assert!(!output.exists());
+    assert_success(tuporc(&root.0, &["install", "-k", "-j", "1", "--timings"]));
+    assert_eq!(fs::read_to_string(&output).unwrap(), "first");
+    fs::write(&input, "second").unwrap();
+    assert_success(tuporc(&root.0, &["build"]));
+    assert_eq!(fs::read_to_string(&output).unwrap(), "first");
+    assert_success(tuporc(&root.0, &["install", "staged"]));
+    assert_eq!(fs::read_to_string(&output).unwrap(), "second");
 }
 
 #[test]
 #[ignore = "requires a live tracing backend and a POSIX shell"]
 fn defineinstall_live_discovery_and_clean_restart() {
     let root = install_fixture();
-    fs::write(root.0.join("input"), "original").unwrap();
+    fs::write(root.0.join("input.txt"), "original").unwrap();
     fs::write(
         root.0.join("Tupfile"),
         concat!(
-            ": input |> cat %f > %o |> generated\n",
+            ": input.txt |> cat %f > %o |> generated.txt\n",
             "defineinstall alias : runtime\n",
-            "    cat installed > alias\n",
+            "    cat installed.txt > alias.txt\n",
             "endinstall\n",
             "defineinstall runtime\n",
             "    @echo starting\n",
-            "    cat generated > installed\n",
+            "    cat generated.txt > installed.txt\n",
             "endinstall\n",
         ),
     )
     .unwrap();
-    assert_success(tuporc(&root.0, &["upd"]));
+    assert_success(tuporc(&root.0, &["build"]));
+    assert!(root.0.join("generated.txt").is_file());
+    assert!(!root.0.join("installed.txt").exists());
+    assert_success(tuporc(&root.0, &["install"]));
     assert_eq!(
-        fs::read_to_string(root.0.join("alias")).unwrap(),
+        fs::read_to_string(root.0.join("alias.txt")).unwrap(),
         "original"
     );
-    let idle = tuporc(&root.0, &["upd", "alias"]);
+    let idle = tuporc(&root.0, &["install", "alias.txt"]);
     assert!(!String::from_utf8_lossy(&idle.stdout).contains("Run runtime"));
     assert_success(idle);
-    fs::write(root.0.join("input"), "changed").unwrap();
-    assert_success(tuporc(&root.0, &["upd", "alias"]));
-    assert_eq!(fs::read_to_string(root.0.join("alias")).unwrap(), "changed");
+    fs::write(root.0.join("input.txt"), "changed").unwrap();
+    assert_success(tuporc(&root.0, &["install", "alias.txt"]));
+    assert_eq!(fs::read_to_string(root.0.join("alias.txt")).unwrap(), "changed");
 }

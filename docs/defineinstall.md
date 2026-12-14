@@ -5,10 +5,13 @@ alongside `install :` rules after the regular build. The Windows pilot used an
 external runner. Its fixture counts below are acceptance targets for the native
 implementation.
 
-The goal is to run an existing install recipe on the first successful update,
-learn what it uses and produces, and rerun only affected commands on later
-updates. The user never needs to invoke an install target separately. Tuporc
-must treat the shell program as opaque. The converter supplies recipe text and
+`tuporc install` builds the selected targets, learns what each install recipe
+uses and produces, and reruns only affected commands on later installations.
+`tuporc build` and bare `tuporc` stop after regular rule execution and
+verification. They leave pending installs and task retirement cleanup for
+the next `tuporc install`.
+
+Tuporc treats the shell program as opaque. The converter supplies recipe text and
 known ordering constraints. Neither component needs to recognize `cp`, parse
 shell globs or infer a destination from command arguments.
 
@@ -76,7 +79,7 @@ EOL        = line ending or final end of file
   in a single shell invocation. A converter must preserve such a script as
   one unit when independent line execution cannot be established.
 
-For example, a full `tuporc upd` runs the OptiX block automatically. After a
+For example, a full `tuporc install` runs the OptiX block automatically. After a
 successful discovery, changing only `libglad.so` runs its copy alone. The
 status line also has its own identity. A script invoked on one line is
 always retried as a whole.
@@ -161,7 +164,7 @@ never expire learned dependencies merely because a clean command did not run.
 Keep runtime ownership distinct from parse-owned links. When multiple reasons
 support one `NormalLink`, remove it only when its last reason disappears.
 
-## 3. Required behavior of `tuporc upd`
+## 3. Required behavior of `tuporc install`
 
 ```text
 parse and reconcile definitions in the successfully parsed scope
@@ -178,7 +181,7 @@ for each ready install unit in dependency order:
 reconcile eligible retired outputs after successful installation
 ```
 
-1. A full update selects all active install tasks. A directory update selects
+1. A full installation selects all active install tasks. A directory install selects
    tasks owned in that subtree plus their transitive predecessors. A previously
    learned output target selects its owner. Unrelated unselected tasks retain
    pending work. Do not retire a task because a target filter excluded it.
@@ -188,8 +191,8 @@ reconcile eligible retired outputs after successful installation
    product is an error. Detect cycles through file links as well as headers.
 3. A first full build needs no installed artifacts. An undiscovered command in
    a targeted build cannot identify an unselected producer hidden in a script.
-   If required inputs are unavailable, report the failure and recommend a full
-   update or including the producer in the selected build. Never invent a
+   If required inputs are unavailable, report the failure and recommend running
+   `tuporc install` without targets or including the producer. Never invent a
    source node for an absent generated file. A never-observed output path
    cannot by itself select an unknown task.
 4. The install check must run even if the initial runnable-rule list was empty.
@@ -199,19 +202,19 @@ reconcile eligible retired outputs after successful installation
 5. Schedule static `install :` rules and discovered commands in one install
    dependency order. A named predecessor must finish cleanly before its
    dependents start. A predecessor that ran invalidates its named dependents
-   once for this update. A clean predecessor alone does not. Learned file
+   once for this installation. A clean predecessor alone does not. Learned file
    edges invalidate only consumers whose inputs changed.
 6. Serialize first discovery and commands with unknown write sets in version 1.
    Use normalized owner path, task name and ordinal as deterministic tie
    breakers. Correctness must never depend on this order. Require an explicit
    header dependency for a first-run install chain. If a later writer invalidates
    an already executed reader, report the missing ordering edge, leave the
-   reader dirty and fail the update. Do not silently discard install cycles.
+   reader dirty and fail the installation. Do not silently discard install cycles.
 7. A hard failure stops that task and blocks its dependents. With `-k`,
    independent tasks may continue. An ignored shell failure allows subsequent
    lines to run, leaves the task incomplete and blocks named dependents.
    Report incomplete tasks separately. An ignored failure alone is a warning,
-   but a required blocked dependent makes the update unsuccessful.
+   but a required blocked dependent makes the installation unsuccessful.
 
 ## 4. Trace classification and recursive watches
 
@@ -237,7 +240,7 @@ enumerations and internal staging directories. If a source root overlaps the
 command's output tree and cannot be separated safely, report ambiguity and
 require an explicit rule. Do not guess a source root from a common prefix of
 file reads. A backend missing enumeration coverage must report that limitation
-and conservatively rerun uncertain commands on each selected update.
+and conservatively rerun uncertain commands on each selected installation.
 
 For each command, collapse nested source directories to the outermost
 **observed** roots. Share one recursive watch per normalized root and scan
@@ -270,14 +273,14 @@ ordering changed, its last attempt failed or was interrupted, an input changed
 or disappeared, a watch changed, or an owned output is missing, has changed
 type or differs from its recorded hash. Track clean commands independently
 within a task. A change to one OptiX library must not schedule the other two
-copies. A clean update launches no install shells.
+copies. A clean installation launches no install shells.
 
 | State | Next action |
 |---|---|
 | `new` or `dirty` | Wait for producers and predecessors, then persist `running` before spawning. |
 | `running` | Stage observations. Publish only after the checks below. Recover a leftover attempt as dirty on restart. |
 | `clean` | Retain the last successful record until an invalidation or retirement. |
-| `failed` or `uncertain` | Keep the last successful record, explain the cause and retry on the next selected update. |
+| `failed` or `uncertain` | Keep the last successful record, explain the cause and retry on the next selected installation. |
 | `retired` | Stop scheduling. Preserve ownership metadata until cleanup or transfer is resolved. |
 
 A command may publish only after successful exit, complete tracing, stable
@@ -402,15 +405,16 @@ on supported backends.
 | Scenario | Required result |
 |---|---|
 | Parse examples, macros and continuations | Three independent OptiX copies plus one status command. A pipeline or continued command gets one ID. Duplicate names and cycles fail before execution. |
-| Cold full update with mixed sources | A regular rule creates a missing `GenF` beside a `File`. Both install in that update. The original producer remains intact. |
-| Unchanged update and unrelated reparse | Zero install commands run. Learned edges, hashes and execution generations survive a restart. |
+| Build only | `tuporc build` and bare `tuporc` skip static copies, tracked tasks and task retirement cleanup. The next `tuporc install` picks up pending work. |
+| Cold full installation with mixed sources | A regular rule creates a missing `GenF` beside a `File`. Both install in that invocation. The original producer remains intact. |
+| Unchanged installation and unrelated reparse | Zero install commands run. Learned edges, hashes and execution generations survive a restart. |
 | Regular failure with `-k` | No install command or pending cleanup runs, even when another regular rule succeeded. |
 | Single input or external script edited | Only the affected command and required consumers rerun. Editing the inline command changes its fingerprint. Adding a comment does not. |
-| Deleted or externally modified destination | The owner alone repairs it. A failed repair leaves it dirty. The following successful unchanged update is idle. |
+| Deleted or externally modified destination | The owner alone repairs it. A failed repair leaves it dirty. The following successful unchanged installation is idle. |
 | Shared destination directory removed | Restore the directory before its copies. Deleting one task must never remove another task's installed files. |
-| Newly added subtree | Add an empty directory, then a nested file and a newly generated sibling in separate updates. Each membership change triggers one copy. A content-only change uses the file edge. |
+| Newly added subtree | Add an empty directory, then a nested file and a newly generated sibling in separate installations. Each membership change triggers one copy. A content-only change uses the file edge. |
 | Shared watch, partial selection | Two tasks observe one root. Updating one must leave the other invalidated until it runs successfully. |
-| CUDA alias chain | A targeted first update of the alias selects its predecessor. Verify that the versioned file exists before the alias command starts. |
+| CUDA alias chain | A targeted first installation of the alias selects its predecessor. Verify that the versioned file exists before the alias command starts. |
 | No-op and update-only copies | A skipped write preserves ownership and dependencies. An unexplained missing output cannot become clean. No unrelated file is adopted. |
 | Trace loss, failed command or interrupted commit | Preserve the prior successful generation and retry. Exercise PID reuse, child processes, empty roots and delayed writes. |
 | Task edit, disappearance and reassignment | Remove one command, then its task, then an owning Tupfile. Clean up only eligible files. Preserve externally edited files and new owners. Failed or partial parses cannot retire work outside their scope. |

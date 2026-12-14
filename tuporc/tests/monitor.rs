@@ -178,7 +178,7 @@ fn update_skips_the_scan_with_a_running_monitor() {
     let workspace = Workspace::new();
     let root = &workspace.0;
 
-    let output = workspace.run(root, &["upd", "--timings"]);
+    let output = workspace.run(root, &["build", "--timings"]);
     let timing = String::from_utf8_lossy(&output.stdout);
     assert!(timing.contains("Build timings: scan "), "{timing}");
     assert!(!timing.contains("scan skipped"), "{timing}");
@@ -190,7 +190,7 @@ fn update_skips_the_scan_with_a_running_monitor() {
         .unwrap()
         .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("tuporc-monitor-")));
 
-    let output = workspace.run(root, &["upd", "--timings"]);
+    let output = workspace.run(root, &["build", "--timings"]);
     let timing = String::from_utf8_lossy(&output.stdout);
     assert!(timing.contains("scan skipped (monitor sync"), "{timing}");
 }

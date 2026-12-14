@@ -261,30 +261,11 @@ enum Action {
         num_jobs: usize,
     },
 
-    #[clap(about = "Build specified targets")]
-    Upd {
-        /// Space-separated directories to build recursively
-        target: Vec<String>,
-        /// keep_going when set, allows builds to continue on error
-        #[arg(short = 'k', default_value = "false")]
-        keep_going: bool,
-        #[arg(short = 'j', long = "num-jobs", default_value_t = num_cpus::get() as usize)]
-        num_jobs: usize,
-        /// Skip scanning the filesystem before build
-        #[clap(short = 's', long = "skip-scan", default_value = "false")]
-        skip_scan: bool,
-        
-        #[clap(short = 't', long = "timeout", default_value = "3600")]
-        timeout: u64,
+    /// Build selected targets without installing (default).
+    Build(BuildArgs),
 
-        /// Write build messages to this path relative to the workspace root.
-        #[arg(long)]
-        log_file: Option<PathBuf>,
-
-        /// Print elapsed times for scanning, parsing, and running targets.
-        #[arg(long)]
-        timings: bool,
-    },
+    /// Build selected targets, then install after successful verification.
+    Install(BuildArgs),
     #[cfg(windows)]
     #[clap(about = "Manage the per-sign-in ETW daemon")]
     TraceDaemon {
@@ -312,6 +293,28 @@ enum Action {
         #[clap(short = 's', long = "skip-scan", default_value = "false")]
         skip_scan: bool,
     },
+}
+
+#[derive(clap::Args)]
+struct BuildArgs {
+    /// Space-separated directories to build recursively
+    target: Vec<String>,
+    /// Continue independent work after an error
+    #[arg(short = 'k')]
+    keep_going: bool,
+    #[arg(short = 'j', long = "num-jobs", default_value_t = num_cpus::get())]
+    num_jobs: usize,
+    /// Skip scanning the filesystem before the build
+    #[arg(short = 's', long = "skip-scan")]
+    skip_scan: bool,
+    #[arg(short = 't', long = "timeout", default_value_t = 3600)]
+    timeout: u64,
+    /// Write build messages to this path relative to the workspace root.
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+    /// Print elapsed times for scanning, parsing, and running targets.
+    #[arg(long)]
+    timings: bool,
 }
 
 fn is_tupfile<S: AsRef<str>>(s: S) -> bool {
@@ -379,14 +382,15 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
         return elevation::trace_daemon(&bootstrap);
     }
     let mut logger = env_logger::Builder::from_default_env();
-    if matches!(&args.command, Some(Action::Upd { log_file: Some(_), .. })) {
+    if matches!(&args.command, Some(Action::Build(opts) | Action::Install(opts)) if opts.log_file.is_some())
+    {
         logger.target(env_logger::Target::Pipe(Box::new(build_log::LogStderr)));
     }
     logger.init();
     log_sqlite_version();
     let db_pool_size = args.db_pool_size;
     if let Some(act) = args.command.or_else(|| {
-        Some(Action::Upd {
+        Some(Action::Build(BuildArgs {
             target: vec![".".to_string()],
             keep_going: false,
             num_jobs: num_cpus::get(),
@@ -394,8 +398,9 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
             timeout: 3600,
             log_file: None,
             timings: false,
-        })
+        }))
     }) {
+        let install = matches!(act, Action::Install(_));
         match act {
             Action::Init => {
                 init_db().wrap_err("Failed to initialize .tup/db")?;
@@ -481,15 +486,16 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                 };
                 parse_tupfiles_in_db(pool, tupfiles, root.as_path(), keep_going)?;
             }
-            Action::Upd {
-                mut target,
-                keep_going,
-                num_jobs,
-                skip_scan,
-                timeout,
-                log_file,
-                timings,
-            } => {
+            Action::Build(options) | Action::Install(options) => {
+                let BuildArgs {
+                    mut target,
+                    keep_going,
+                    num_jobs,
+                    skip_scan,
+                    timeout,
+                    log_file,
+                    timings,
+                } = options;
                 #[cfg(windows)]
                 elevation::require_unelevated()?;
                 let root = change_root_update_targets(&mut target)?;
@@ -549,7 +555,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                             timeout: Duration::from_secs(timeout),
                         };
                         BuildTimings::measure(&mut build_timings.targets, || {
-                            execute::execute_targets(&connection_pool, &target, root, &exec_options)
+                            execute::execute_targets(&connection_pool, &target, root, &exec_options, install)
                         })
                     })();
 
@@ -574,11 +580,6 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                     status_result?;
                 }
 
-                // receive events from subprocesses.
-                //conn.remove_modified_list()?;
-
-                // build a dag of rules and files from the ModifyList in the database
-                // and the tupfiles in the filesystem.
             }
             #[cfg(windows)]
             Action::TraceDaemon { action } => return elevation::manage_daemon(action),

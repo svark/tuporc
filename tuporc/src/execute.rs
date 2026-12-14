@@ -348,6 +348,7 @@ pub(crate) fn execute_targets(
     target: &[String],
     root: PathBuf,
     exec_options: &ExecOptions,
+    install: bool,
 ) -> Result<()> {
     let io_pool = start_io_connection(1)?;
     io_pool
@@ -355,16 +356,27 @@ pub(crate) fn execute_targets(
         .reset_dynamic_io()
         .wrap_err("Clearing trace events from previous updates")?;
 
-    let plan = crate::install::Plan::load(&*connection_pool.get()?)?;
+    let plan = if install {
+        crate::install::Plan::load(&*connection_pool.get()?)?
+    } else {
+        crate::install::Plan::build_only(&*connection_pool.get()?)?
+    };
     let (dag, node_bimap) =
         prepare_for_execution(connection_pool.clone(), &exec_options.term_progress, &plan)?;
 
     let tup_connection = connection_pool.get()?;
-    let target_ids = get_target_ids(&tup_connection, &root, target)?;
-    reschedule_stale_presence_outputs(&tup_connection, &root, |owner| {
+    let mut target_ids = get_target_ids(&tup_connection, &root, target)?;
+    let no_targets = !target.is_empty() && target_ids.is_empty();
+    if !install {
+        // An install-only target must not pull sibling producers into a scoped build.
+        target_ids.retain(|&id| !plan.contains(id));
+    }
+    let selected = |id| {
         (target.is_empty() || !target_ids.is_empty())
-            && rule_is_requested(owner, &target_ids, &node_bimap, &dag)
-    })?;
+            && (install || !plan.contains(id))
+            && rule_is_requested(id, &target_ids, &node_bimap, &dag)
+    };
+    reschedule_stale_presence_outputs(&tup_connection, &root, selected)?;
     let tup_connection_ref = tup_connection.as_ref();
     let conn_wrapper = ConnWrapper::new(&tup_connection_ref);
     let f = |node: Node| -> DbResult<Node> {
@@ -396,8 +408,12 @@ pub(crate) fn execute_targets(
     };
     let mut rule_nodes = tup_connection.fetch_rules_to_run()?;
     rule_nodes.extend(tup_connection.fetch_tasks_to_run()?);
-    let mut rule_nodes = rule_nodes
+    if no_targets && !rule_nodes.is_empty() && !plan.present() {
+        return Err(eyre!("No rules found for targets: {:?}", target));
+    }
+    let rule_nodes = rule_nodes
         .into_iter()
+        .filter(|node| selected(node.get_id()))
         .map(f)
         .collect::<DbResult<Vec<Node>>>()?;
     if rule_nodes.is_empty() && !plan.present() {
@@ -405,13 +421,10 @@ pub(crate) fn execute_targets(
         crate::build_log::stdout(format_args!("Nothing to do"));
         return Ok(());
     }
-    if !target.is_empty() && target_ids.is_empty() && !plan.present() {
-        return Err(eyre!("No rules found for targets: {:?}", target));
-    }
     drop(tup_connection);
-    let selected = |id| (target.is_empty() || !target_ids.is_empty())
-        && rule_is_requested(id, &target_ids, &node_bimap, &dag);
-    rule_nodes.retain(|rule| selected(rule.get_id()));
+    if !install {
+        plan.validate_build(&rule_nodes, &dag, &node_bimap)?;
+    }
     if plan.present() {
         return plan.run(connection_pool, &root, target, exec_options, &dag, &node_bimap, selected,
             rule_nodes, |batch| {
@@ -419,10 +432,6 @@ pub(crate) fn execute_targets(
                 io_conn.reset_dynamic_io()?;
                 exec_nodes_to_run(connection_pool.clone(), batch, &node_bimap, &dag, &root, exec_options, io_conn)
             }, crate::install::trace_command);
-    }
-    if rule_nodes.is_empty() {
-        crate::build_log::stdout(format_args!("No rules to run!"));
-        return Ok(());
     }
     execute_rule_phases(rule_nodes, &node_bimap, &dag, |phase, rules| {
         let io_conn = io_pool.get()?;

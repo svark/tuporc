@@ -52,7 +52,7 @@ pub(super) fn classify(
             && e.get_parent_process_id() == pid
             && e.get_process_gen() == e.get_parent_process_gen()
     }).ok_or_else(|| eyre!(
-        "No traced shell process start for PID {pid}. Check the tracing backend and run a full update"
+        "No traced shell process start for PID {pid}. Check the tracing backend and run 'tuporc install'"
     ))?.get_process_gen();
     let mut started = HashSet::new();
     let mut finished = HashSet::new();
@@ -213,7 +213,7 @@ pub(crate) fn run(
     let mut seen = classify(root, ignore, child.id(), &events)?;
     if !cfg!(windows) {
         crate::build_log::stderr(format_args!(
-            "{}: backend lacks directory enumeration coverage, retrying on each selected update",
+            "{}: backend lacks directory enumeration coverage, retrying on each selected installation",
             c.label
         ));
         seen.uncertain = true;

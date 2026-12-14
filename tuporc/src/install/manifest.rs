@@ -113,13 +113,14 @@ fn file_signature(absolute: PathBuf, path: &str) -> Result<String> {
 }
 
 fn child(db: &Connection, parent: i64, name: &str) -> Result<Option<(i64, i64, Option<i64>)>> {
-    let sql = if cfg!(windows) {
-        "SELECT id,type,srcid FROM Node WHERE dir=?1 AND name=?2 COLLATE NOCASE
-         ORDER BY name=?2 DESC LIMIT 1"
+    let result = if cfg!(windows) {
+        db.find_install_child_nocase(parent, name, |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
     } else {
-        "SELECT id,type,srcid FROM Node WHERE dir=?1 AND name=?2"
+        db.find_install_child(parent, name, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
     };
-    Ok(db.query_row(sql, (parent, name), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
+    Ok(result.optional()?)
 }
 
 fn existing(db: &Connection, path: &str) -> Result<Option<(i64, i64, Option<i64>)>> {
@@ -158,14 +159,14 @@ fn materialize(
         let (id, ty) = if let Some((id, ty, _)) = child(db, parent, part)? {
             (id, ty)
         } else {
-            db.execute(
-                "INSERT INTO Node(dir,name,type,mtime_ns,srcid) VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    parent, part, kind, crate::scan::file_mtime(&meta),
-                    output.map(|(owner, _)| owner).filter(|_| !dir)
-                ],
+            let id = db.insert_install_path_node(
+                parent,
+                part,
+                kind,
+                crate::scan::file_mtime(&meta),
+                output.map(|(owner, _)| owner).filter(|_| !dir),
             )?;
-            (db.last_insert_rowid(), kind)
+            (id, kind)
         };
         if dir {
             if !matches!(ty, 2 | 7) {
@@ -173,12 +174,9 @@ fn materialize(
             }
             db.insert_into_dirpathuf(id, parent, &format!("./{}", slash(&prefix)?))?;
         } else if let Some((command, signature)) = output {
-            db.execute(
-                "UPDATE Node SET type=4,srcid=?2,mtime_ns=?3 WHERE id=?1",
-                params![id, command, crate::scan::file_mtime(&meta)],
-            )?;
+            db.claim_install_path_node(id, command, crate::scan::file_mtime(&meta))?;
             db.upsert_node_sha(id, signature)?;
-            db.execute("DELETE FROM ChangeList WHERE id=?1", [id])?;
+            db.delete_install_change(id)?;
         } else if !matches!(ty, 0 | 4 | 5) {
             bail!("Invalid install input {path}");
         }
@@ -188,23 +186,17 @@ fn materialize(
 }
 
 fn edge(db: &Connection, from: i64, to: i64, kind: i64) -> Result<()> {
-    let cycle:bool=db.query_row("WITH RECURSIVE children(id) AS (SELECT ?2 UNION SELECT to_id FROM NormalLink JOIN children ON id=from_id)
-        SELECT EXISTS(SELECT 1 FROM children WHERE id=?1)",(from,to),|r|r.get(0))?;
+    let cycle = db.install_edge_would_cycle(from, to, |r| r.get(0))?;
     if cycle {
         bail!("Cyclic install dependency {from} -> {to}");
     }
-    db.execute(
-        "INSERT OR IGNORE INTO NormalLink(from_id,to_id,to_type,is_sticky) VALUES(?1,?2,?3,0)",
-        (from, to, kind),
-    )?;
+    db.insert_install_edge(from, to, kind)?;
     Ok(())
 }
 
 pub(super) fn outputs(db: &Connection, id: i64) -> Result<Vec<(String, String, String, i64)>> {
-    rows(
-        db,
-        "SELECT path,kind,signature,node FROM InstallOutput WHERE command=?1",
-        [id],
+    collect_rows(
+        |f| db.for_each_install_output(id, f),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )
 }
@@ -292,11 +284,8 @@ impl<'a> Checks<'a> {
     }
 
     pub fn reason(&mut self, db: &Connection, c: &Command) -> Result<Option<String>> {
-        let (state, reason, fp): (String, String, Option<String>) = db.query_row(
-            "SELECT state,reason,successful_fingerprint FROM InstallCommand WHERE id=?1",
-            [c.id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let (state, reason, fp) = db
+            .fetch_install_command_status(c.id, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         if state != "clean" {
             return Ok(Some(if state == "running" {
                 "interrupted attempt".into()
@@ -307,10 +296,8 @@ impl<'a> Checks<'a> {
         if fp.as_ref() != Some(&c.fingerprint) {
             return Ok(Some("command, environment or shell changed".into()));
         }
-        for (path, old) in rows(
-            db,
-            "SELECT path,signature FROM InstallInput WHERE command=?1",
-            [c.id],
+        for (path, old) in collect_rows(
+            |f| db.for_each_install_input_signature(c.id, f),
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )? {
             if input_signature(self.root, &path)? != old {
@@ -322,9 +309,13 @@ impl<'a> Checks<'a> {
                 return Ok(Some(format!("output changed: {path}")));
             }
         }
-        for (dir,old) in rows(db,"SELECT r.path,w.digest FROM InstallWatch w JOIN InstallRoot r ON r.id=w.root WHERE w.command=?1",
-            [c.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
-            if self.digest(db,&dir)?!=old{return Ok(Some(format!("membership changed: {dir}")))}
+        for (dir, old) in collect_rows(
+            |f| db.for_each_install_watch_digest(c.id, f),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )? {
+            if self.digest(db, &dir)? != old {
+                return Ok(Some(format!("membership changed: {dir}")));
+            }
         }
         Ok(None)
     }
@@ -344,7 +335,7 @@ impl<'a> Checks<'a> {
             why
         } else {
             crate::build_log::stdout(format_args!("Skip {}: clean", c.label));
-            db.execute("DELETE FROM ChangeList WHERE id=?1", [c.id])?;
+            db.delete_install_change(c.id)?;
             return Ok(Outcome::Clean);
         };
         crate::build_log::stdout(format_args!("Run {}: {why}", c.label));
@@ -371,10 +362,8 @@ impl<'a> Checks<'a> {
         };
         let declared = prepared.as_ref().map(|copy| copy.destinations()).unwrap_or_default();
         let mut partial = HashSet::new();
-        for (path, old) in rows(
-            db,
-            "SELECT path,signature FROM InstallPartial WHERE command=?1",
-            [c.id],
+        for (path, old) in collect_rows(
+            |f| db.for_each_install_partial_signature(c.id, f),
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )? {
             if signature(self.root, &path)? == old {
@@ -382,19 +371,9 @@ impl<'a> Checks<'a> {
             }
         }
         let tx = db.unchecked_transaction()?;
-        tx.execute(
-            "UPDATE InstallAttempt SET state='interrupted' WHERE command=?1 AND state='running'",
-            [c.id],
-        )?;
-        tx.execute(
-            "INSERT INTO InstallAttempt(command,state,reason) VALUES(?1,'running',?2)",
-            (c.id, &why),
-        )?;
-        let attempt = tx.last_insert_rowid();
-        tx.execute(
-            "UPDATE InstallCommand SET state='running',reason=?2,fingerprint=?3 WHERE id=?1",
-            params![c.id, why, c.fingerprint],
-        )?;
+        tx.interrupt_install_attempts(c.id)?;
+        let attempt = tx.insert_install_attempt(c.id, &why)?;
+        tx.start_install_command(c.id, &why, &c.fingerprint)?;
         tx.commit()?;
         self.run += 1;
         self.refresh();
@@ -421,10 +400,7 @@ impl<'a> Checks<'a> {
                 .collect::<Vec<_>>()
                 .join("\n");
             let tx = db.unchecked_transaction()?;
-            tx.execute(
-                "UPDATE InstallAttempt SET pending=?2 WHERE id=?1",
-                (attempt, &pending),
-            )?;
+            tx.set_install_attempt_pending(attempt, &pending)?;
             // Keep retry evidence even if the shell exits unsuccessfully or
             // publication fails. It grants no ownership or cleanup rights.
             for path in &seen.writes {
@@ -432,10 +408,7 @@ impl<'a> Checks<'a> {
                     || (!before.contains_key(path) && existing(&tx, path)?.is_none()))
                     && safe(self.root, path)?.is_file()
                 {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO InstallPartial VALUES(?1,?2,?3)",
-                        params![c.id, path, signature(self.root, path)?],
-                    )?;
+                    tx.upsert_install_partial(c.id, path, &signature(self.root, path)?)?;
                 }
             }
             tx.commit()?;
@@ -447,7 +420,7 @@ impl<'a> Checks<'a> {
                     }
                 }
                 ignored = c.ignore && status.code().is_some();
-                bail!("Shell exited with {status}. For missing producers try a full update or include their directory");
+                bail!("Shell exited with {status}. For missing producers run 'tuporc install' without targets or include their directory");
             }
             self.publish(db, c, attempt, &before, seen, &adopted)
         })();
@@ -459,14 +432,8 @@ impl<'a> Checks<'a> {
                     c.label
                 );
                 let tx = db.unchecked_transaction()?;
-                tx.execute(
-                    "UPDATE InstallCommand SET state='failed',reason=?2 WHERE id=?1",
-                    (c.id, &message),
-                )?;
-                tx.execute(
-                    "UPDATE InstallAttempt SET state='failed',reason=?2 WHERE id=?1",
-                    (attempt, &message),
-                )?;
+                tx.fail_install_command(c.id, &message)?;
+                tx.fail_install_attempt(attempt, &message)?;
                 tx.commit()?;
                 if ignored {
                     crate::build_log::stderr(format_args!("Warning: {message}"));
@@ -491,18 +458,16 @@ impl<'a> Checks<'a> {
             let current = safe(self.root, path)?;
             if let Some((_, 4, Some(id))) = existing(db, path)? {
                 if id != c.id
-                    && !db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM InstallCommand WHERE id=?1)",
-                        [id],
-                        |r| r.get::<_, bool>(0),
-                    )?
+                    && !db.is_install_command(id, |r| r.get(0))?
                 {
                     bail!("Ownership conflict at {path}: already generated by rule {id}");
                 }
             }
-            let owner=db.query_row("SELECT o.command,x.state,t.name,t.source,x.line FROM InstallOutput o
-                JOIN InstallCommand x ON x.id=o.command JOIN InstallTask t ON t.id=x.task WHERE o.path=?1 AND o.kind='file'",
-                [path],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,u32>(4)?))).optional()?;
+            let owner = db
+                .fetch_install_output_owner(path, |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()?;
             if let Some((id, state, name, source, line)) = owner {
                 if id != c.id && state != "retired" {
                     bail!("Ownership conflict at {path}: {name} #{id} ({source}:{line}) already owns it");
@@ -621,71 +586,53 @@ impl<'a> Checks<'a> {
                 && (!inputs.is_empty() || !seen.writes.is_empty() || !seen.deletes.is_empty()));
         if uncertain {
             let message = format!(
-                "{}: uncertain file activity without complete evidence, retry on next update",
+                "{}: uncertain file activity without complete evidence, retry on next installation",
                 c.label
             );
             let tx = db.unchecked_transaction()?;
-            tx.execute(
-                "UPDATE InstallAttempt SET state='uncertain',reason=?2 WHERE id=?1",
-                (attempt, &message),
-            )?;
-            tx.execute(
-                "UPDATE InstallCommand SET state='uncertain',reason=?2 WHERE id=?1",
-                (c.id, &message),
-            )?;
+            tx.mark_install_attempt_uncertain(attempt, &message)?;
+            tx.mark_install_command_uncertain(c.id, &message)?;
             tx.commit()?;
             crate::build_log::stderr(format_args!("Warning: {message}"));
             return Ok(Outcome::Incomplete);
         }
         let tx = db.unchecked_transaction()?;
         if !retained {
-            tx.execute("DELETE FROM NormalLink WHERE to_id=?1 AND srcid IS NULL AND from_id IN (SELECT node FROM InstallInput WHERE command=?1)",[c.id])?;
-            tx.execute("DELETE FROM InstallInput WHERE command=?1", [c.id])?;
+            tx.delete_install_input_edges(c.id)?;
+            tx.delete_install_inputs(c.id)?;
         } else {
             // Retain dependencies of skipped copies. A removed source in a
             // shrinking tree must not trigger another run until it reappears.
-            for path in rows(
-                &tx,
-                "SELECT path FROM InstallInput WHERE command=?1",
-                [c.id],
+            for path in collect_rows(
+                |f| tx.for_each_install_input_path(c.id, f),
                 |r| r.get::<_, String>(0),
             )? {
                 if !before.contains_key(&path) && !input_path(self.root, &path)?.try_exists()? {
-                    tx.execute("UPDATE InstallInput SET signature='missing',generation=?3 WHERE command=?1 AND path=?2",
-                        params![c.id,path,attempt])?;
+                    tx.mark_install_input_missing(c.id, &path, attempt)?;
                 }
             }
         }
-        for path in rows(
-            &tx,
-            "SELECT path FROM InstallRoot WHERE id IN
-            (SELECT root FROM InstallWatch WHERE command=?1)",
-            [c.id],
+        for path in collect_rows(
+            |f| tx.for_each_install_watch_path(c.id, f),
             |r| r.get::<_, String>(0),
         )? {
             if (retained || !before.contains_key(&path)) && !roots.contains(&path) {
                 roots.push(path);
             }
         }
-        tx.execute("DELETE FROM InstallWatch WHERE command=?1", [c.id])?;
+        tx.delete_install_watches(c.id)?;
         for (path, kind, hash) in inputs {
             let id = materialize(&tx, self.root, path, None)?;
             edge(&tx, id, c.id, 10)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO InstallInput VALUES(?1,?2,?3,?4,?5,?6)",
-                params![c.id, id, path, kind, hash, attempt],
-            )?;
+            tx.upsert_install_input(c.id, id, path, kind.into(), &hash, attempt)?;
         }
         for dir in roots {
             let digest = self.digest(&tx, &dir)?;
-            tx.execute("INSERT OR IGNORE INTO InstallRoot(path) VALUES(?1)", [&dir])?;
-            tx.execute("INSERT OR REPLACE INTO InstallWatch SELECT ?1,id,?3,?4 FROM InstallRoot WHERE path=?2",params![c.id,dir,digest,attempt])?;
+            tx.insert_install_root(&dir)?;
+            tx.upsert_install_watch(c.id, &dir, &digest, attempt)?;
         }
         for (path, node, kind) in released {
-            tx.execute(
-                "DELETE FROM InstallOutput WHERE command=?1 AND path=?2",
-                (c.id, path),
-            )?;
+            tx.delete_install_output(c.id, path)?;
             if kind == "file" {
                 release(&tx, c.id, node, false)?;
             }
@@ -697,9 +644,8 @@ impl<'a> Checks<'a> {
                 "file"
             };
             if kind == "file" {
-                tx.execute("DELETE FROM NormalLink WHERE to_id IN (SELECT node FROM InstallOutput WHERE path=?1)
-                    AND from_id IN (SELECT id FROM InstallCommand WHERE state='retired')",[path])?;
-                tx.execute("DELETE FROM InstallOutput WHERE path=?1 AND command IN (SELECT id FROM InstallCommand WHERE state='retired')",[path])?;
+                tx.delete_retired_install_output_edges(path)?;
+                tx.delete_retired_install_outputs_at_path(path)?;
             }
             let node = materialize(&tx, self.root, path, Some((c.id, hash)))?;
             if kind == "file" {
@@ -708,27 +654,23 @@ impl<'a> Checks<'a> {
                     .iter()
                     .any(|(p, _, old, _)| p == path && old == hash)
                 {
-                    tx.execute("WITH RECURSIVE consumers(id) AS (
-                        SELECT ?1 UNION SELECT to_id FROM NormalLink JOIN consumers ON id=from_id
-                    ) INSERT OR IGNORE INTO ChangeList(id,type,change)
-                    SELECT id,type,0 FROM Node WHERE id IN consumers AND type=1 AND instr(flags,'i')>0",
-                    [node])?;
+                    tx.mark_install_consumers_changed(node)?;
                 }
             }
-            tx.execute(
-                "INSERT INTO InstallOutput VALUES(?1,?2,?3,?4,?5,?6,?7)
-                ON CONFLICT(command,path) DO UPDATE SET node=excluded.node,kind=excluded.kind,
-                signature=excluded.signature,generation=excluded.generation",
-                params![c.id, node, path, kind, hash, !adopted.contains(path), attempt],
+            tx.upsert_install_output(
+                c.id,
+                node,
+                path,
+                kind,
+                hash,
+                (!adopted.contains(path)).into(),
+                attempt,
             )?;
         }
-        tx.execute("UPDATE InstallCommand SET state='clean',reason='',successful_fingerprint=fingerprint,generation=?2 WHERE id=?1",(c.id,attempt))?;
-        tx.execute(
-            "UPDATE InstallAttempt SET state='complete',pending='' WHERE id=?1",
-            [attempt],
-        )?;
-        tx.execute("DELETE FROM ChangeList WHERE id=?1", [c.id])?;
-        tx.execute("DELETE FROM InstallPartial WHERE command=?1", [c.id])?;
+        tx.complete_install_command(c.id, attempt)?;
+        tx.complete_install_attempt(attempt)?;
+        tx.delete_install_change(c.id)?;
+        tx.delete_install_partials(c.id)?;
         tx.commit()?;
         self.claimed += products.values().filter(|v| *v != "directory").count();
         self.refresh();
@@ -736,8 +678,10 @@ impl<'a> Checks<'a> {
     }
 
     pub fn cleanup(&mut self, db: &Connection, targets: &[String]) -> Result<()> {
-        let retired=rows(db,"SELECT c.id,t.dir,t.name FROM InstallCommand c JOIN InstallTask t ON t.id=c.task WHERE c.state='retired'",
-            [],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
+        let retired = collect_rows(
+            |f| db.for_each_retired_install_command(f),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )?;
         for (id, dir, name) in retired {
             if !targets.is_empty()
                 && !targets
@@ -751,13 +695,7 @@ impl<'a> Checks<'a> {
                 if kind != "file" {
                     continue;
                 }
-                let eligible: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM InstallOutput o JOIN Node n ON o.node=n.id
-                    WHERE o.command=?1 AND o.node=?2 AND o.created AND n.srcid=?1 AND n.type=4
-                    AND NOT EXISTS(SELECT 1 FROM NormalLink WHERE to_id=?2 AND from_id<>?1))",
-                    (id, node),
-                    |r| r.get(0),
-                )?;
+                let eligible = tx.can_remove_retired_install_output(id, node, |r| r.get(0))?;
                 let status = signature(self.root, &path);
                 if let Err(err) = &status {
                     if err.downcast_ref::<std::io::Error>().is_some() {
@@ -789,39 +727,25 @@ impl<'a> Checks<'a> {
                     release(&tx, id, node, true)?;
                 }
             }
-            for table in [
-                "InstallOutput",
-                "InstallInput",
-                "InstallWatch",
-                "InstallPartial",
-            ] {
-                tx.execute(&format!("DELETE FROM {table} WHERE command=?1"), [id])?;
-            }
-            tx.execute("DELETE FROM InstallCommand WHERE id=?1", [id])?;
-            tx.execute("DELETE FROM Node WHERE id=?1 AND type=10", [id])?;
+            tx.delete_install_outputs(id)?;
+            tx.delete_install_inputs(id)?;
+            tx.delete_install_watches(id)?;
+            tx.delete_install_partials(id)?;
+            tx.delete_retired_install_command(id)?;
+            tx.delete_install_graph_node(id)?;
             tx.commit()?;
         }
-        db.execute_batch("DELETE FROM InstallRoot WHERE id NOT IN (SELECT root FROM InstallWatch);
-            DELETE FROM InstallTask WHERE active=0 AND id NOT IN (SELECT task FROM InstallCommand);
-            DELETE FROM InstallEnv WHERE task NOT IN (SELECT id FROM InstallTask);
-            DELETE FROM InstallPredecessor WHERE task NOT IN (SELECT id FROM InstallTask);
-            DELETE FROM Node WHERE type=10 AND name LIKE '&install/%' AND id NOT IN (SELECT id FROM InstallTask UNION SELECT id FROM InstallCommand);")?;
+        db.cleanup_unused_install_records()?;
         Ok(())
     }
 }
 
 fn release(db: &Connection, command: i64, node: i64, preserve: bool) -> Result<()> {
-    db.execute(
-        "DELETE FROM NormalLink WHERE from_id=?1 AND to_id=?2 AND srcid IS NULL",
-        (command, node),
-    )?;
+    db.delete_install_output_edge(command, node)?;
     if preserve {
-        db.execute(
-            "UPDATE Node SET type=0,srcid=NULL WHERE id=?1 AND srcid=?2",
-            (node, command),
-        )?;
+        db.preserve_install_path_node(node, command)?;
     } else {
-        db.execute("DELETE FROM Node WHERE id=?1 AND srcid=?2", (node, command))?;
+        db.delete_install_path_node(node, command)?;
     }
     Ok(())
 }

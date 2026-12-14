@@ -50,11 +50,11 @@ fn update_reports_phase_timings_when_requested() {
     let summary_prefix = "Build timings: ";
     assert_success(tuporc(&["init"]));
 
-    let output = tuporc(&["upd"]);
+    let output = tuporc(&["build"]);
     assert!(!String::from_utf8_lossy(&output.stdout).contains(summary_prefix));
     assert_success(output);
 
-    let output = tuporc(&["upd", "--timings", "--log-file", "build.log"]);
+    let output = tuporc(&["install", "--timings", "--log-file", "build.log"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let summary = stdout.lines().last().unwrap();
     let phases: Vec<_> = summary
@@ -72,12 +72,12 @@ fn update_reports_phase_timings_when_requested() {
     assert_eq!(log.lines().last(), Some(summary));
     assert_success(output);
 
-    let output = tuporc(&["upd", "--timings", "--skip-scan"]);
+    let output = tuporc(&["build", "--timings", "--skip-scan"]);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Build timings: scan skipped, parse "));
     assert_success(output);
 
     fs::write(fixture.0.join("Tupfile.lua"), "error('broken Lua rule')\n").unwrap();
-    let output = tuporc(&["upd", "--timings"]);
+    let output = tuporc(&["build", "--timings"]);
     assert!(!output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let summary = stdout.lines().last().unwrap();
@@ -112,7 +112,7 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
 
     let log = fixture.0.join("build.log");
     fs::write(&log, "previous build").unwrap();
-    let update = || tuporc().args(["upd", "--log-file", "build.log"]).output().unwrap();
+    let update = || tuporc().args(["build", "--log-file", "build.log"]).output().unwrap();
     let lock = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -136,7 +136,7 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
         .unwrap();
     workspace_lock.lock().unwrap();
     let mut waiting = tuporc()
-        .args(["upd", "--log-file", "build.log", "new-target"])
+        .args(["build", "--log-file", "build.log", "new-target"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -172,7 +172,7 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
     assert!(!contents.contains('\x1b'));
 
     let missing = tuporc()
-        .args(["upd", "--log-file", "build.log", "missing-target"])
+        .args(["build", "--log-file", "build.log", "missing-target"])
         .output()
         .unwrap();
     assert!(!missing.status.success());

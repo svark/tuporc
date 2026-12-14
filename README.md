@@ -4,13 +4,23 @@ Tuporc orchestrates the execution of multiple compilation steps inferred from la
 It follows Mozilla tup build idea to track file changes and dependencies both statically and dynamically thereby
 minimize unnecessary recompilation by tracking dependencies and only rebuilding what is necessary.
 
-During an update, Tuporc shows one progress indicator and prints each completed rule and its
+## Building and installing
+
+Run `tuporc build` to scan, parse and execute regular rules. Bare `tuporc`
+builds the current directory. Run `tuporc install` to build and verify the
+selected targets first, then run pending install steps. Both commands accept
+the same directory targets and build options.
+
+If a script used `tuporc upd`, switch it to `tuporc install` to keep the
+previous behavior or `tuporc build` to skip installation.
+
+During a build, Tuporc shows one progress indicator and prints each completed rule and its
 output above it. Failed rules are labeled with their working directory, command, and failure
 reason; the same rule output is available when output is redirected.
 
 ## Installing after a successful build
 
-Prefix a rule with `install` to defer it until `tuporc upd` has finished all
+Prefix a rule with `install` to defer it until `tuporc install` has finished all
 selected regular rules and verified their file I/O.
 
 ```make
@@ -29,8 +39,9 @@ producer a regular rule too.
 ### Tracked install tasks
 
 Use `defineinstall` for a shell recipe whose inputs and outputs are discovered
-during installation. A successful `tuporc upd` runs selected tasks after the
-regular build. Running `tuporc parse` only records their definitions.
+during installation. `tuporc install` checks selected tasks even if the regular
+build is up to date. Both `tuporc parse` and `tuporc build` record definitions
+and leave pending tasks and retirement cleanup for the next installation.
 
 ```make
 defineinstall install_python :
@@ -42,13 +53,13 @@ Each logical line runs in its own shell in the owning Tupfile's directory.
 Use a script for commands that share shell state. List prerequisite tasks
 after the optional colon, for example `defineinstall alias : install_python`.
 Prefix a line with `@` to suppress echo or `-` to continue after a nonzero
-exit and retry the line on the next update.
+exit and retry the line on the next installation.
 
 Tuporc checks previously observed files and directory contents before
 rerunning a line. Use an empty staging directory for initial discovery.
 Tracing cannot prevent an unexpected write, and Tuporc refuses to adopt
 pre-existing files. A backend without directory enumeration support reports
-incomplete discovery and retries on each selected update. See the
+incomplete discovery and retries on each selected installation. See the
 [`defineinstall` specification](docs/defineinstall.md) for the ownership,
 dependency and cleanup rules.
 
