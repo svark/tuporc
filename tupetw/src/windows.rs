@@ -38,11 +38,22 @@ fn stop_and_check(name: &std::ffi::OsStr) -> Result<(), TraceError> {
         ControlTraceW(Default::default(), &name, &mut stats.props, EVENT_TRACE_CONTROL_STOP)
     };
     status.ok().map_err(|e| TraceError::Backend(format!("Cannot drain ETW: {e}")))?;
-    let p = stats.props;
+    check_trace_loss(&stats.props)
+}
+
+fn check_trace_loss(p: &EVENT_TRACE_PROPERTIES) -> Result<(), TraceError> {
     if p.EventsLost != 0 || p.RealTimeBuffersLost != 0 || p.LogBuffersLost != 0 {
         return Err(TraceError::Backend(format!(
-            "Incomplete ETW trace: {} events, {} real-time buffers and {} log buffers lost",
-            p.EventsLost, p.RealTimeBuffersLost, p.LogBuffersLost
+            "Incomplete ETW trace: {} events, {} real-time buffers and {} log buffers lost \
+             ({} of {} buffers free, min {}, max {}, {} KiB per buffer)",
+            p.EventsLost,
+            p.RealTimeBuffersLost,
+            p.LogBuffersLost,
+            p.FreeBuffers,
+            p.NumberOfBuffers,
+            p.MinimumBuffers,
+            p.MaximumBuffers,
+            p.BufferSize
         )));
     }
     Ok(())
@@ -530,11 +541,14 @@ impl DynDepTracker {
         if self.process_provider.is_none() || self.file_init_io_provider.is_none() {
             return Err(TraceError::AlreadyRunning);
         }
-        // Process and file events arrive in bursts during parallel builds.
+        // ferrisetw uses a shared ETW pool. With no minimum, it can start
+        // with two buffers, before the consumer is running. Reserve 16 MiB
+        // for system-wide startup bursts and let the pool grow to 64 MiB.
         let b = builder
             .set_trace_properties(TraceProperties {
-                buffer_size: 64,
-                max_buffer: 256,
+                buffer_size: 128,
+                min_buffer: 128,
+                max_buffer: 512,
                 ..TraceProperties::default()
             })
             .enable(self.process_provider.take().unwrap())
@@ -589,6 +603,24 @@ impl Drop for DynDepTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_any_kernel_event_or_buffer_loss() {
+        let properties = EVENT_TRACE_PROPERTIES::default();
+        assert!(check_trace_loss(&properties).is_ok());
+        for (events, real_time, log) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let properties = EVENT_TRACE_PROPERTIES {
+                EventsLost: events,
+                RealTimeBuffersLost: real_time,
+                LogBuffersLost: log,
+                ..Default::default()
+            };
+            let error = check_trace_loss(&properties).unwrap_err().to_string();
+            assert!(error.contains(&format!(
+                "{events} events, {real_time} real-time buffers and {log} log buffers lost"
+            )));
+        }
+    }
 
     #[test]
     fn normalizes_etw_paths_without_requiring_files_to_exist() {

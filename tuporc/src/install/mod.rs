@@ -1,3 +1,4 @@
+mod copy;
 mod definitions;
 mod manifest;
 mod trace;
@@ -80,6 +81,7 @@ pub(crate) struct Command {
     ignore: bool,
     env: BTreeMap<String, String>,
     fingerprint: String,
+    copy: Option<copy::Copy>,
 }
 
 #[derive(Default)]
@@ -153,6 +155,8 @@ impl Plan {
             for (id, ordinal, line, text, quiet, ignore) in commands {
                 plan.order.insert(id, (dir.clone(), name.clone(), ordinal));
                 let fingerprint = fingerprint(&dir, &text, quiet, ignore, &env);
+                let copy = copy::Copy::parse(&text)
+                    .wrap_err_with(|| format!("Install mapping in {source}:{line}"))?;
                 plan.commands.insert(
                     id,
                     Command {
@@ -165,6 +169,7 @@ impl Plan {
                         ignore,
                         env: env.clone(),
                         fingerprint,
+                        copy,
                     },
                 );
                 for prev in before {
@@ -211,12 +216,19 @@ impl Plan {
                     consumers.entry(path.into()).or_default().push(cmd as i32);
                 }
             }
+            for (id, command) in &plan.commands {
+                if let Some(copy) = &command.copy {
+                    consumers.entry(copy.input_root().to_owned()).or_default().push(*id as i32);
+                }
+            }
             for (producer, output) in products {
                 let path = Path::new(&output);
                 for ancestor in path.strip_prefix(".").unwrap_or(path).ancestors() {
                     if let Some(commands) = consumers.get(ancestor) {
                         for &cmd in commands {
-                            if producer != cmd {
+                            if producer != cmd && plan.commands[&(cmd as i64)].copy.as_ref()
+                                .is_none_or(|copy| copy.consumes(path.strip_prefix(".").unwrap_or(path)))
+                            {
                                 plan.edges.push((producer, cmd));
                             }
                         }

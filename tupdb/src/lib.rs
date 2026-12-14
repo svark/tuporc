@@ -16,4 +16,5 @@ pub mod db;
 pub mod deletes;
 pub mod error;
 pub mod inserts;
+pub mod install_definitions;
 pub mod queries;

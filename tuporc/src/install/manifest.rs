@@ -13,7 +13,7 @@ pub(super) enum Outcome {
 }
 
 pub(super) struct Checks<'a> {
-    root: &'a Path,
+    pub(super) root: &'a Path,
     ignore: ignore::gitignore::Gitignore,
     digests: HashMap<String, String>,
     run: usize,
@@ -24,10 +24,19 @@ pub(super) struct Checks<'a> {
 }
 
 #[derive(Eq, PartialEq, Clone)]
-struct Stamp(bool, u64, SystemTime);
-type Snapshot = BTreeMap<String, Stamp>;
+pub(super) struct Stamp(pub(super) bool, u64, SystemTime);
+pub(super) type Snapshot = BTreeMap<String, Stamp>;
 
-fn linked(m: &fs::Metadata) -> bool {
+impl Stamp {
+    pub(super) fn from_path(path: &Path) -> Result<Self> {
+        Self::from_metadata(&path.metadata()?)
+    }
+    pub(super) fn from_metadata(meta: &fs::Metadata) -> Result<Self> {
+        Ok(Self(meta.is_dir(), meta.len(), meta.modified()?))
+    }
+}
+
+pub(super) fn linked(m: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -58,8 +67,39 @@ pub(super) fn safe(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(current)
 }
 
+// Read-only mapping for explicit copy inputs. The root scanner already
+// indexes top-level directory aliases under their workspace names.
+pub(super) fn input_path(root: &Path, path: &str) -> Result<PathBuf> {
+    let mut parts = Path::new(path).components();
+    let Some(std::path::Component::Normal(name)) = parts.next() else {
+        return safe(root, path);
+    };
+    let first = root.join(name);
+    if first.symlink_metadata().is_ok_and(|meta| linked(&meta)) && first.is_dir() {
+        // Preserve the logical alias in the database, but inspect descendants
+        // from the resolved directory without following additional links.
+        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".tup") {
+            bail!("Cannot read workspace metadata through install-copy");
+        }
+        let base = first.canonicalize()?;
+        let canonical = root.canonicalize()?;
+        if base.starts_with(canonical.join(".git")) || base.starts_with(canonical.join(".tup")) {
+            bail!("Install input alias points at workspace metadata: {path}");
+        }
+        return safe(&base, &slash(parts.as_path())?);
+    }
+    safe(root, path)
+}
+
 fn signature(root: &Path, path: &str) -> Result<String> {
-    let absolute = safe(root, path)?;
+    file_signature(safe(root, path)?, path)
+}
+
+fn input_signature(root: &Path, path: &str) -> Result<String> {
+    file_signature(input_path(root, path)?, path)
+}
+
+fn file_signature(absolute: PathBuf, path: &str) -> Result<String> {
     if !absolute.try_exists()? {
         return Ok("missing".into());
     }
@@ -72,17 +112,21 @@ fn signature(root: &Path, path: &str) -> Result<String> {
     Ok(tupparser::transform::compute_hash(absolute)?)
 }
 
+fn child(db: &Connection, parent: i64, name: &str) -> Result<Option<(i64, i64, Option<i64>)>> {
+    let sql = if cfg!(windows) {
+        "SELECT id,type,srcid FROM Node WHERE dir=?1 AND name=?2 COLLATE NOCASE
+         ORDER BY name=?2 DESC LIMIT 1"
+    } else {
+        "SELECT id,type,srcid FROM Node WHERE dir=?1 AND name=?2"
+    };
+    Ok(db.query_row(sql, (parent, name), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
+}
+
 fn existing(db: &Connection, path: &str) -> Result<Option<(i64, i64, Option<i64>)>> {
     let mut parent = 1;
     let mut found = None;
     for part in path.split('/').filter(|p| !p.is_empty()) {
-        found = db
-            .query_row(
-                "SELECT id,type,srcid FROM Node WHERE dir=?1 AND name=?2",
-                (parent, part),
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        found = child(db, parent, part)?;
         let Some((id, _, _)) = found else {
             return Ok(None);
         };
@@ -111,21 +155,18 @@ fn materialize(
             (false, true) => 4,
             (false, false) => 0,
         };
-        db.execute(
-            "INSERT OR IGNORE INTO Node(dir,name,type,mtime_ns,srcid) VALUES(?1,?2,?3,?4,?5)",
-            params![
-                parent,
-                part,
-                kind,
-                crate::scan::file_mtime(&meta),
-                output.map(|(owner, _)| owner).filter(|_| !dir)
-            ],
-        )?;
-        let (id, ty): (i64, i64) = db.query_row(
-            "SELECT id,type FROM Node WHERE dir=?1 AND name=?2",
-            (parent, part),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (id, ty) = if let Some((id, ty, _)) = child(db, parent, part)? {
+            (id, ty)
+        } else {
+            db.execute(
+                "INSERT INTO Node(dir,name,type,mtime_ns,srcid) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    parent, part, kind, crate::scan::file_mtime(&meta),
+                    output.map(|(owner, _)| owner).filter(|_| !dir)
+                ],
+            )?;
+            (db.last_insert_rowid(), kind)
+        };
         if dir {
             if !matches!(ty, 2 | 7) {
                 bail!("Expected directory at {prefix:?}");
@@ -159,7 +200,7 @@ fn edge(db: &Connection, from: i64, to: i64, kind: i64) -> Result<()> {
     Ok(())
 }
 
-fn outputs(db: &Connection, id: i64) -> Result<Vec<(String, String, String, i64)>> {
+pub(super) fn outputs(db: &Connection, id: i64) -> Result<Vec<(String, String, String, i64)>> {
     rows(
         db,
         "SELECT path,kind,signature,node FROM InstallOutput WHERE command=?1",
@@ -187,13 +228,13 @@ impl<'a> Checks<'a> {
     pub fn summary(&self) {
         crate::build_log::stdout(format_args!("Install: {} commands run, {} watches refreshed, {} files claimed, {} preserved, {} removed",self.run,self.refreshed,self.claimed,self.preserved,self.removed));
     }
-    fn inventory(&self, dir: &str) -> Result<Snapshot> {
-        let base = safe(self.root, dir)?;
+    pub(super) fn inventory(&self, dir: &str) -> Result<Snapshot> {
+        let base = input_path(self.root, dir)?;
         let mut result = BTreeMap::new();
         if !base.try_exists()? {
             return Ok(result);
         }
-        let walk = WalkDir::new(base)
+        let walk = WalkDir::new(&base)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| {
@@ -201,7 +242,10 @@ impl<'a> Checks<'a> {
                     || (!e.file_type().is_symlink()
                         && !self
                             .ignore
-                            .matched(e.path(), e.file_type().is_dir())
+                            .matched_path_or_any_parents(
+                                Path::new(dir).join(e.path().strip_prefix(&base).unwrap()),
+                                e.file_type().is_dir(),
+                            )
                             .is_ignore())
             });
         for item in walk {
@@ -210,7 +254,12 @@ impl<'a> Checks<'a> {
             if linked(&meta) {
                 continue;
             }
-            let rel = slash(entry.path().strip_prefix(self.root)?)?;
+            let child = entry.path().strip_prefix(&base)?;
+            let rel = if child.as_os_str().is_empty() {
+                dir.to_owned()
+            } else {
+                slash(&Path::new(dir).join(child))?
+            };
             result.insert(rel, Stamp(meta.is_dir(), meta.len(), meta.modified()?));
         }
         Ok(result)
@@ -264,7 +313,7 @@ impl<'a> Checks<'a> {
             [c.id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )? {
-            if signature(self.root, &path)? != old {
+            if input_signature(self.root, &path)? != old {
                 return Ok(Some(format!("input changed: {path}")));
             }
         }
@@ -314,7 +363,13 @@ impl<'a> Checks<'a> {
             }
         }
         safe(self.root, &c.dir)?;
-        let before = self.inventory("")?;
+        let mut prepared = c.copy.as_ref().map(|copy| copy.prepare(self, db, c.id)).transpose()?;
+        let before = if let Some(copy) = &mut prepared {
+            std::mem::take(&mut copy.before)
+        } else {
+            self.inventory("")?
+        };
+        let declared = prepared.as_ref().map(|copy| copy.destinations()).unwrap_or_default();
         let mut partial = HashSet::new();
         for (path, old) in rows(
             db,
@@ -345,7 +400,20 @@ impl<'a> Checks<'a> {
         self.refresh();
         let mut ignored = false;
         let result = (|| -> Result<_> {
-            let (status, seen) = run(&self.ignore)?;
+            let adopted;
+            let (status, seen) = if let Some(copy) = prepared {
+                let files = trace::Observations {
+                    writes: declared.iter().cloned().collect(),
+                    ..trace::Observations::default()
+                };
+                self.validate_writes(db, c, &files, &before, &partial, &declared)?;
+                copy.apply(self.root, &before)?;
+                adopted = copy.adopted;
+                (std::process::ExitStatus::default(), copy.observations)
+            } else {
+                adopted = HashSet::new();
+                run(&self.ignore)?
+            };
             let pending = seen
                 .writes
                 .union(&seen.deletes)
@@ -371,7 +439,7 @@ impl<'a> Checks<'a> {
                 }
             }
             tx.commit()?;
-            self.validate_writes(db, c, &seen, &before, &partial)?;
+            self.validate_writes(db, c, &seen, &before, &partial, &declared)?;
             if !status.success() {
                 for (path, _, old, _) in outputs(db, c.id)? {
                     if !seen.writes.contains(&path) && signature(self.root, &path)? != old {
@@ -381,7 +449,7 @@ impl<'a> Checks<'a> {
                 ignored = c.ignore && status.code().is_some();
                 bail!("Shell exited with {status}. For missing producers try a full update or include their directory");
             }
-            self.publish(db, c, attempt, &before, seen)
+            self.publish(db, c, attempt, &before, seen, &adopted)
         })();
         match result {
             Ok(outcome) => Ok(outcome),
@@ -417,6 +485,7 @@ impl<'a> Checks<'a> {
         seen: &Observations,
         before: &Snapshot,
         partial: &HashSet<String>,
+        declared: &HashSet<String>,
     ) -> Result<()> {
         for path in seen.writes.union(&seen.deletes) {
             let current = safe(self.root, path)?;
@@ -446,6 +515,11 @@ impl<'a> Checks<'a> {
             if current.is_dir() && before.get(path).is_none_or(|stamp| stamp.0) {
                 continue;
             }
+            if declared.contains(path)
+                && existing(db, path)?.is_none_or(|(_, ty, _)| ty == 0)
+            {
+                continue;
+            }
             if !partial.contains(path)
                 && (before.contains_key(path) || existing(db, path)?.is_some())
             {
@@ -462,6 +536,7 @@ impl<'a> Checks<'a> {
         attempt: i64,
         before: &Snapshot,
         seen: Observations,
+        adopted: &HashSet<String>,
     ) -> Result<Outcome> {
         let previous = outputs(db, c.id)?;
         let mut retained = false;
@@ -499,7 +574,7 @@ impl<'a> Checks<'a> {
             if products.contains_key(path) || previous.iter().any(|(p, _, _, _)| p == path) {
                 continue;
             }
-            let absolute = safe(self.root, path)?;
+            let absolute = input_path(self.root, path)?;
             if !absolute.is_file() {
                 if before.get(path).is_some_and(|s| !s.0) && !seen.deletes.contains(path) {
                     bail!("Input disappeared during installation: {path}");
@@ -511,7 +586,7 @@ impl<'a> Checks<'a> {
             if before.get(path) != Some(&stamp) {
                 bail!("Input changed during installation: {path}");
             }
-            inputs.push((path, *kind, signature(self.root, path)?));
+            inputs.push((path, *kind, input_signature(self.root, path)?));
         }
         let mut roots: Vec<String> = Vec::new();
         for dir in &seen.listings {
@@ -575,7 +650,7 @@ impl<'a> Checks<'a> {
                 [c.id],
                 |r| r.get::<_, String>(0),
             )? {
-                if !before.contains_key(&path) && !safe(self.root, &path)?.try_exists()? {
+                if !before.contains_key(&path) && !input_path(self.root, &path)?.try_exists()? {
                     tx.execute("UPDATE InstallInput SET signature='missing',generation=?3 WHERE command=?1 AND path=?2",
                         params![c.id,path,attempt])?;
                 }
@@ -641,8 +716,10 @@ impl<'a> Checks<'a> {
                 }
             }
             tx.execute(
-                "INSERT OR REPLACE INTO InstallOutput VALUES(?1,?2,?3,?4,?5,1,?6)",
-                params![c.id, node, path, kind, hash, attempt],
+                "INSERT INTO InstallOutput VALUES(?1,?2,?3,?4,?5,?6,?7)
+                ON CONFLICT(command,path) DO UPDATE SET node=excluded.node,kind=excluded.kind,
+                signature=excluded.signature,generation=excluded.generation",
+                params![c.id, node, path, kind, hash, !adopted.contains(path), attempt],
             )?;
         }
         tx.execute("UPDATE InstallCommand SET state='clean',reason='',successful_fingerprint=fingerprint,generation=?2 WHERE id=?1",(c.id,attempt))?;

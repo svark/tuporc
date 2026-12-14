@@ -85,6 +85,40 @@ Keep `definetask` and `install :` semantics intact. A converter must choose one
 automatic owner for a recipe. Never emit an active static copy and a discovered
 copy for the same destination.
 
+### Declared copy commands
+
+A recipe line beginning with `tup-install-copy ` uses the same install
+scheduler and manifest as shell commands. The rest of the line is a JSON
+array. The kind is `file`, `tree` or `glob`, followed by the source
+and destination expressed as workspace-relative paths. A glob uses the same
+filename pattern in both paths and may list excluded basenames after the
+destination.
+
+```text
+defineinstall install_runtime
+    tup-install-copy ["file", "packages/runtime.dll", "bin/runtime.dll"]
+endinstall
+defineinstall install_resources
+    tup-install-copy ["tree", "packages/data", "share/data"]
+endinstall
+```
+
+A declared copy checks every destination against the live producer index
+before writing. It adopts existing byte-identical files in place. If an
+unowned file at a declared destination differs, Tuporc first saves its
+original bytes beneath `.tup/install-adoption`, retaining the destination
+path in the backup name, and then replaces the file. Tuporc preserves
+previously unowned destinations on retirement. Files created by the task
+are eligible for the ordinary retirement checks.
+
+Declared copy inputs can cross a top-level workspace directory symlink or
+junction. The manifest retains the logical workspace path for regular
+producer links, source signatures and recursive membership. The installer
+does not descend nested link entries in a watched tree. Destinations
+remain subject to the link checks for writes, backup and retirement. These
+copies supply their observations directly from the declared mapping. The
+shell trace policy below applies to ordinary recipe lines.
+
 ## 2. Identity and durable state
 
 Identify a task by its owning Tupfile and name. Give each command a persistent
@@ -114,8 +148,8 @@ names are suggestions. The temporary I/O database is cleared between phases.
 | `InstallOutput` | Command ID, output node ID and normalized path, kind, last verified content hash or directory presence, creation provenance, execution generation |
 | `InstallAttempt` | Command ID, attempt ID, start state, completion or interruption, failure reason and pending cleanup |
 
-Project learned file edges into the existing graph as `input → command` and
-`command → GenF`. Maintain one producer per path across all phases. Preserve
+Project learned file edges into the existing graph as `input â†’ command` and
+`command â†’ GenF`. Maintain one producer per path across all phases. Preserve
 ordinary `File` and generated `GenF` input types and producer IDs. Use a
 distinct command identity in the graph since `Node(dir, name)` is unique and
 two tasks can contain identical text. Use a schema migration with empty install
