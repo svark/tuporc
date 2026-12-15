@@ -1955,8 +1955,12 @@ fn check_node_io(
             {
                 continue;
             }
-            // Rules must write their declared outputs only.
-            if output_matches_declared(&outs, file_node) {
+            // Check the directory entry itself without exempting files inside it.
+            if output_matches_declared(&outs, file_node)
+                || Path::new(file_node)
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_dir())
+            {
                 continue;
             }
             return Err(eyre!(
@@ -2453,7 +2457,16 @@ mod execution_progress_tests {
         // A later process reused the PID. Its events must stay out of this rule.
         io_conn.conn.insert_trace("./unrelated.obj", 1234, 1, EventType::Write as u8, 0).unwrap();
         io_conn.conn.insert_trace("", 1234, 2, EventType::ProcessCreation as u8, 0).unwrap();
-        io_conn.conn.insert_trace("./undeclared.obj", 1234, 0, EventType::Write as u8, 0).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let undeclared_file = directory.path().join("undeclared.obj");
+        std::fs::write(&undeclared_file, b"object").unwrap();
+        let undeclared_file = undeclared_file.to_str().unwrap();
+        for path in [directory.path().to_str().unwrap(), undeclared_file] {
+            io_conn
+                .conn
+                .insert_trace(path, 1234, 0, EventType::Write as u8, 0)
+                .unwrap();
+        }
         let failure = verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db)
             .unwrap_err();
         assert!(failure.to_string().contains("undeclared.obj"));
@@ -2464,7 +2477,13 @@ mod execution_progress_tests {
         ).unwrap();
         assert_eq!(observed_edges, "48");
 
-        io_conn.conn.execute("DELETE FROM DynIO WHERE path_id = (SELECT id FROM DynIOPath WHERE path='./undeclared.obj')", []).unwrap();
+        io_conn
+            .conn
+            .execute(
+                "DELETE FROM DynIO WHERE path_id = (SELECT id FROM DynIOPath WHERE path=?)",
+                [undeclared_file],
+            )
+            .unwrap();
         #[cfg(windows)]
         for path in ["lib/compiler.pdb", r"lib\linker.PDB"] {
             io_conn
