@@ -75,6 +75,201 @@ fn print_task_expands_only_the_requested_recipes_without_running_them() {
 }
 
 #[test]
+fn print_task_selects_recipe_branches_and_expands_calls() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(root.path().join("Tupfile.ini"), "").unwrap();
+    fs::write(
+        root.path().join("tup.config"),
+        "PLATFORM = win\nHW_DEBUG = 0\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.join("lib")).unwrap();
+    fs::write(dir.join("lib/a.dll"), "").unwrap();
+    fs::write(
+        dir.join("Tupfile"),
+        concat!(
+            "CP := cp\nDEST = bin\n",
+            "define files\n  $(wildcard $1/**/$2)\nendef\n",
+            "define copy\n  $(CP) $(1) $(DEST)\n  echo $(PLATFORM)\nendef\n",
+            "definetask install:\n",
+            "  ifneq ($(PLATFORM),win)\n    echo unix\n",
+            "  else ifeq ($(HW_DEBUG),0)\n",
+            "    ifdef CP\n      $(call copy,release.dll)\n    endif\n",
+            "    echo $(notdir $(TUP_DOT)) \"$(call files,.,*.dll)\"\n",
+            "  else\n    echo debug\n  endif\n",
+            "  ifeq ($(PLATFORM),win)\n    echo windows\n  else\n    echo linux\n  endif\nendtask\n",
+            "definetask empty:\n  ifeq ($(HW_DEBUG),1)\n    echo debug\n  endif\nendtask\n",
+        ),
+    )
+    .unwrap();
+    let output = tuporc(&dir, &["print-task", "install", "empty"]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace('\\', "/"),
+        "cp release.dll bin\necho win\necho app \"lib/a.dll\"\necho windows\n"
+    );
+    assert_success(output);
+
+    fs::remove_file(dir.join("lib/a.dll")).unwrap();
+    let output = tuporc(&dir, &["print-task", "--json", "install"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_success(output);
+    assert_eq!(report["recipe"][2], "echo app \"\"");
+    assert_eq!(
+        report["input_recipe"],
+        serde_json::json!([
+            "cp release.dll bin",
+            "echo win",
+            "echo app \"$(wildcard ./**/*.dll)\"",
+            "echo windows"
+        ])
+    );
+    let raw = tuporc(&dir, &["print-task", "--raw", "install"]);
+    let text = String::from_utf8_lossy(&raw.stdout);
+    assert!(text.contains("  ifneq ($(PLATFORM),win)\n    echo unix\n"));
+    assert!(text.contains("      $(call copy,release.dll)\n"));
+    assert_eq!(
+        report["raw_recipe"],
+        serde_json::json!(text.lines().collect::<Vec<_>>())
+    );
+    assert_success(raw);
+    assert!(!root.path().join(".tup").exists());
+}
+
+#[test]
+fn print_task_keeps_all_active_definitions_in_order() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("Tupfile.ini"), "").unwrap();
+    fs::write(dir.join("tup.config"), "PLATFORM = win\n").unwrap();
+    fs::write(
+        dir.join("Tupfile"),
+        concat!(
+            "ifeq ($(PLATFORM),win)\n",
+            "    DEST := examples\n",
+            "    definetask install:\n        cp runtime.dll $(DEST)/\n    endtask\n",
+            "endif\n",
+            "DEST := include\n",
+            "definetask install:\n    cp api.h $(DEST)/\nendtask\n",
+        ),
+    )
+    .unwrap();
+
+    let expanded = ["cp runtime.dll include/", "cp api.h include/"];
+    let raw = ["        cp runtime.dll $(DEST)/", "    cp api.h $(DEST)/"];
+    for (options, expected) in [(&[][..], expanded), (&["--raw"][..], raw)] {
+        let output = tuporc(dir, &[&["print-task"], options, &["install"]].concat());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected.join("\n") + "\n");
+        assert_success(output);
+    }
+    let output = tuporc(dir, &["print-task", "--json", "install"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["recipe"], serde_json::json!(expanded));
+    assert_eq!(report["input_recipe"], serde_json::json!(expanded));
+    assert_eq!(report["raw_recipe"], serde_json::json!(raw));
+    assert_success(output);
+
+    fs::write(dir.join("tup.config"), "PLATFORM = linux\n").unwrap();
+    let output = tuporc(dir, &["print-task", "install"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "cp api.h include/\n");
+    assert_success(output);
+}
+
+#[test]
+fn print_task_finds_active_definitions_in_nested_includes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("Tupfile.ini"), "").unwrap();
+    fs::write(dir.join("tup.config"), "ENABLE = 1\n").unwrap();
+    fs::create_dir_all(dir.join("shared/nested")).unwrap();
+    fs::create_dir(dir.join("app")).unwrap();
+    fs::write(
+        dir.join("shared/tasks.tup"),
+        concat!(
+            "definetask install:\n    echo shared\nendtask\n",
+            "ifeq ($(ENABLE),1)\n    include nested/tasks.tup\nendif\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("shared/nested/tasks.tup"),
+        "definetask package:\n    echo nested $(ENABLE)\nendtask\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("app/Tupfile"),
+        concat!(
+            "definetask install:\n    echo before include\nendtask\n",
+            "include ../shared/tasks.tup\n",
+            "definetask install:\n    echo after include\nendtask\n",
+        ),
+    )
+    .unwrap();
+
+    let args = ["print-task", "-f", "app/Tupfile"];
+    let output = tuporc(dir, &[args.as_slice(), &["install", "package"]].concat());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "echo before include\necho shared\necho after include\necho nested 1\n"
+    );
+    assert_success(output);
+
+    let output = tuporc(dir, &[args.as_slice(), &["--json", "package"]].concat());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["input_recipe"], serde_json::json!(["echo nested 1"]));
+    assert_eq!(report["raw_recipe"], serde_json::json!(["    echo nested $(ENABLE)"]));
+    assert_success(output);
+
+    fs::write(dir.join("tup.config"), "ENABLE = 0\n").unwrap();
+    let output = tuporc(dir, &[args.as_slice(), &["package"]].concat());
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Task 'package' not found"));
+}
+
+#[test]
+fn print_task_expands_recipes_after_assignments_and_includes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("Tupfile.ini"), "").unwrap();
+    fs::write(dir.join("tup.config"), "").unwrap();
+    fs::write(
+        dir.join("Tupfile"),
+        concat!(
+            "DEST := early\n",
+            "RECURSIVE = $(DEST)\n",
+            "ifeq ($(RECURSIVE),early)\n",
+            "    SNAPSHOT := $(RECURSIVE)\n",
+            "    definetask install:\n",
+            "        ifeq ($(DEST),early)\n",
+            "            $(call copy,example.dll)\n",
+            "        endif\n",
+            "        echo $(SNAPSHOT) $(RECURSIVE)\n",
+            "    endtask\n",
+            "endif\n",
+            "define self_reference\n    $(self_reference)\nendef\n",
+            "definetask unused:\n    $(self_reference)\nendtask\n",
+            "include late.tup\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("late.tup"),
+        "DEST := late\nFLAGS := -ruf\ndefine copy\n    cp $(FLAGS) $(1) $(DEST)/\nendef\n",
+    )
+    .unwrap();
+
+    let output = tuporc(dir, &["print-task", "--json", "install"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    let expected = serde_json::json!(["cp -ruf example.dll late/", "echo early late"]);
+    assert_eq!(report["recipe"], expected);
+    assert_eq!(report["input_recipe"], expected);
+    assert_success(output);
+}
+
+#[test]
 fn parse_output_only_names_tupfiles_with_errors() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(

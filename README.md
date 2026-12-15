@@ -31,8 +31,12 @@ endtask
 ```
 
 Use `tuporc print-task -f app/Tupfile check package` to print multiple
-recipes in the order given. Only the requested recipes are printed.
-The command needs no build database and runs no tasks or build rules.
+recipes in the order given. For each name, active definitions from the Tupfile
+and its includes are printed in parse order. Request prerequisite tasks by name
+to see their recipes too. The command needs no build database and runs no tasks
+or build rules.
+Recipe variables are expanded after the Tupfile and its includes have been read.
+Assignments using `:=` and conditionals are evaluated in source order.
 Normal parse-time expressions such as `$(shell ...)` are still evaluated.
 
 ## Installing after a successful build

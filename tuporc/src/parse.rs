@@ -882,25 +882,42 @@ impl PathSearcher for DbPathSearcher {
     }
 }
 
-pub(crate) fn task_recipes(tupfile: &Path, names: &[String]) -> Result<Vec<String>> {
+pub(crate) fn task_recipes(
+    tupfile: &Path,
+    names: &[String],
+    mode: tupparser::transform::TaskRecipeMode,
+) -> Result<Vec<String>> {
     let path = std::path::absolute(tupfile)?;
     let dir = path.parent().ok_or_eyre("Expected a Tupfile path")?;
     let root = tupparser::locate_file(dir, "Tupfile.ini", "")
         .map_or_else(|| dir.to_owned(), |(_, root)| root);
     let searcher = Arc::new(parking_lot::RwLock::new(DirSearcher::new_at(&root)));
     let mut parser = TupParser::new_from(root, searcher);
-    let parsed = parser.parse(&path)?;
-    let parent = parsed.rules.get_tupid().get_parent_descriptor();
-    let buffers = parser.read_write_buffers();
+    use tupparser::transform::TaskRecipeMode;
+    let parsed = parser.parse_with_task_mode(&path, mode, names)?;
     let mut lines = Vec::new();
+    let mut input_recipe = Vec::new();
+    let mut raw_recipe = Vec::new();
     for name in names {
-        let task = buffers
-            .get()
-            .try_get_task_desc(&parent, name)
-            .ok_or_else(|| eyre!("Task '{name}' not found in {}", tupfile.display()))?;
-        lines.extend(buffers.get_task(&task).get_recipe());
+        let mut tasks = parsed.task_definitions(name).peekable();
+        if tasks.peek().is_none() {
+            return Err(eyre!("Task '{name}' not found in {}", tupfile.display()));
+        }
+        for task in tasks {
+            raw_recipe.extend(task.raw_recipe().lines().map(str::to_owned));
+            lines.extend(task.get_recipe().iter().map(|s| s.trim_start().to_owned()));
+            input_recipe.extend_from_slice(task.input_recipe());
+        }
     }
-    Ok(lines)
+    match mode {
+        TaskRecipeMode::Raw => Ok(raw_recipe),
+        TaskRecipeMode::Expanded => Ok(lines),
+        TaskRecipeMode::Report => Ok(vec![serde_json::json!({
+            "recipe": lines,
+            "input_recipe": input_recipe,
+            "raw_recipe": raw_recipe
+        }).to_string()]),
+    }
 }
 
 pub(crate) fn parse_tupfiles_in_db_for_dump<P: AsRef<Path>>(

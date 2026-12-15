@@ -263,6 +263,12 @@ enum Action {
 
     /// Print expanded definetask shell recipes without running them.
     PrintTask {
+        /// Print the original task body without substituting variables or evaluating its branches.
+        #[arg(long, conflicts_with = "json")]
+        raw: bool,
+        /// Include the source, current preview and commands with deferred wildcards.
+        #[arg(long)]
+        json: bool,
         /// Task names in the order to print
         #[arg(required = true)]
         name: Vec<String>,
@@ -496,9 +502,22 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                 };
                 parse_tupfiles_in_db(pool, tupfiles, root.as_path(), keep_going)?;
             }
-            Action::PrintTask { name, tupfile } => {
-                for line in parse::task_recipes(&tupfile, &name)? {
-                    println!("{}", line.trim_start());
+            Action::PrintTask {
+                name,
+                tupfile,
+                raw,
+                json,
+            } => {
+                use tupparser::transform::TaskRecipeMode;
+                let mode = if raw {
+                    TaskRecipeMode::Raw
+                } else if json {
+                    TaskRecipeMode::Report
+                } else {
+                    TaskRecipeMode::Expanded
+                };
+                for line in parse::task_recipes(&tupfile, &name, mode)? {
+                    println!("{line}");
                 }
                 return Ok(());
             }
