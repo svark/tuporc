@@ -26,6 +26,7 @@ fn project() -> Result<(Project, Connection)> {
         "../../../tupdb/src/sql/dirpathbuf_temptable.sql"
     ))?;
     db.execute_batch(include_str!("../../../tupdb/src/sql/install.sql"))?;
+    db.execute_batch(crate::execute::VERIFIED_OUTPUT_SCHEMA)?;
     db.execute_batch("INSERT INTO DirPathBuf VALUES(1,0,'.');
         INSERT INTO Node(id,dir,type,name) VALUES(1,0,2,'.'),(2,1,5,'Tupfile'),(3,1,1,'build'),(4,1,4,'generated');
         UPDATE Node SET srcid=3 WHERE id=4;")?;
@@ -391,6 +392,103 @@ fn declared_task(name: &str, fields: &[&str]) -> InstallTask {
 
 fn run_declared(root: &Path, db: &Connection, command: &Command) -> Result<Outcome> {
     Checks::new(root)?.execute(db, command, false, |_| bail!("declared copy invoked a shell"))
+}
+
+#[test]
+fn install_inputs_require_a_declared_chain_between_tasks() -> Result<()> {
+    let (project, db) = project()?;
+    let root = &project.0;
+    let plan = Plan::load(&db)?;
+    replay(root, &db, command(&plan, "a"), "generated", "runtime")?;
+    let error = replay(root, &db, command(&plan, "b"), "runtime", "stage").unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("Missing dependency") && message.contains("runtime"),
+        "{message}"
+    );
+
+    let mut after_a = task("after_a");
+    after_a.predecessors.push("a".into());
+    let mut b = task("b");
+    b.predecessors.push("after_a".into());
+    reconcile(&db, 2, 2, &[task("a"), after_a, b])?;
+    protect_manifests(&db)?;
+    let plan = Plan::load(&db)?;
+    let consumer = command(&plan, "b");
+    assert_eq!(
+        replay(root, &db, consumer, "runtime", "stage")?,
+        Outcome::Published
+    );
+    assert_eq!(
+        replay(root, &db, consumer, "runtime", "stage")?,
+        Outcome::Clean
+    );
+
+    // The recorded input alone must not authorize the next install.
+    db.execute(
+        "DELETE FROM InstallPredecessor WHERE task=?1",
+        [consumer.task],
+    )?;
+    let error = replay(root, &db, consumer, "runtime", "stage").unwrap_err();
+    assert!(error.to_string().contains("Missing dependency"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn install_commands_in_one_task_must_read_in_recipe_order() -> Result<()> {
+    let (project, db) = project()?;
+    let mut pack = task("pack");
+    pack.commands.push(InstallCommand {
+        text: "second".into(),
+        line: 3,
+        quiet: true,
+        ignore_error: false,
+    });
+    reconcile(&db, 2, 2, &[pack])?;
+    let plan = Plan::load(&db)?;
+    let mut commands: Vec<_> = plan.commands.values().collect();
+    commands.sort_by_key(|c| &plan.order[&c.id]);
+    replay(&project.0, &db, commands[0], "generated", "first")?;
+    replay(&project.0, &db, commands[1], "first", "second")?;
+    db.execute("UPDATE InstallCommand SET ordinal=1-ordinal", [])?;
+    let error = replay(&project.0, &db, commands[1], "first", "second").unwrap_err();
+    assert!(error.to_string().contains("Missing dependency"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn install_accepts_build_side_outputs_but_checks_install_side_outputs() -> Result<()> {
+    let (project, db) = project()?;
+    let root = &project.0;
+    fs::write(root.join("debug.pdb"), "symbols")?;
+    let tasks = [
+        task("script"),
+        declared_task("copy", &["file", "debug.pdb", "staged.pdb"]),
+    ];
+    reconcile(&db, 2, 2, &tasks)?;
+    let plan = Plan::load(&db)?;
+    db.execute("INSERT INTO ObservedOutput VALUES (3, './debug.pdb')", [])?;
+    let copy = || run_declared(root, &db, command(&plan, "copy"));
+    let shell = || {
+        replay(
+            root,
+            &db,
+            command(&plan, "script"),
+            "debug.pdb",
+            "other.pdb",
+        )
+    };
+    assert_eq!(copy()?, Outcome::Published);
+    assert_eq!(shell()?, Outcome::Published);
+    db.execute("UPDATE Node SET flags='i' WHERE id=3", [])?;
+    let copy = copy().unwrap_err();
+    let shell = shell().unwrap_err();
+    for error in [copy, shell] {
+        let message = error.to_string();
+        assert!(message.contains("Missing dependency"), "{message}");
+        assert!(message.contains("debug.pdb"), "{message}");
+    }
+    Ok(())
 }
 
 #[test]

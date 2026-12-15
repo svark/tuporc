@@ -18,6 +18,19 @@ During a build, Tuporc shows one progress indicator and prints each completed ru
 output above it. Failed rules are labeled with their working directory, command, and failure
 reason; the same rule output is available when output is redirected.
 
+When one rule reads another rule's output in the same phase, the Tupfile must establish their
+execution order. A primary input, an order-only input after `|`, or a group
+dependency can establish that order, including through intermediate rules.
+For example, the compiler can read `generated.h` through this group dependency.
+
+```make
+: schema.txt |> generate %f > %o |> generated.h <headers>
+: main.c | <headers> |> cc -c %f -o %o |> main.o
+```
+
+Tuporc reports a missing dependency if only a previous trace connects the
+rules. This check includes writes to excluded paths and Windows `.pdb` files.
+
 ## Previewing a task recipe
 
 Run `tuporc print-task greet` to print the shell recipe for a named task in
@@ -75,6 +88,12 @@ Use a script for commands that share shell state. List prerequisite tasks
 after the optional colon, for example `defineinstall alias : install_python`.
 Prefix a line with `@` to suppress echo or `-` to continue after a nonzero
 exit and retry the line on the next installation.
+
+Installation starts after the build finishes, so install steps can read plain
+workspace files and any build output implicitly, including excluded files
+and `.pdb` files. Within installation, declare the producing task as a
+predecessor, directly or transitively. Within one task, put the producing
+command before the command that reads its output.
 
 Tuporc checks previously observed files and directory contents before
 rerunning a line. Use an empty staging directory for initial discovery.

@@ -20,6 +20,7 @@ use incremental_topo::IncrementalTopo;
 use log::debug;
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
+use rusqlite::OptionalExtension;
 use tupdb::db::{start_io_connection, Node, TupConnection, TupConnectionPool, TupConnectionRef, TupTransaction};
 #[cfg(windows)]
 use crate::elevation::TraceSession;
@@ -517,12 +518,69 @@ pub(crate) fn rule_is_requested(
     })
 }
 
-const VERIFIED_OUTPUT_SCHEMA: &str = "
+// An observed write records a producer without granting ownership for cleanup.
+pub(crate) const VERIFIED_OUTPUT_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS VerifiedOutput (
         output_id INTEGER PRIMARY KEY REFERENCES Node(id) ON DELETE CASCADE,
         rule_id INTEGER NOT NULL REFERENCES Node(id) ON DELETE CASCADE,
         hash TEXT NOT NULL
-    )";
+    );
+    CREATE TABLE IF NOT EXISTS ObservedOutput (
+        rule_id INTEGER NOT NULL REFERENCES Node(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        PRIMARY KEY (path, rule_id)
+    );
+    CREATE INDEX IF NOT EXISTS ObservedOutputRule ON ObservedOutput(rule_id)";
+
+fn output_key(path: &str) -> String {
+    let mut key = tupdb::db::db_path_str(workspace_path(path));
+    if cfg!(windows) {
+        key.make_ascii_lowercase();
+    }
+    key
+}
+
+// Within a phase, only Tupfile edges establish ordering on a clean build.
+fn ordered_before(db: &rusqlite::Connection, writer: i64, reader: i64) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "WITH RECURSIVE inputs(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT link.from_id FROM LiveNormalLink link
+                 JOIN inputs ON inputs.id = link.to_id
+                 WHERE link.srcid IS NOT NULL AND link.to_type IN (1, 4, 6, 7, 10)
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM LiveNode w, LiveNode r
+                 WHERE w.id = ?2 AND r.id = ?1
+                   AND instr(coalesce(w.flags, ''), 'i') = 0 AND instr(r.flags, 'i') > 0
+             ) OR EXISTS(SELECT 1 FROM inputs WHERE id = ?2)",
+        )?
+        .query_row((reader, writer), |row| row.get(0))?)
+}
+
+pub(crate) fn check_input_order(
+    db: &rusqlite::Connection,
+    reader: i64,
+    label: &str,
+    path: &str,
+) -> Result<()> {
+    let mut stmt = db.prepare_cached(
+        "SELECT o.rule_id FROM ObservedOutput o JOIN LiveNode r ON r.id = o.rule_id
+         WHERE o.path = ?1 AND o.rule_id != ?2",
+    )?;
+    for id in stmt.query_map((output_key(path), reader), |row| row.get::<_, i64>(0))? {
+        let id = id?;
+        if !ordered_before(db, id, reader)? {
+            return Err(eyre!(
+                "Missing dependency: {label} reads {path}, an undeclared output of rule {id}. \
+                 Declare the output and add an explicit input or group dependency."
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn reschedule_stale_presence_outputs(
     conn: &TupConnection,
@@ -530,6 +588,11 @@ fn reschedule_stale_presence_outputs(
     is_requested: impl Fn(i64) -> bool,
 ) -> Result<()> {
     conn.execute_batch(VERIFIED_OUTPUT_SCHEMA)?;
+    conn.execute(
+        "DELETE FROM ObservedOutput WHERE NOT EXISTS
+         (SELECT 1 FROM LiveNode WHERE id = ObservedOutput.rule_id AND type = ?1)",
+        [RowType::Rule as u8],
+    )?;
     let mut stale_owners = HashSet::new();
     {
         let mut stmt = conn.prepare_cached(
@@ -1411,6 +1474,7 @@ struct ProcessIOChecker<'a> {
 struct IoConn<'b> {
     conn: &'b TupConnection,
     path_ids: HashMap<String, i64>,
+    readers: HashMap<i64, Vec<i64>>,
     raw_events: u64,
     file_rows: u64,
     sampled_peak: usize,
@@ -1480,21 +1544,19 @@ impl<'a> ProcessIOChecker<'a> {
         Ok(())
     }
 
-    fn record_observed_input(
+    fn traced_file(
         &self,
-        rule: &Node,
         trace: &TraceEvent,
         path_nodes: &mut ObservedPathNodes,
-        linked_inputs: &mut HashSet<i64>,
-        mut timings: Option<&mut VerificationTimings>,
-    ) -> Result<()> {
-        let input = match path_nodes.entry(trace.path_id) {
+        timings: Option<&mut VerificationTimings>,
+    ) -> Result<Option<(i64, RowType)>> {
+        Ok(match path_nodes.entry(trace.path_id) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let lookup = time_verification(
-                    timings.as_deref_mut().map(|timings| &mut timings.path_lookups),
-                    || self.conn.fetch_node_by_path(&trace.path),
-                );
+                let lookup =
+                    time_verification(timings.map(|timings| &mut timings.path_lookups), || {
+                        self.conn.fetch_node_by_path(&trace.path)
+                    });
                 let input = match lookup {
                     Ok(node) if node.is_file() => Some((node.get_id(), *node.get_type())),
                     Ok(_) => None,
@@ -1503,7 +1565,66 @@ impl<'a> ProcessIOChecker<'a> {
                 };
                 *entry.insert(input)
             }
-        };
+        })
+    }
+
+    fn unordered_reader(
+        &self,
+        file_id: Option<i64>,
+        writer: i64,
+        traced_readers: &[i64],
+    ) -> Result<Option<Node>> {
+        if let Some(id) = file_id {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT to_id FROM LiveNormalLink
+                 WHERE from_id = ?1 AND to_type IN (1, 10) AND to_id != ?2",
+            )?;
+            for reader in stmt.query_map((id, writer), |row| row.get::<_, i64>(0))? {
+                let reader = reader?;
+                if !ordered_before(&self.conn, writer, reader)? {
+                    return Ok(Some(self.fetch_node_by_id(reader)?));
+                }
+            }
+        }
+        for &id in traced_readers {
+            if id != writer && !ordered_before(&self.conn, writer, id)? {
+                return Ok(Some(self.fetch_node_by_id(id)?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn check_generated_input(&self, reader: i64, label: &str, id: i64, path: &str) -> Result<()> {
+        let writer = self
+            .conn
+            .prepare_cached(
+                "SELECT r.id FROM LiveNode f JOIN LiveNode r ON f.srcid = r.id
+                 WHERE f.id = ?1 AND r.type IN (1, 10) AND r.id != ?2",
+            )?
+            .query_row((id, reader), |row| row.get::<_, i64>(0))
+            .optional()?;
+        if let Some(writer) = writer {
+            if !ordered_before(&self.conn, writer, reader)? {
+                let producer = self.fetch_node_by_id(writer)?;
+                return Err(eyre!(
+                    "Missing dependency: rule {reader} ({label}) reads {path} generated by \
+                     rule {writer} ({}). Add an explicit input or group dependency.",
+                    rule_label(&producer)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_observed_input(
+        &self,
+        rule: &Node,
+        trace: &TraceEvent,
+        path_nodes: &mut ObservedPathNodes,
+        linked_inputs: &mut HashSet<i64>,
+        mut timings: Option<&mut VerificationTimings>,
+    ) -> Result<()> {
+        let input = self.traced_file(trace, path_nodes, timings.as_deref_mut())?;
         let Some((input_id, input_type)) = input else { return Ok(()); };
         if input_type.is_generated() && !rule.get_flags().contains(tupparser::INSTALL_FLAG)
             && (trace.kind == EventType::Read as u8 || trace.kind == EventType::MapFile as u8)
@@ -1536,7 +1657,47 @@ type ObservedPathNodes = HashMap<i64, Option<(i64, RowType)>>;
 
 impl<'b> IoConn<'b> {
     fn new(conn: &'b mut TupConnection) -> Result<Self> {
-        Ok(Self { conn, path_ids: HashMap::new(), raw_events: 0, file_rows: 0, sampled_peak: 0 })
+        Ok(Self {
+            conn,
+            path_ids: HashMap::new(),
+            readers: HashMap::new(),
+            raw_events: 0,
+            file_rows: 0,
+            sampled_peak: 0,
+        })
+    }
+
+    // A reader may be verified after its writer, even in a later batch.
+    fn index_readers(
+        &mut self,
+        rules: &[(u32, i64, String)],
+        generations: &HashMap<u32, u32>,
+    ) -> Result<()> {
+        if rules.len() < 2 {
+            return Ok(());
+        }
+        let processes: HashMap<_, _> = rules
+            .iter()
+            .filter_map(|(pid, id, _)| Some(((*pid, *generations.get(pid)?), *id)))
+            .collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT path_id, pid, gen FROM DynIO
+             WHERE typ IN (?1, ?2) AND path_id IN
+                 (SELECT path_id FROM DynIO WHERE typ IN (?3, ?4))",
+        )?;
+        let mut rows = stmt.query((
+            EventType::Read as u8,
+            EventType::MapFile as u8,
+            EventType::Write as u8,
+            EventType::CreateOrOverwrite as u8,
+        ))?;
+        while let Some(row) = rows.next()? {
+            let process = (row.get(1)?, row.get(2)?);
+            if let Some(&reader) = processes.get(&process) {
+                self.readers.entry(row.get(0)?).or_default().push(reader);
+            }
+        }
+        Ok(())
     }
 
     fn fetch_io(&self, child_id: u32, generation: Option<u32>) -> Result<Vec<TraceEvent>> {
@@ -1716,6 +1877,7 @@ fn listen_to_processes(
             term_progress.set_message("Verifying rule file I/O");
             const LINK_BATCH_RULES: usize = 128;
             let mut path_nodes = ObservedPathNodes::new();
+            io_conn.index_readers(&rules_to_verify.to_verify, &rule_generations)?;
             for rules in std::mem::take(&mut rules_to_verify.to_verify).chunks(LINK_BATCH_RULES) {
                 let started = profile.then(Instant::now);
                 let mut batch = time_verification(
@@ -1909,17 +2071,33 @@ fn check_node_io(
     } else {
         Vec::new()
     };
+    let written: HashSet<_> = io_vec
+        .iter()
+        .filter(|event| is_write(event.kind))
+        .map(|event| workspace_path(&event.path))
+        .collect();
+    process_checker
+        .conn
+        .prepare_cached("DELETE FROM ObservedOutput WHERE rule_id = ?1")?
+        .execute([node_id])?;
     let inps = process_checker.conn.rule_inputs_with_origin(node_id)
         .wrap_err("Could not load rule inputs")?;
     let mut linked_paths = HashSet::new();
     let mut linked_inputs = HashSet::new();
+    let mut declared_inputs = HashSet::new();
     for (input, observed) in &inps {
-        if *observed && output_matches_declared(&outs, input.get_name()) {
+        if *observed
+            && (output_matches_declared(&outs, input.get_name())
+                || written.contains(workspace_path(input.get_name())))
+        {
             time_verification(
                 timings.as_deref_mut().map(|timings| &mut timings.link_updates),
                 || process_checker.conn.delete_observed_link(input.get_id(), node_id),
             )?;
         } else if input.is_file() {
+            if !observed {
+                declared_inputs.insert(workspace_path(input.get_name()));
+            }
             linked_paths.insert(workspace_path(input.get_name()));
             linked_inputs.insert(input.get_id());
         }
@@ -1934,33 +2112,76 @@ fn check_node_io(
         }
         if is_input_access(ty) {
             let path = workspace_path(file_node);
+            if ty != EventType::Open as u8 {
+                check_input_order(&process_checker.conn, node_id, node_name, file_node)?;
+                if !declared_inputs.contains(path) {
+                    if let Some((id, RowType::GenF)) =
+                        process_checker.traced_file(trace, path_nodes, timings.as_deref_mut())?
+                    {
+                        process_checker.check_generated_input(node_id, node_name, id, file_node)?;
+                    }
+                }
+            }
             if let Some(inputs) = &mut observed_inputs {
                 inputs.insert(path);
             }
-            if linked_paths.contains(path) || output_matches_declared(&outs, file_node) {
+            if linked_paths.contains(path)
+                || written.contains(path)
+                || output_matches_declared(&outs, file_node)
+            {
                 continue;
             }
             process_checker.record_observed_input(node, trace, path_nodes, &mut linked_inputs, timings.as_deref_mut())
                 .wrap_err_with(|| format!("Could not record the observed input {file_node}"))?;
-        } else if ty == EventType::Write as u8 {
+        } else if is_write(ty) {
             // Tasks do not declare outputs. Any observed write from a Task is ignored
             if node.get_type() == &RowType::Task {
                 //link_output_to_task(node_id, process_checker, file_node)?;
                 continue;
             }
-            #[cfg(windows)]
-            if Path::new(file_node)
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case(std::ffi::OsStr::new("pdb")))
+            // Check the directory entry itself without exempting files inside it.
+            if outs.iter().any(|out| {
+                out.get_type() == &RowType::GenF && same_workspace_path(out.get_name(), file_node)
+            }) || Path::new(file_node)
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
             {
                 continue;
             }
-            // Check the directory entry itself without exempting files inside it.
-            if output_matches_declared(&outs, file_node)
-                || Path::new(file_node)
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_dir())
-            {
+            let pdb = cfg!(windows)
+                && Path::new(file_node).extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case(std::ffi::OsStr::new("pdb"))
+                });
+            let excluded = output_matches_declared(&outs, file_node);
+            let file = process_checker.traced_file(trace, path_nodes, timings.as_deref_mut())?;
+            if pdb || excluded || !matches!(file, Some((_, RowType::GenF))) {
+                let readers = io_conn
+                    .readers
+                    .get(&trace.path_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let file_id = file.map(|(id, _)| id);
+                if let Some(reader) = process_checker.unordered_reader(file_id, node_id, readers)? {
+                    let kind = if excluded { "excluded" } else { "plain" };
+                    return Err(eyre!(
+                        "Missing dependency: rule {node_id} ({node_name}) wrote the {kind} file {file_node}, \
+                         which is an input to rule {} ({}). \
+                         Declare the output and add an explicit input or group dependency.",
+                        reader.get_id(),
+                        rule_label(&reader)
+                    ));
+                }
+            }
+            if excluded || pdb {
+                process_checker
+                    .conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO ObservedOutput (rule_id, path) VALUES (?1, ?2)",
+                    )?
+                    .execute((node_id, output_key(file_node)))?;
+                continue;
+            }
+            if ty == EventType::CreateOrOverwrite as u8 {
                 continue;
             }
             return Err(eyre!(
@@ -2006,6 +2227,10 @@ fn is_input_access(event_type: u8) -> bool {
         || event_type == EventType::MapFile as u8
 }
 
+fn is_write(kind: u8) -> bool {
+    kind == EventType::Write as u8 || kind == EventType::CreateOrOverwrite as u8
+}
+
 fn output_matches_declared(outs: &[Node], file_node_name: &str) -> bool {
     for out in outs.iter() {
         if out.get_type().eq(&Excluded) {
@@ -2036,6 +2261,7 @@ mod execution_progress_tests {
         io: &IoConn,
         conn: &mut TupConnection,
     ) -> Result<()> {
+        conn.execute_batch(VERIFIED_OUTPUT_SCHEMA)?;
         let mut batch = conn.deferred_transaction()?;
         let result = verify_node_io(pid, generation, rule, name, io, &mut batch, &mut ObservedPathNodes::new(), None)?;
         batch.commit()?;
@@ -2395,6 +2621,116 @@ mod execution_progress_tests {
     }
 
     #[test]
+    fn writing_another_rules_plain_input_fails_even_if_excluded() -> Result<()> {
+        let pool = TupConnectionPool::new(":memory:", 2);
+        let mut trace = pool.get()?;
+        tupdb::db::create_dyn_io_temp_tables(&trace)?;
+        let mut db = pool.get()?;
+        db.execute_batch(include_str!("../../tupdb/src/sql/node_table.sql"))?;
+        db.execute_batch(
+            "CREATE TABLE DirPathBuf (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO DirPathBuf VALUES (1, '.');
+             INSERT INTO Node (id, dir, type, name, flags) VALUES
+                (10, 1, 5, 'Tupfile', ''), (11, 1, 1, 'generate', ''),
+                (12, 1, 0, 'shared.h', ''), (13, 1, 1, 'compile', ''),
+                (14, 1, 8, '^shared[.]h$', '');
+             INSERT INTO NormalLink (from_id, to_id, is_sticky, to_type, srcid) VALUES
+                (12, 11, 0, 1, 10), (12, 13, 0, 1, 10);",
+        )?;
+        let writer = db.fetch_node_by_id(11)?.unwrap();
+        let mut io = IoConn::new(&mut trace)?;
+        for (pid, event, kind) in [
+            (100, EventType::Write, "plain"),
+            (101, EventType::CreateOrOverwrite, "excluded"),
+        ] {
+            io.conn.insert_trace("shared.h", pid, 0, event as u8, 0)?;
+            if kind == "excluded" {
+                db.execute("INSERT INTO NormalLink VALUES (11, 14, 1, 8, 10, 0)", [])?;
+            }
+            let error = verify_test_node_io(pid as u32, Some(0), &writer, "generate", &io, &mut db)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Missing dependency"), "{error}");
+            for expected in ["shared.h", "generate", "compile", kind] {
+                assert!(error.contains(expected), "{error}");
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            db.execute("UPDATE Node SET name='shared.PDB' WHERE id=12", [])?;
+            io.conn
+                .insert_trace("shared.PDB", 102, 0, EventType::Write as u8, 0)?;
+            let error =
+                verify_test_node_io(102, Some(0), &writer, "generate", &io, &mut db).unwrap_err();
+            assert!(error.to_string().contains("shared.PDB"), "{error}");
+            db.execute("UPDATE Node SET flags='i' WHERE id=13", [])?;
+            verify_test_node_io(102, Some(0), &writer, "generate", &io, &mut db)?;
+            check_input_order(&db, 13, "install", "./shared.pdb")?;
+            db.execute("UPDATE Node SET flags='' WHERE id=13", [])?;
+            db.execute("DELETE FROM NormalLink WHERE to_id=13", [])?;
+            verify_test_node_io(102, Some(0), &writer, "generate", &io, &mut db)?;
+            assert!(check_input_order(&db, 13, "install", "./shared.pdb").is_err());
+            db.execute("UPDATE Node SET name='shared.h' WHERE id=12", [])?;
+        }
+
+        db.execute("DELETE FROM NormalLink WHERE to_id=13", [])?;
+        let rules = [(100, 11, "generate".into()), (200, 13, "compile".into())];
+        let generations = HashMap::from([(100, 0), (200, 0)]);
+        io.conn
+            .insert_trace("shared.h", 200, 1, EventType::Read as u8, 0)?;
+        io.index_readers(&rules, &generations)?;
+        verify_test_node_io(100, Some(0), &writer, "generate", &io, &mut db)?;
+
+        io.conn
+            .insert_trace("shared.h", 200, 0, EventType::Read as u8, 0)?;
+        io.index_readers(&rules, &generations)?;
+        let error = verify_test_node_io(100, Some(0), &writer, "generate", &io, &mut db)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("compile"), "{error}");
+
+        let reader = db.fetch_node_by_id(13)?.unwrap();
+        let error =
+            verify_test_node_io(200, Some(0), &reader, "compile", &io, &mut db).unwrap_err();
+        assert!(error.to_string().contains("Missing dependency"), "{error}");
+        db.as_ref().insert_observed_link(12, 13, RowType::Rule)?;
+        io.readers.clear();
+        let error = verify_test_node_io(100, Some(0), &writer, "generate", &io, &mut db)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("compile"), "{error}");
+        db.execute_batch(
+            "INSERT INTO Node(id, dir, type, name, srcid) VALUES
+                (15, 1, 4, 'stamp', 11), (16, 1, 6, 'headers', NULL);
+             INSERT INTO NormalLink (from_id,to_id,is_sticky,to_type,srcid) VALUES
+                (11,15,1,4,10), (15,16,1,6,10), (16,13,0,1,10);",
+        )?;
+        verify_test_node_io(100, Some(0), &writer, "generate", &io, &mut db)?;
+        verify_test_node_io(200, Some(0), &reader, "compile", &io, &mut db)?;
+
+        io.conn
+            .insert_trace("stamp", 201, 0, EventType::Read as u8, 0)?;
+        verify_test_node_io(201, Some(0), &reader, "compile", &io, &mut db)?;
+        db.execute("DELETE FROM NormalLink WHERE from_id=16", [])?;
+        let error =
+            verify_test_node_io(201, Some(0), &reader, "compile", &io, &mut db).unwrap_err();
+        assert!(error.to_string().contains("Missing dependency"), "{error}");
+        db.execute("UPDATE Node SET flags='i' WHERE id=13", [])?;
+        verify_test_node_io(201, Some(0), &reader, "install", &io, &mut db)?;
+        db.execute("UPDATE Node SET flags='i' WHERE id=11", [])?;
+        let error =
+            verify_test_node_io(201, Some(0), &reader, "install", &io, &mut db).unwrap_err();
+        assert!(error.to_string().contains("Missing dependency"), "{error}");
+        db.execute(
+            "UPDATE NormalLink SET srcid=10 WHERE from_id=15 AND to_id=13",
+            [],
+        )?;
+        verify_test_node_io(201, Some(0), &reader, "compile", &io, &mut db)?;
+        Ok(())
+    }
+
+    #[test]
     fn rule_trace_uses_its_own_pid_generation() {
         let pool = TupConnectionPool::new(":memory:", 2);
         let mut trace_db = pool.get().unwrap();
@@ -2405,7 +2741,9 @@ mod execution_progress_tests {
         let file_type = RowType::File as u8;
         rule_db
             .execute_batch(&format!(
-                "CREATE TABLE LiveNode (id INTEGER, dir INTEGER, type INTEGER, name TEXT, mtime_ns INTEGER, srcid INTEGER, flags TEXT);
+                "CREATE TABLE Node (id INTEGER PRIMARY KEY, mtime_ns INTEGER);
+                 INSERT INTO Node VALUES (42, 0), (43, 0);
+                 CREATE TABLE LiveNode (id INTEGER, dir INTEGER, type INTEGER, name TEXT, mtime_ns INTEGER, srcid INTEGER, flags TEXT);
                  CREATE TABLE DirPathBuf (id INTEGER, name TEXT);
                  CREATE TABLE NodeType (type_index INTEGER, type TEXT, class TEXT);
                  CREATE TABLE NormalLink (from_id INTEGER, to_id INTEGER, is_sticky INTEGER, to_type INTEGER, srcid INTEGER, last_seen_parse INTEGER NOT NULL DEFAULT 0, UNIQUE(from_id, to_id));
@@ -2469,7 +2807,7 @@ mod execution_progress_tests {
         }
         let failure = verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db)
             .unwrap_err();
-        assert!(failure.to_string().contains("undeclared.obj"));
+        assert!(failure.to_string().contains("undeclared.obj"), "{failure:#}");
         let observed_edges = rule_db.query_row(
             "SELECT group_concat(from_id) FROM NormalLink WHERE to_id=42 AND srcid IS NULL",
             [],
@@ -2544,10 +2882,8 @@ mod execution_progress_tests {
         verify_test_node_io(4321, Some(0), &rule, "Link library", &io_conn, &mut rule_db).unwrap();
 
         rule_db.execute_batch(
-            "CREATE TABLE Node (id INTEGER PRIMARY KEY, mtime_ns INTEGER);
-             CREATE TABLE NodeSha (id INTEGER PRIMARY KEY, sha TEXT);
+            "CREATE TABLE NodeSha (id INTEGER PRIMARY KEY, sha TEXT);
              CREATE TABLE ChangeList (id INTEGER PRIMARY KEY, type INTEGER, change INTEGER);
-             INSERT INTO Node VALUES (42, 0), (43, 0);
              INSERT INTO ChangeList VALUES (42, 1, 0), (47, 1, 0);
              UPDATE DirPathBuf SET name = '.';
              UPDATE LiveNode SET name = 'Cargo.toml' WHERE id = 43;"

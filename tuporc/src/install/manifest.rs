@@ -136,6 +136,66 @@ fn existing(db: &Connection, path: &str) -> Result<Option<(i64, i64, Option<i64>
     Ok(found)
 }
 
+fn check_input_order(db: &Connection, c: &Command, path: &str) -> Result<()> {
+    crate::execute::check_input_order(db, c.id, &c.label, path)?;
+    let Some((_, 4, Some(writer))) = existing(db, path)? else {
+        return Ok(());
+    };
+    if writer == c.id {
+        return Ok(());
+    }
+    let producer = db
+        .prepare_cached(
+            "SELECT t.name, w.task, w.ordinal FROM InstallCommand w
+             JOIN InstallTask t ON t.id = w.task
+             WHERE w.id = ?1 AND w.state != 'retired' AND t.active",
+        )?
+        .query_row([writer], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .optional()?;
+    if let Some((name, task, ordinal)) = producer {
+        let ordered: bool = db
+            .prepare_cached(
+                "WITH RECURSIVE deps(id) AS (
+                    SELECT predecessor FROM InstallPredecessor WHERE task = ?1
+                    UNION
+                    SELECT p.predecessor FROM InstallPredecessor p JOIN deps ON p.task = deps.id
+                 )
+                 SELECT CASE WHEN ?1 = ?2 THEN ordinal > ?3
+                             ELSE EXISTS(SELECT 1 FROM deps WHERE id = ?2) END
+                 FROM InstallCommand WHERE id = ?4",
+            )?
+            .query_row((c.task, task, ordinal, c.id), |r| r.get(0))?;
+        if !ordered {
+            let fix = if task == c.task {
+                "Move the producing command before the reader"
+            } else {
+                "Declare the producing task as an install predecessor"
+            };
+            bail!(
+                "Missing dependency: {} reads {path} from install task {name} #{writer}. {fix}",
+                c.label
+            );
+        }
+    } else if c.copy.is_none() && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM LiveNode WHERE id = ?1 AND type = 1 AND instr(flags, 'i') > 0)",
+        [writer],
+        |row| row.get::<_, bool>(0),
+    )? {
+        bail!(
+            "Missing dependency: {} reads {path} from install rule {writer}. \
+             Declare an explicit install input",
+            c.label
+        );
+    }
+    Ok(())
+}
+
 // Insert missing path components only after a real object has been verified.
 // In particular, never replace an input's original producer.
 fn materialize(
@@ -300,6 +360,7 @@ impl<'a> Checks<'a> {
             |f| db.for_each_install_input_signature(c.id, f),
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )? {
+            check_input_order(db, c, &path)?;
             if input_signature(self.root, &path)? != old {
                 return Ok(Some(format!("input changed: {path}")));
             }
@@ -381,6 +442,9 @@ impl<'a> Checks<'a> {
         let result = (|| -> Result<_> {
             let adopted;
             let (status, seen) = if let Some(copy) = prepared {
+                for path in copy.observations.reads.keys() {
+                    check_input_order(db, c, path)?;
+                }
                 let files = trace::Observations {
                     writes: declared.iter().cloned().collect(),
                     ..trace::Observations::default()
@@ -538,6 +602,9 @@ impl<'a> Checks<'a> {
         for (path, kind) in &seen.reads {
             if products.contains_key(path) || previous.iter().any(|(p, _, _, _)| p == path) {
                 continue;
+            }
+            if c.copy.is_none() {
+                check_input_order(db, c, path)?;
             }
             let absolute = input_path(self.root, path)?;
             if !absolute.is_file() {
