@@ -221,6 +221,86 @@ where (Node.type in (SELECT type_index from NodeType where class = 'FILE_SYS'))
   and nl.to_id = :node_id;
 -- <eos>
 
+-- name: for_each_declared_prerequisite_inner&
+-- Walk a rule's declared prerequisites, optionally stopping at one producer.
+-- # Parameters
+-- param: reader_id : i64 - rule or group whose prerequisites to walk
+-- param: writer_id : Option<i64> - producer to find, or NULL to return every prerequisite
+WITH RECURSIVE inputs(id) AS (
+    SELECT :reader_id
+    UNION
+    SELECT link.from_id
+    FROM LiveNormalLink link
+    JOIN inputs ON inputs.id = link.to_id
+    WHERE link.srcid IS NOT NULL AND link.to_type IN (1, 4, 6, 7, 10)
+)
+SELECT id FROM inputs
+WHERE :writer_id IS NULL OR id = :writer_id
+LIMIT CASE WHEN :writer_id IS NULL THEN -1 ELSE 1 END;
+-- <eos>
+
+-- name: ordered_by_phase_inner?
+-- Regular rules run before install rules.
+-- # Parameters
+-- param: writer_id : i64 - producer rule
+-- param: reader_id : i64 - consumer rule
+-- returns: bool
+SELECT EXISTS(
+    SELECT 1 FROM LiveNode w, LiveNode r
+    WHERE w.id = :writer_id AND r.id = :reader_id
+      AND instr(coalesce(w.flags, ''), 'i') = 0 AND instr(r.flags, 'i') > 0
+);
+-- <eos>
+
+-- name: fetch_dependency_group_inner?
+-- Find a producer's declared output group for a missing-dependency diagnostic.
+-- # Parameters
+-- param: writer_id : i64 - producer rule
+-- param: reader_id : i64 - consumer rule
+-- returns: (i64, String, String, String)
+SELECT g.id, g.name, gd.name, rd.name
+FROM LiveNormalLink output
+JOIN LiveNormalLink member ON member.from_id = output.to_id
+JOIN LiveNode g ON g.id = member.to_id AND g.type = 6
+JOIN DirPathBuf gd ON gd.id = g.dir
+JOIN LiveNode r ON r.id = :reader_id AND r.type = 1
+JOIN DirPathBuf rd ON rd.id = r.dir
+WHERE output.from_id = :writer_id AND output.to_type IN (4, 7)
+  AND output.srcid IS NOT NULL AND member.srcid IS NOT NULL;
+-- <eos>
+
+-- name: for_each_observed_writer_inner&
+-- Find rules that wrote a file through observed I/O, excluding the reader itself.
+-- # Parameters
+-- param: path : &str - normalized workspace path
+-- param: reader_id : i64 - consumer rule
+SELECT o.rule_id
+FROM ObservedOutput o
+JOIN LiveNode r ON r.id = o.rule_id
+WHERE o.path = :path AND o.rule_id != :reader_id;
+-- <eos>
+
+-- name: for_each_file_reader_inner&
+-- Find rules or tasks linked to a file, excluding the writer itself.
+-- # Parameters
+-- param: file_id : i64 - file node
+-- param: writer_id : i64 - producer rule
+SELECT to_id FROM LiveNormalLink
+WHERE from_id = :file_id AND to_type IN (1, 10) AND to_id != :writer_id;
+-- <eos>
+
+-- name: fetch_generated_input_writer_inner?
+-- Find the rule or task generating a file, excluding the reader itself.
+-- # Parameters
+-- param: file_id : i64 - generated file node
+-- param: reader_id : i64 - consumer rule
+-- returns: i64
+SELECT r.id
+FROM LiveNode f
+JOIN LiveNode r ON f.srcid = r.id
+WHERE f.id = :file_id AND r.type IN (1, 10) AND r.id != :reader_id;
+-- <eos>
+
 -- name: fetch_rule_input_matching_group_name_inner?
 -- Fetch the groups which are inputs of a rule
 -- # Parameters

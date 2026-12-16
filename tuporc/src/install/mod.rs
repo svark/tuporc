@@ -297,6 +297,7 @@ impl Plan {
             &ignore::gitignore::Gitignore,
             &Command,
             &ExecOptions,
+            &Connection,
         ) -> Result<(std::process::ExitStatus, trace::Observations)>,
     ) -> Result<()> {
         let mut regular = Vec::new();
@@ -386,7 +387,7 @@ impl Plan {
                 let forced = self.predecessors[&task].iter().any(|p| ran.contains(p));
                 checks
                     .execute(&db, command, forced, |ignore| {
-                        run_command(root, ignore, command, opts)
+                        run_command(root, ignore, command, opts, &db)
                     })
                     .map(|outcome| {
                         if outcome != manifest::Outcome::Clean {

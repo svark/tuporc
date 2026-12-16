@@ -1520,6 +1520,55 @@ fn install_runs_pending_copies_even_when_the_build_is_idle() {
 }
 
 #[test]
+fn rule_timings_survive_parse_and_reset_at_the_next_build() {
+    let root = install_fixture();
+    fs::write(root.0.join("input"), "first").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        "defineinstall pkg\n    tup-install-copy [\"file\", \"input\", \"staged\"]\nendinstall\n",
+    )
+    .unwrap();
+    let timings = || {
+        let db = root.0.join(".tup/db");
+        let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+        let conn = pool.get().unwrap();
+        conn.query_row(
+            "SELECT num_jobs, (SELECT count(*) FROM RuleTiming),
+                    (SELECT elapsed_us FROM RuleTiming JOIN InstallCommand ON id=rule_id)
+             FROM BuildInfo",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+
+    assert_success(tuporc(&root.0, &["install", "-j", "3"]));
+    let recorded = timings();
+    assert_eq!((recorded.0, recorded.1), (3, 1));
+    assert!(recorded.2.unwrap() > 0);
+    assert_success(tuporc(&root.0, &["parse"]));
+    assert_eq!(timings(), recorded);
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(root.0.join(".tup/build_lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(!tuporc(&root.0, &["build", "-j", "2"]).status.success());
+    assert_eq!(timings(), recorded);
+    lock.unlock().unwrap();
+    assert_success(tuporc(&root.0, &["build", "-j", "2"]));
+    assert_eq!(timings(), (2, 0, None));
+    assert_success(tuporc(&root.0, &["install", "-j", "4"]));
+    assert_eq!(timings(), (4, 0, None));
+}
+
+#[test]
 #[ignore = "requires a live tracing backend and a POSIX shell"]
 fn defineinstall_live_discovery_and_clean_restart() {
     let root = install_fixture();

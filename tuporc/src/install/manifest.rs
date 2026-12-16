@@ -1,6 +1,6 @@
 use super::*;
 use std::fs;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use trace::Observations;
 use tupdb::inserts::LibSqlInserts;
 use walkdir::WalkDir;
@@ -450,7 +450,10 @@ impl<'a> Checks<'a> {
                     ..trace::Observations::default()
                 };
                 self.validate_writes(db, c, &files, &before, &partial, &declared)?;
-                copy.apply(self.root, &before)?;
+                let start = Instant::now();
+                let result = copy.apply(self.root, &before);
+                tupdb::db::record_rule_timing(db, c.id, start.elapsed())?;
+                result?;
                 adopted = copy.adopted;
                 (std::process::ExitStatus::default(), copy.observations)
             } else {

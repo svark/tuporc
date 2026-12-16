@@ -82,6 +82,34 @@ libraries. The linker can still produce a final PDB with `/DEBUG`.
 [msvc-debug]: https://learn.microsoft.com/en-us/cpp/build/reference/z7-zi-zi-debug-information-format?view=msvc-170
 [msvc-fs]: https://learn.microsoft.com/en-us/cpp/build/reference/fs-force-synchronous-pdb-writes?view=msvc-170
 
+### Inspecting the last build's timings
+
+Tuporc records timings in the SQLite database `.tup/db` automatically.
+`BuildInfo.num_jobs` holds the parallel job limit (`-j` or its default).
+`RuleTiming` records elapsed wall time in microseconds for each command
+that ran, including failed commands and install copies. Skipped rules have
+no entry. Parallel commands can overlap, so adding their times can exceed
+the total build time.
+
+Run these queries against `.tup/db` to see the job limit and the ten slowest
+commands.
+
+```sql
+SELECT num_jobs FROM BuildInfo;
+
+SELECT t.rule_id, t.elapsed_us / 1000000.0 AS seconds,
+       coalesce(c.script, n.name) AS command
+FROM RuleTiming AS t
+LEFT JOIN Node AS n ON n.id = t.rule_id
+LEFT JOIN InstallCommand AS c ON c.id = t.rule_id
+ORDER BY t.elapsed_us DESC
+LIMIT 10;
+```
+
+The next `tuporc build` or `tuporc install` resets the tables once at startup,
+even if there is no work. Both phases of `tuporc install` share one set of
+timings. Running `tuporc parse` preserves the measurements.
+
 ## Previewing a task recipe
 
 Run `tuporc print-task greet` to print the shell recipe for a named task in

@@ -3,7 +3,8 @@ use crate::db::{
     Node, RowType,
 };
 use crate::error::{AnyError, DbResult, SqlResult};
-use rusqlite::ffi;
+use rusqlite::{ffi, OptionalExtension};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tupdb_sql_macro::generate_prepared_statements;
 use xxhash_rust::xxh3::Xxh3;
@@ -63,6 +64,17 @@ pub trait LibSqlQueries {
     fn for_each_rule_input<F>(&self, rule_id: i64, f: F) -> DbResult<()>
     where
         F: FnMut(Node) -> SqlResult<()>;
+    fn fetch_declared_prerequisites(&self, reader_id: i64) -> DbResult<HashSet<i64>>;
+    fn has_declared_prerequisite(&self, reader_id: i64, writer_id: i64) -> DbResult<bool>;
+    fn ordered_by_phase(&self, writer_id: i64, reader_id: i64) -> DbResult<bool>;
+    fn fetch_dependency_group(
+        &self,
+        writer_id: i64,
+        reader_id: i64,
+    ) -> DbResult<Option<(i64, String, String, String)>>;
+    fn fetch_observed_writers(&self, path: &str, reader_id: i64) -> DbResult<Vec<i64>>;
+    fn fetch_file_readers(&self, file_id: i64, writer_id: i64) -> DbResult<Vec<i64>>;
+    fn fetch_generated_input_writer(&self, file_id: i64, reader_id: i64) -> DbResult<Option<i64>>;
     fn fetch_node_srcid(&self, node_id: i64) -> DbResult<i64>;
     fn for_each_group_inputs<F>(&self, rule_id: i64, f: F) -> DbResult<()>
     where
@@ -285,6 +297,64 @@ impl LibSqlQueries for rusqlite::Connection {
             f(node)
         })?;
         Ok(())
+    }
+
+    fn fetch_declared_prerequisites(&self, reader_id: i64) -> DbResult<HashSet<i64>> {
+        let mut ids = HashSet::new();
+        self.for_each_declared_prerequisite_inner(reader_id, None, |row| {
+            ids.insert(row.get(0)?);
+            Ok(())
+        })?;
+        Ok(ids)
+    }
+
+    fn has_declared_prerequisite(&self, reader_id: i64, writer_id: i64) -> DbResult<bool> {
+        let mut found = false;
+        self.for_each_declared_prerequisite_inner(reader_id, Some(writer_id), |_| {
+            found = true;
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    fn ordered_by_phase(&self, writer_id: i64, reader_id: i64) -> DbResult<bool> {
+        Ok(self.ordered_by_phase_inner(writer_id, reader_id, |row| row.get(0))?)
+    }
+
+    fn fetch_dependency_group(
+        &self,
+        writer_id: i64,
+        reader_id: i64,
+    ) -> DbResult<Option<(i64, String, String, String)>> {
+        Ok(self
+            .fetch_dependency_group_inner(writer_id, reader_id, |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?)
+    }
+
+    fn fetch_observed_writers(&self, path: &str, reader_id: i64) -> DbResult<Vec<i64>> {
+        let mut writers = Vec::new();
+        self.for_each_observed_writer_inner(path, reader_id, |row| {
+            writers.push(row.get(0)?);
+            Ok(())
+        })?;
+        Ok(writers)
+    }
+
+    fn fetch_file_readers(&self, file_id: i64, writer_id: i64) -> DbResult<Vec<i64>> {
+        let mut readers = Vec::new();
+        self.for_each_file_reader_inner(file_id, writer_id, |row| {
+            readers.push(row.get(0)?);
+            Ok(())
+        })?;
+        Ok(readers)
+    }
+
+    fn fetch_generated_input_writer(&self, file_id: i64, reader_id: i64) -> DbResult<Option<i64>> {
+        Ok(self
+            .fetch_generated_input_writer_inner(file_id, reader_id, |row| row.get(0))
+            .optional()?)
     }
     
     fn fetch_node_srcid(&self, node_id: i64) -> DbResult<i64> {

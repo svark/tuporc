@@ -1,6 +1,6 @@
 use crate::eyre::WrapErr;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Read;
 use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
@@ -18,9 +18,8 @@ use crossbeam::channel::{Receiver, Select, SelectedOperation};
 use eyre::{eyre, Report, Result};
 use incremental_topo::IncrementalTopo;
 use log::debug;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use regex::Regex;
-use rusqlite::OptionalExtension;
 use tupdb::db::{start_io_connection, Node, TupConnection, TupConnectionPool, TupConnectionRef, TupTransaction};
 #[cfg(windows)]
 use crate::elevation::TraceSession;
@@ -542,48 +541,32 @@ fn output_key(path: &str) -> String {
 
 // Within a phase, only Tupfile edges establish ordering on a clean build.
 fn ordered_before(db: &rusqlite::Connection, writer: i64, reader: i64) -> Result<bool> {
-    Ok(db
-        .prepare_cached(
-            "WITH RECURSIVE inputs(id) AS (
-                 SELECT ?1
-                 UNION
-                 SELECT link.from_id FROM LiveNormalLink link
-                 JOIN inputs ON inputs.id = link.to_id
-                 WHERE link.srcid IS NOT NULL AND link.to_type IN (1, 4, 6, 7, 10)
-             )
-             SELECT EXISTS(
-                 SELECT 1 FROM LiveNode w, LiveNode r
-                 WHERE w.id = ?2 AND r.id = ?1
-                   AND instr(coalesce(w.flags, ''), 'i') = 0 AND instr(r.flags, 'i') > 0
-             ) OR EXISTS(SELECT 1 FROM inputs WHERE id = ?2)",
-        )?
-        .query_row((reader, writer), |row| row.get(0))?)
+    Ok(db.ordered_by_phase(writer, reader)? || db.has_declared_prerequisite(reader, writer)?)
+}
+
+struct ReaderOrder<'a> {
+    db: &'a rusqlite::Connection,
+    reader: i64,
+    prerequisites: Option<HashSet<i64>>,
+}
+
+impl ReaderOrder<'_> {
+    fn ordered_after(&mut self, writer: i64) -> Result<bool> {
+        if self.prerequisites.is_none() {
+            self.prerequisites = Some(self.db.fetch_declared_prerequisites(self.reader)?);
+        }
+        Ok(self
+            .prerequisites
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&writer))
+            || self.db.ordered_by_phase(writer, self.reader)?)
+    }
 }
 
 fn dependency_hint(db: &rusqlite::Connection, writer: i64, reader: i64) -> Result<String> {
     // A rule publishes its group through its declared outputs, even when the
     // missing dependency was detected through a side effect of that rule.
-    let group = db
-        .prepare_cached(
-            "SELECT g.id, g.name, gd.name, rd.name
-             FROM LiveNormalLink output
-             JOIN LiveNormalLink member ON member.from_id = output.to_id
-             JOIN LiveNode g ON g.id = member.to_id AND g.type = 6
-             JOIN DirPathBuf gd ON gd.id = g.dir
-             JOIN LiveNode r ON r.id = ?2 AND r.type = 1
-             JOIN DirPathBuf rd ON rd.id = r.dir
-             WHERE output.from_id = ?1 AND output.to_type IN (4, 7)
-               AND output.srcid IS NOT NULL AND member.srcid IS NOT NULL",
-        )?
-        .query_row((writer, reader), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })
-        .optional()?;
+    let group = db.fetch_dependency_group(writer, reader)?;
     let fallback = "Add an explicit input or group dependency.";
     let Some((id, name, group_dir, rule_dir)) = group else {
         return Ok(fallback.into());
@@ -611,13 +594,20 @@ pub(crate) fn check_input_order(
     label: &str,
     path: &str,
 ) -> Result<()> {
-    let mut stmt = db.prepare_cached(
-        "SELECT o.rule_id FROM ObservedOutput o JOIN LiveNode r ON r.id = o.rule_id
-         WHERE o.path = ?1 AND o.rule_id != ?2",
-    )?;
-    for id in stmt.query_map((output_key(path), reader), |row| row.get::<_, i64>(0))? {
-        let id = id?;
-        if !ordered_before(db, id, reader)? {
+    check_observed_input_order(db, reader, label, path, |writer| {
+        ordered_before(db, writer, reader)
+    })
+}
+
+fn check_observed_input_order(
+    db: &rusqlite::Connection,
+    reader: i64,
+    label: &str,
+    path: &str,
+    mut is_ordered: impl FnMut(i64) -> Result<bool>,
+) -> Result<()> {
+    for id in db.fetch_observed_writers(&output_key(path), reader)? {
+        if !is_ordered(id)? {
             return Err(eyre!(
                 "Missing dependency: {label} reads {path}, an undeclared output of rule {id}. \
                  Declare the output. {}",
@@ -694,7 +684,7 @@ fn reschedule_stale_presence_outputs(
 
 #[derive(Debug, Clone)]
 struct ProcReceivers {
-    child_id_receiver: Receiver<(u32, (i64, String, bool))>,
+    child_id_receiver: Receiver<CompletedRule>,
     trace_receiver: Receiver<EventHeader>,
     spawned_child_id_receiver: Receiver<u32>,
     end_completed_child_ids: bool,
@@ -704,7 +694,7 @@ struct ProcReceivers {
 
 impl ProcReceivers {
     fn new(
-        child_id_receiver: Receiver<(u32, (i64, String, bool))>,
+        child_id_receiver: Receiver<CompletedRule>,
         trace_receiver: Receiver<EventHeader>,
         spawned_child_id_receiver: Receiver<u32>,
     ) -> Self {
@@ -742,7 +732,7 @@ impl ProcReceivers {
         rules_to_verify: &mut RulesToVerify,
     ) -> Result<bool> {
         let mut end_receive = false;
-        if let Ok((child_id, (rule_id, rule_name, succeeded))) = {
+        if let Ok(completed) = {
             operation.recv(&self.child_id_receiver).map_err(|_| {
                 debug!("no more children  expected");
                 end_receive = true;
@@ -750,13 +740,16 @@ impl ProcReceivers {
         } {
             log::info!(
                 "Child id {} finished executing rule: {}",
-                child_id,
-                rule_name
+                completed.pid,
+                completed.name
             );
-            if succeeded {
-                rules_to_verify.add(child_id, rule_id, rule_name);
-            } else {
-                debug!("Error running rule: {}", rule_name);
+            rules_to_verify
+                .timings
+                .push((completed.id, completed.elapsed));
+            if completed.succeeded {
+                rules_to_verify
+                    .to_verify
+                    .push((completed.pid, completed.id, completed.name));
             }
         }
         Ok(end_receive)
@@ -923,11 +916,13 @@ fn get_target_ids(conn: &TupConnection, root: &Path, targets: &[String]) -> Resu
 }
 struct RunningChild {
     child: Child,
+    rule_id: i64,
     display: String,
     command_output: String,
     directory: PathBuf,
     required_outputs: Vec<String>,
     started: Instant,
+    timeout_start: Instant,
     stdout: Option<OutputReader>,
     stderr: Option<OutputReader>,
 }
@@ -1000,6 +995,7 @@ fn execute_rule(
         cmd.creation_flags(CREATE_NO_WINDOW.0);
     }
 
+    let started = Instant::now();
     let mut ch = cmd.spawn().wrap_err("Failed to start rule")?;
     let ch_id = ch.id();
     let stdout = read_output(ch.stdout.take().expect("stdout was piped"));
@@ -1024,11 +1020,13 @@ fn execute_rule(
 
     children.push(Arc::new(Mutex::new(RunningChild {
         child: ch,
+        rule_id: rule_node.get_id(),
         display: rule_label(rule_node).into_owned(),
         command_output: rule_command_output(rule_node, verbose),
         directory: dirpath.to_owned(),
         required_outputs,
-        started: Instant::now(),
+        started,
+        timeout_start: Instant::now(),
         stdout: Some(stdout),
         stderr: Some(stderr),
     })));
@@ -1127,8 +1125,6 @@ fn exec_nodes_to_run(
     }
     let mut min_idx = 0;
 
-    let rule_for_child_id: BTreeMap<u32, (i64, String)> = BTreeMap::new();
-    let rule_for_child_id = Arc::from(RwLock::new(rule_for_child_id));
     #[cfg(windows)]
     let tracker = TraceSession::start(trace_sender)?;
     #[cfg(not(windows))]
@@ -1176,7 +1172,6 @@ fn exec_nodes_to_run(
                 topo_order.get(&id).unwrap().cmp(&o) != std::cmp::Ordering::Greater
             }); // we limit ourselves to nodes with same topo order, so that dependent rules are run later
 
-            rule_for_child_id.write().clear();
             if min_idx == max_idx {
                 continue;
             }
@@ -1192,25 +1187,14 @@ fn exec_nodes_to_run(
                 let poisoned = poisoned.clone();
                 let child_to_wait_rx = child_to_wait_rx.clone();
                 let completed_child_id_sender = completed_child_id_sender.clone();
-                let rule_for_child_id = rule_for_child_id.clone();
                 let wg = wg.clone();
                 let term_progress = term_progress.clone();
                 let slot_tx = slot_tx.clone();
                 s.spawn(move |_| {
                     while let Ok(child) = child_to_wait_rx.recv() {
-                        let (finished, failed) =
+                        let completed =
                             wait_for_children(poisoned.clone(), child, &term_progress, &timeout);
-                        for (id, succeeded) in finished
-                            .iter()
-                            .map(|i| (*i, true))
-                            .chain(failed.iter().map(|j| (*j, false)))
-                        {
-                            let rule_for_child_id = rule_for_child_id.read();
-                            if let Some((rule_id, rule_name)) = rule_for_child_id.get(&id).cloned() {
-                                let _ = completed_child_id_sender
-                                    .send((id, (rule_id, rule_name, succeeded)));
-                            }
-                        }
+                        let _ = completed_child_id_sender.send(completed);
                         slot_tx.send(()).ok();
                     }
                     drop(wg);
@@ -1253,10 +1237,6 @@ fn exec_nodes_to_run(
                     for child in children {
                         #[cfg(windows)]
                         traced_children.push(Arc::clone(&child));
-                        let id = child.lock().child.id();
-                        rule_for_child_id
-                            .write()
-                            .insert(id, (rule_node.get_id(), rule_label(rule_node).into_owned()));
                         child_to_wait_tx.send(child).unwrap();
                     }
                 }
@@ -1288,7 +1268,7 @@ fn wait_for_children(
     child: Arc<Mutex<RunningChild>>,
     term_progress: &TermProgress,
     timeout: &Duration,
-) -> (Vec<u32>, Vec<u32>) {
+) -> CompletedRule {
     let mut ch = child.lock();
     let id = ch.child.id();
     let mut join_output = true;
@@ -1305,7 +1285,7 @@ fn wait_for_children(
                 join_output = false;
                 break Err(format!("could not wait for process: {e}"));
             }
-            Ok(None) if ch.started.elapsed() > *timeout => {
+            Ok(None) if ch.timeout_start.elapsed() > *timeout => {
                 let result = ch.child.kill().and_then(|_| ch.child.wait());
                 join_output = false;
                 break Err(match result {
@@ -1327,7 +1307,9 @@ fn wait_for_children(
             Ok(None) => thread::sleep(Duration::from_millis(1)),
         }
     };
+    let elapsed = ch.started.elapsed();
     let RunningChild {
+        rule_id,
         display,
         command_output,
         directory,
@@ -1393,16 +1375,20 @@ fn wait_for_children(
     }
     term_progress.update_main();
     let failed = outcome.is_err();
-    let result = if let Err(reason) = outcome {
+    if let Err(reason) = outcome {
         let details = format_rule_failure(directory, &output, &reason);
         poisoned.record_rule_failure(term_progress, display, &details);
-        (Vec::new(), vec![id])
     } else {
         term_progress.println_rule(display, false, &output);
-        (vec![id], Vec::new())
-    };
+    }
     poisoned.record_diagnostics(term_progress, display, &diagnostics, failed);
-    result
+    CompletedRule {
+        pid: id,
+        id: *rule_id,
+        name: std::mem::take(display),
+        succeeded: !failed,
+        elapsed,
+    }
 }
 
 fn strip_filename_echo<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
@@ -1526,14 +1512,19 @@ struct IoConn<'b> {
     sampled_peak: usize,
 }
 
-struct RulesToVerify {
-    to_verify: Vec<(u32, i64, String)>,
+#[derive(Debug)]
+struct CompletedRule {
+    pid: u32,
+    id: i64,
+    name: String,
+    succeeded: bool,
+    elapsed: Duration,
 }
 
-impl RulesToVerify {
-    fn add(&mut self, child_id: u32, rule_id: i64, rule_name: String) {
-        self.to_verify.push((child_id, rule_id, rule_name));
-    }
+#[derive(Default)]
+struct RulesToVerify {
+    to_verify: Vec<(u32, i64, String)>,
+    timings: Vec<(i64, Duration)>,
 }
 
 impl<'a> ProcessIOChecker<'a> {
@@ -1622,13 +1613,7 @@ impl<'a> ProcessIOChecker<'a> {
     ) -> Result<Vec<Node>> {
         let mut candidates = traced_readers.to_vec();
         if let Some(id) = file_id {
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT to_id FROM LiveNormalLink
-                 WHERE from_id = ?1 AND to_type IN (1, 10) AND to_id != ?2",
-            )?;
-            for reader in stmt.query_map((id, writer), |row| row.get::<_, i64>(0))? {
-                candidates.push(reader?);
-            }
+            candidates.extend(self.conn.fetch_file_readers(id, writer)?);
         }
         candidates.sort_unstable();
         candidates.dedup();
@@ -1641,17 +1626,17 @@ impl<'a> ProcessIOChecker<'a> {
         Ok(readers)
     }
 
-    fn check_generated_input(&self, reader: i64, label: &str, id: i64, path: &str) -> Result<()> {
-        let writer = self
-            .conn
-            .prepare_cached(
-                "SELECT r.id FROM LiveNode f JOIN LiveNode r ON f.srcid = r.id
-                 WHERE f.id = ?1 AND r.type IN (1, 10) AND r.id != ?2",
-            )?
-            .query_row((id, reader), |row| row.get::<_, i64>(0))
-            .optional()?;
+    fn check_generated_input(
+        &self,
+        order: &mut ReaderOrder<'_>,
+        label: &str,
+        id: i64,
+        path: &str,
+    ) -> Result<()> {
+        let reader = order.reader;
+        let writer = self.conn.fetch_generated_input_writer(id, reader)?;
         if let Some(writer) = writer {
-            if !ordered_before(&self.conn, writer, reader)? {
+            if !order.ordered_after(writer)? {
                 let producer = self.fetch_node_by_id(writer)?;
                 return Err(eyre!(
                     "Missing dependency: rule {reader} ({label}) reads {path} generated by \
@@ -1863,9 +1848,7 @@ fn listen_to_processes(
 
     let mut rule_generations = HashMap::new();
 
-    let mut rules_to_verify = RulesToVerify {
-        to_verify: Vec::new(),
-    };
+    let mut rules_to_verify = RulesToVerify::default();
     let mut io_conn = IoConn::new(&mut io_conn)?;
     let mut children = std::collections::BTreeSet::new();
     let profile = std::env::var("TUPORC_TRACE_STATS").as_deref() == Ok("1");
@@ -1905,7 +1888,14 @@ fn listen_to_processes(
                 events_before_drain = io_conn.raw_events;
                 drain_start = Some(Instant::now());
             }
-            stop_trace()?;
+            let stopped = stop_trace();
+            // Commit timings independently of verification, including failed commands.
+            let tx = conn.deferred_transaction()?;
+            for (id, elapsed) in rules_to_verify.timings.drain(..) {
+                tupdb::db::record_rule_timing(&tx, id, elapsed)?;
+            }
+            tx.commit()?;
+            stopped?;
             trace_stopped = true;
         }
         if trace_stopped && !proc_receivers.end_trace {
@@ -2187,6 +2177,12 @@ fn check_node_io(
     }
     let mut observed_inputs = flags.contains('*').then(HashSet::new);
     let mut processed_io = HashSet::new();
+    // Observed links can change during verification. Only declared links establish ordering.
+    let mut order = ReaderOrder {
+        db: &process_checker.conn,
+        reader: node_id,
+        prerequisites: None,
+    };
     let path_nodes = &mut state.path_nodes;
     let mut write_error = None;
     // Find every affected reader before an input error can end verification.
@@ -2203,12 +2199,14 @@ fn check_node_io(
             }
             let path = workspace_path(file_node);
             if ty != EventType::Open as u8 {
-                check_input_order(&process_checker.conn, node_id, node_name, file_node)?;
+                check_observed_input_order(order.db, node_id, node_name, file_node, |writer| {
+                    order.ordered_after(writer)
+                })?;
                 if !declared_inputs.contains(path) {
                     if let Some((id, RowType::GenF)) =
                         process_checker.traced_file(trace, path_nodes, timings.as_deref_mut())?
                     {
-                        process_checker.check_generated_input(node_id, node_name, id, file_node)?;
+                        process_checker.check_generated_input(&mut order, node_name, id, file_node)?;
                     }
                 }
             }
@@ -2374,6 +2372,43 @@ mod execution_progress_tests {
     }
 
     #[test]
+    fn reader_reuses_transitive_declared_prerequisites() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE LiveNode (id INTEGER PRIMARY KEY, flags TEXT);
+             INSERT INTO LiveNode VALUES (1, ''), (2, ''), (3, ''), (4, ''),
+                 (5, ''), (6, 'i'), (7, 'i'), (8, ''), (9, '');
+             CREATE TABLE LiveNormalLink (
+                 from_id INTEGER, to_id INTEGER, to_type INTEGER, srcid INTEGER
+             );
+             INSERT INTO LiveNormalLink VALUES (1, 8, 4, 10), (2, 9, 4, 10),
+                 (8, 3, 6, 10), (9, 3, 6, 10), (3, 4, 1, 10), (5, 4, 1, NULL);",
+        )?;
+
+        let mut build = ReaderOrder {
+            db: &db,
+            reader: 4,
+            prerequisites: None,
+        };
+        assert!(build.ordered_after(1)?);
+        assert_eq!(build.prerequisites, Some(HashSet::from([1, 2, 3, 4, 8, 9])));
+        assert!(build.ordered_after(2)?);
+        assert!(!build.ordered_after(5)?);
+        assert!(!build.ordered_after(6)?);
+        assert!(ordered_before(&db, 2, 4)?);
+        assert!(!ordered_before(&db, 5, 4)?);
+
+        let mut install = ReaderOrder {
+            db: &db,
+            reader: 6,
+            prerequisites: None,
+        };
+        assert!(install.ordered_after(5)?);
+        assert!(!install.ordered_after(7)?);
+        Ok(())
+    }
+
+    #[test]
     fn install_waits_for_all_build_rules_and_skips_failed_builds() {
         let mut dag = IncrementalTopo::new();
         let mut nodes = BiHashMap::new();
@@ -2470,7 +2505,7 @@ mod execution_progress_tests {
         command: &str,
         display: &str,
         verbose: bool,
-    ) -> (PoisonedState, TermProgress, Vec<u32>, Vec<u32>) {
+    ) -> (PoisonedState, TermProgress, CompletedRule) {
         let rule = Node::new_rule(1, 1, command.to_owned(), display.to_owned(), String::new(), 1);
         let progress = TermProgress::new("test");
         progress.set_rule_execution_len(1);
@@ -2478,20 +2513,21 @@ mod execution_progress_tests {
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
         execute_rule(&rule, Path::new("."), &sender, &mut children, Vec::new(), verbose).unwrap();
-        let (finished, failed) = wait_for_children(
+        let completed = wait_for_children(
             poisoned.clone(),
             children.pop().unwrap(),
             &progress,
             &Duration::from_secs(30),
         );
-        (poisoned, progress, finished, failed)
+        (poisoned, progress, completed)
     }
 
     #[test]
     fn successful_rule_advances_overall_progress() {
-        let (poisoned, progress, finished, failed) = run_rule("echo rule-output", "compile", false);
-        assert_eq!(finished.len(), 1);
-        assert!(failed.is_empty());
+        let (poisoned, progress, completed) = run_rule("echo rule-output", "compile", false);
+        assert!(completed.succeeded);
+        assert_eq!(completed.id, 1);
+        assert!(!completed.elapsed.is_zero());
         assert_eq!(progress.get_main().position(), 1);
         assert!(poisoned.take_errors().is_none());
     }
@@ -2515,9 +2551,8 @@ mod execution_progress_tests {
                 "echo 'stderr warning' >&2"
             )
         };
-        let (poisoned, progress, finished, failed) = run_rule(command, "sample.cpp", false);
-        assert_eq!(finished.len(), 1);
-        assert!(failed.is_empty());
+        let (poisoned, progress, completed) = run_rule(command, "sample.cpp", false);
+        assert!(completed.succeeded);
         assert!(poisoned.take_errors().is_none());
         let diagnostics = poisoned.diagnostics.lock();
         assert_eq!(diagnostics.len(), 1);
@@ -2583,9 +2618,8 @@ mod execution_progress_tests {
                 echo 0123456789012345678901234567890123456789 >&2; \
                 i=$((i + 1)); done"
         };
-        let (poisoned, progress, finished, failed) = run_rule(command, "large output", false);
-        assert_eq!(finished.len(), 1);
-        assert!(failed.is_empty());
+        let (poisoned, progress, completed) = run_rule(command, "large output", false);
+        assert!(completed.succeeded);
         assert_eq!(progress.get_main().position(), 1);
         assert!(poisoned.take_errors().is_none());
         let diagnostics = poisoned.diagnostics.lock();
@@ -2607,9 +2641,8 @@ mod execution_progress_tests {
             "echo diagnostic >&2; exit 7"
         };
         for verbose in [false, true] {
-            let (poisoned, progress, finished, failed) = run_rule(command, "compile", verbose);
-            assert!(finished.is_empty());
-            assert_eq!(failed.len(), 1);
+            let (poisoned, progress, completed) = run_rule(command, "compile", verbose);
+            assert!(!completed.succeeded);
             assert_eq!(progress.get_main().position(), 1);
             let error = poisoned
                 .finish_execution(&progress)
@@ -2641,14 +2674,14 @@ mod execution_progress_tests {
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
         execute_rule(&rule, Path::new("."), &sender, &mut children, Vec::new(), false).unwrap();
-        let (finished, failed) = wait_for_children(
+        let completed = wait_for_children(
             poisoned.clone(),
             children.pop().unwrap(),
             &progress,
             &Duration::from_millis(50),
         );
-        assert!(finished.is_empty());
-        assert_eq!(failed.len(), 1);
+        assert!(!completed.succeeded);
+        assert!(completed.elapsed >= Duration::from_millis(50));
         assert_eq!(progress.get_main().position(), 1);
         let error = poisoned.take_errors().unwrap().to_string();
         assert!(error.contains("timed out"));
@@ -2856,6 +2889,7 @@ mod execution_progress_tests {
         let mut db = pool.get()?;
         db.execute_batch(include_str!("../../tupdb/src/sql/node_table.sql"))?;
         db.execute_batch(VERIFIED_OUTPUT_SCHEMA)?;
+        tupdb::db::reset_build_timings(&db, 4)?;
         db.execute_batch(
             "CREATE TABLE DirPathBuf (id INTEGER PRIMARY KEY, name TEXT);
              INSERT INTO DirPathBuf VALUES (1, '.');
@@ -2886,7 +2920,13 @@ mod execution_progress_tests {
                 )?;
             }
             db.mark_modified(id, &RowType::Rule)?;
-            completed.send((id as u32, (id, format!("rule {id}"), true)))?;
+            completed.send(CompletedRule {
+                pid: id as u32,
+                id,
+                name: format!("rule {id}"),
+                succeeded: true,
+                elapsed: Duration::from_millis(5),
+            })?;
             let pid = id << 32;
             trace.send(EventHeader::new(
                 pid,
@@ -2925,6 +2965,8 @@ mod execution_progress_tests {
         let mut pending: Vec<_> = db.fetch_rules_to_run()?.iter().map(Node::get_id).collect();
         pending.sort_unstable();
         assert_eq!(pending, [11, 13, 14, 17, 18]);
+        let timed: i64 = db.query_row("SELECT count(*) FROM RuleTiming", [], |r| r.get(0))?;
+        assert_eq!(timed, 132);
         Ok(())
     }
 
@@ -3153,8 +3195,18 @@ mod execution_progress_tests {
         let (trace, trace_rx) = crossbeam::channel::unbounded();
         let poisoned = PoisonedState::new(false);
         poisoned.record_error(eyre!("another rule failed"));
-        completed.send((9, (47, "failed rule".into(), false))).unwrap();
-        completed.send((4321, (42, "successful rule".into(), true))).unwrap();
+        tupdb::db::reset_build_timings(&rule_db, 2).unwrap();
+        for (pid, id, succeeded) in [(9, 47, false), (4321, 42, true)] {
+            completed
+                .send(CompletedRule {
+                    pid,
+                    id,
+                    name: format!("rule {id}"),
+                    succeeded,
+                    elapsed: Duration::from_micros(1000 + id as u64),
+                })
+                .unwrap();
+        }
         drop(completed);
         drop(spawned);
         listen_to_processes(
@@ -3178,6 +3230,14 @@ mod execution_progress_tests {
 
         let remaining = rule_db.query_row("SELECT id FROM ChangeList", [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!(remaining, 47);
+        let timed: i64 = rule_db
+            .query_row(
+                "SELECT count(*) FROM RuleTiming WHERE elapsed_us = 1000 + rule_id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(timed, 2);
         let mtime = rule_db.query_row("SELECT mtime_ns FROM Node WHERE id = 43", [], |row| row.get::<_, i64>(0)).unwrap();
         let path = root.join("Cargo.toml");
         assert_eq!(mtime, crate::scan::file_mtime(&std::fs::metadata(&path).unwrap()));

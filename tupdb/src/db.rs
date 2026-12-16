@@ -769,6 +769,24 @@ pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     }
     Ok(pool)
 }
+
+pub fn reset_build_timings(conn: &Connection, num_jobs: usize) -> DbResult<()> {
+    let num_jobs =
+        i64::try_from(num_jobs).map_err(|_| AnyError::from("Job count is too large".to_owned()))?;
+    conn.execute_batch(include_str!("sql/build_timings.sql"))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO BuildInfo (id, num_jobs) VALUES (1, ?1)",
+        [num_jobs],
+    )?;
+    Ok(())
+}
+
+pub fn record_rule_timing(conn: &Connection, rule_id: i64, elapsed: Duration) -> DbResult<()> {
+    conn.prepare_cached("INSERT INTO RuleTiming (rule_id, elapsed_us) VALUES (?1, ?2)")?
+        .execute((rule_id, elapsed.as_micros() as i64))?;
+    Ok(())
+}
+
 pub fn start_io_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     let pool = start_connection(IO_DB, pool_size, "DYNIO")
         .wrap_error(&format!("Failed to open tup database at '{}'", IO_DB))?;

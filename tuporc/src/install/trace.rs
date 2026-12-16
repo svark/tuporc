@@ -163,6 +163,7 @@ pub(crate) fn run(
     ignore: &ignore::gitignore::Gitignore,
     c: &Command,
     opts: &ExecOptions,
+    db: &Connection,
 ) -> Result<(std::process::ExitStatus, Observations)> {
     let (tx, rx) = crossbeam::channel::unbounded();
     #[cfg(windows)]
@@ -173,15 +174,18 @@ pub(crate) fn run(
         tracker.start_and_process()?;
         tracker
     };
+    let mut started = None;
     let result = (|| -> Result<_> {
         let mut cmd = tupcompat::shell(&c.text);
         cmd.envs(&c.env).current_dir(root.join(&c.dir));
         if !c.quiet {
             crate::build_log::stdout(format_args!("{}", c.text));
         }
+        let start = Instant::now();
         let mut child = cmd
             .spawn()
             .wrap_err("Cannot start the configured install shell")?;
+        started = Some(start);
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
             if let Err(e) = stdin.write_all(c.text.as_bytes()) {
@@ -190,13 +194,13 @@ pub(crate) fn run(
                 return Err(e.into());
             }
         }
-        let start = Instant::now();
+        let timeout_start = Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok((child, status));
             }
             if crate::parse::cancel_flag().load(std::sync::atomic::Ordering::Relaxed)
-                || (!opts.timeout.is_zero() && start.elapsed() > opts.timeout)
+                || (!opts.timeout.is_zero() && timeout_start.elapsed() > opts.timeout)
             {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -205,9 +209,12 @@ pub(crate) fn run(
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     })();
-    tracker
-        .try_stop()
-        .wrap_err("Failed to drain install trace")?;
+    let elapsed = started.map(|start| start.elapsed());
+    let stopped = tracker.try_stop();
+    if let Some(elapsed) = elapsed {
+        tupdb::db::record_rule_timing(db, c.id, elapsed)?;
+    }
+    stopped.wrap_err("Failed to drain install trace")?;
     let (child, status) = result?;
     let events = rx.try_iter().collect::<Vec<_>>();
     let mut seen = classify(root, ignore, child.id(), &events)?;

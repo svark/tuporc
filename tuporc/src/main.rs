@@ -560,6 +560,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs() as i64;
+                        tupdb::db::reset_build_timings(&tx, num_jobs)?;
                         tx.set_run_status("update", "in_progress", now)?;
                         tx.commit()?;
                     }

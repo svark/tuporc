@@ -27,6 +27,7 @@ fn project() -> Result<(Project, Connection)> {
     ))?;
     db.execute_batch(include_str!("../../../tupdb/src/sql/install.sql"))?;
     db.execute_batch(crate::execute::VERIFIED_OUTPUT_SCHEMA)?;
+    tupdb::db::reset_build_timings(&db, 2)?;
     db.execute_batch("INSERT INTO DirPathBuf VALUES(1,0,'.');
         INSERT INTO Node(id,dir,type,name) VALUES(1,0,2,'.'),(2,1,5,'Tupfile'),(3,1,1,'build'),(4,1,4,'generated');
         UPDATE Node SET srcid=3 WHERE id=4;")?;
@@ -279,7 +280,7 @@ fn scheduler_waits_for_build_and_runs_named_predecessors_once() -> Result<()> {
             selected,
             rules,
             |_| bail!("regular build failed"),
-            |root, _, c, _| {
+            |root, _, c, _, _| {
                 let (input, output) = if c.label.starts_with("runtime") {
                     ("generated", "runtime")
                 } else {
