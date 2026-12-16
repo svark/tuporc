@@ -1,6 +1,6 @@
 use crate::eyre::WrapErr;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
@@ -326,6 +326,7 @@ pub(crate) struct ExecOptions {
     pub keep_going: bool, // keep going even if some rules fail
     pub term_progress: TermProgress,
     pub num_jobs: usize, // number of parallel jobs
+    pub previous_mean_rule_time: Option<Duration>,
     pub timeout: std::time::Duration, // timeout for each rule
     /// Verbose output
     #[allow(unused)]
@@ -337,6 +338,7 @@ impl Default for ExecOptions {
             keep_going: false,
             term_progress: TermProgress::new("Executing rules"),
             num_jobs: num_cpus::get(),
+            previous_mean_rule_time: None,
             verbose: false,
             timeout: std::time::Duration::from_secs(15 * 60), // timeout for each rule
         }
@@ -1033,6 +1035,35 @@ fn execute_rule(
     Ok(())
 }
 
+#[derive(Default)]
+struct RuleBatchProgress {
+    end: usize,
+    size: usize,
+    later_waves: usize,
+    total_rule_seconds: f64,
+    timing_samples: usize,
+}
+
+impl RuleBatchProgress {
+    fn record_elapsed(&mut self, elapsed: Duration) {
+        self.total_rule_seconds += elapsed.as_secs_f64();
+        self.timing_samples += 1;
+    }
+
+    fn eta(&self, jobs: usize, completed: usize) -> Option<Duration> {
+        if self.timing_samples == 0 {
+            return None;
+        }
+        // shortcut: use the same duration for every rule, refine if rule runtimes vary widely.
+        let remaining = self.end.saturating_sub(completed).min(self.size);
+        let batch_waves = self.size.div_ceil(jobs) as f64;
+        let remaining_waves =
+            self.later_waves as f64 + batch_waves * remaining as f64 / self.size.max(1) as f64;
+        let mean_seconds = self.total_rule_seconds / self.timing_samples as f64;
+        Some(Duration::try_from_secs_f64(mean_seconds * remaining_waves).unwrap_or(Duration::MAX))
+    }
+}
+
 fn exec_nodes_to_run(
     connection_pool: TupConnectionPool,
     mut valid_rules: Vec<Node>,
@@ -1084,15 +1115,37 @@ fn exec_nodes_to_run(
                 Ok(())
             });
     }
-    //let descendant_count = topo_order.len();
-    let mut topo_orders_set = std::collections::BTreeSet::new();
+    let mut batch_sizes = BTreeMap::new();
     for v in valid_rules.iter() {
-        topo_orders_set.insert(topo_order.get(&(v.get_id() as i32)).unwrap());
+        *batch_sizes
+            .entry(topo_order[&(v.get_id() as i32)])
+            .or_insert(0usize) += 1;
     }
     let poisoned = PoisonedState::new(keep_going);
-    let num_threads = std::cmp::min(connection_pool.max_size() as usize,
-                                    std::cmp::min(num_threads, valid_rules.len()));
-    term_progress.set_rule_execution_len(valid_rules.len() as u64);
+    let num_threads = num_threads
+        .min(connection_pool.max_size() as usize)
+        .min(valid_rules.len());
+    let eta_jobs = num_threads.max(1);
+    let mut later_waves = batch_sizes
+        .values()
+        .map(|size| size.div_ceil(eta_jobs))
+        .sum();
+    let mut batch_progress = RuleBatchProgress {
+        later_waves,
+        ..Default::default()
+    };
+    // Give history one sample's weight so this run can quickly correct it.
+    if let Some(previous_mean) = exec_options.previous_mean_rule_time {
+        batch_progress.record_elapsed(previous_mean);
+    }
+    let batch_progress = Arc::new(Mutex::new(batch_progress));
+    let current_batch = Arc::clone(&batch_progress);
+    term_progress.set_rule_execution_len(valid_rules.len() as u64, move |state| {
+        current_batch
+            .lock()
+            .eta(eta_jobs, state.pos() as usize)
+            .unwrap_or_else(|| state.eta())
+    });
     let _ = cancel_flag();
     valid_rules.sort_by(|x, y| {
         let xid = x.get_id() as i32;
@@ -1166,14 +1219,14 @@ fn exec_nodes_to_run(
                 }
             });
         }
-        for o in topo_orders_set {
-            let max_idx = valid_rules.partition_point(|x| {
-                let id = x.get_id() as i32;
-                topo_order.get(&id).unwrap().cmp(&o) != std::cmp::Ordering::Greater
-            }); // we limit ourselves to nodes with same topo order, so that dependent rules are run later
-
-            if min_idx == max_idx {
-                continue;
+        for size in batch_sizes.into_values() {
+            let max_idx = min_idx + size;
+            later_waves -= size.div_ceil(eta_jobs);
+            {
+                let mut progress = batch_progress.lock();
+                progress.end = max_idx;
+                progress.size = size;
+                progress.later_waves = later_waves;
             }
             let (child_to_wait_tx, child_to_wait_rx) = crossbeam::channel::unbounded::<Arc<Mutex<RunningChild>>>();
             let (slot_tx, slot_rx) = crossbeam::channel::bounded(num_threads);
@@ -1190,10 +1243,16 @@ fn exec_nodes_to_run(
                 let wg = wg.clone();
                 let term_progress = term_progress.clone();
                 let slot_tx = slot_tx.clone();
+                let batch_progress = Arc::clone(&batch_progress);
                 s.spawn(move |_| {
                     while let Ok(child) = child_to_wait_rx.recv() {
-                        let completed =
-                            wait_for_children(poisoned.clone(), child, &term_progress, &timeout);
+                        let completed = wait_for_children(
+                            poisoned.clone(),
+                            child,
+                            &term_progress,
+                            &batch_progress,
+                            &timeout,
+                        );
                         let _ = completed_child_id_sender.send(completed);
                         slot_tx.send(()).ok();
                     }
@@ -1249,7 +1308,7 @@ fn exec_nodes_to_run(
             if poisoned.should_stop() {
                 break;
             }
-        } // min_topo_order..max topo order
+        }
         drop(completed_child_id_sender);
         drop(spawned_child_id_sender);
         Ok(())
@@ -1267,6 +1326,7 @@ fn wait_for_children(
     poisoned: PoisonedState,
     child: Arc<Mutex<RunningChild>>,
     term_progress: &TermProgress,
+    batch_progress: &Mutex<RuleBatchProgress>,
     timeout: &Duration,
 ) -> CompletedRule {
     let mut ch = child.lock();
@@ -1373,8 +1433,11 @@ fn wait_for_children(
         }
         diagnostics.push_str(stderr);
     }
-    term_progress.update_main();
     let failed = outcome.is_err();
+    if !failed {
+        batch_progress.lock().record_elapsed(elapsed);
+    }
+    term_progress.update_main();
     if let Err(reason) = outcome {
         let details = format_rule_failure(directory, &output, &reason);
         poisoned.record_rule_failure(term_progress, display, &details);
@@ -2347,6 +2410,38 @@ mod execution_progress_tests {
     use super::*;
     use tupdb::deletes::LibSqlDeletes;
 
+    #[test]
+    fn rule_eta_adapts_the_previous_mean_to_the_current_rules() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        assert_eq!(tupdb::db::reset_build_timings(&db, 4)?, None);
+        tupdb::db::record_rule_timing(&db, 1, Duration::from_secs(2))?;
+        tupdb::db::record_rule_timing(&db, 2, Duration::from_secs(6))?;
+        let mean = tupdb::db::reset_build_timings(&db, 2)?.unwrap();
+        assert_eq!(mean, Duration::from_secs(4));
+        assert_eq!(tupdb::db::reset_build_timings(&db, 2)?, None);
+
+        let mut progress = RuleBatchProgress {
+            end: 4,
+            size: 4,
+            later_waves: 1,
+            ..Default::default()
+        };
+        assert_eq!(progress.eta(2, 0), None);
+        progress.record_elapsed(mean);
+        assert_eq!(progress.eta(2, 0), Some(Duration::from_secs(12)));
+        progress.record_elapsed(Duration::from_secs(12));
+        assert_eq!(progress.eta(2, 1), Some(Duration::from_secs(20)));
+        progress.record_elapsed(Duration::from_secs(8));
+        assert_eq!(progress.eta(2, 2), Some(Duration::from_secs(16)));
+        assert_eq!(progress.eta(2, 4), Some(Duration::from_secs(8)));
+        progress.end = 5;
+        progress.size = 1;
+        progress.later_waves = 0;
+        assert_eq!(progress.eta(2, 4), Some(Duration::from_secs(8)));
+        assert_eq!(progress.eta(2, 5), Some(Duration::ZERO));
+        Ok(())
+    }
+
     fn verify_test_node_io(
         pid: u32,
         generation: Option<u32>,
@@ -2508,16 +2603,22 @@ mod execution_progress_tests {
     ) -> (PoisonedState, TermProgress, CompletedRule) {
         let rule = Node::new_rule(1, 1, command.to_owned(), display.to_owned(), String::new(), 1);
         let progress = TermProgress::new("test");
-        progress.set_rule_execution_len(1);
+        progress.set_rule_execution_len(1, indicatif::ProgressState::eta);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
         execute_rule(&rule, Path::new("."), &sender, &mut children, Vec::new(), verbose).unwrap();
+        let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
             children.pop().unwrap(),
             &progress,
+            &batch_progress,
             &Duration::from_secs(30),
+        );
+        assert_eq!(
+            batch_progress.lock().timing_samples,
+            usize::from(completed.succeeded)
         );
         (poisoned, progress, completed)
     }
@@ -2669,18 +2770,21 @@ mod execution_progress_tests {
         };
         let rule = Node::new_rule(1, 1, command.to_owned(), String::new(), String::new(), 1);
         let progress = TermProgress::new("test");
-        progress.set_rule_execution_len(1);
+        progress.set_rule_execution_len(1, indicatif::ProgressState::eta);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let mut children = Vec::new();
         execute_rule(&rule, Path::new("."), &sender, &mut children, Vec::new(), false).unwrap();
+        let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
             children.pop().unwrap(),
             &progress,
+            &batch_progress,
             &Duration::from_millis(50),
         );
         assert!(!completed.succeeded);
+        assert_eq!(batch_progress.lock().timing_samples, 0);
         assert!(completed.elapsed >= Duration::from_millis(50));
         assert_eq!(progress.get_main().position(), 1);
         let error = poisoned.take_errors().unwrap().to_string();

@@ -13,6 +13,11 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, MAIN_SEPARATOR};
 use std::sync::Arc;
 use std::time::Duration;
+use tupdb_sql_macro::generate_prepared_statements;
+
+generate_prepared_statements!("sql/build_timings.sql");
+const _: &str = include_str!("sql/build_timings.sql");
+
 pub const MAX_CONNECTIONS: u32 = 20;
 //returns change status of a db command
 pub static TUP_DB: &str = ".tup/db";
@@ -770,20 +775,19 @@ pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     Ok(pool)
 }
 
-pub fn reset_build_timings(conn: &Connection, num_jobs: usize) -> DbResult<()> {
+/// Reset timing collection and return the previous build's mean rule duration.
+pub fn reset_build_timings(conn: &Connection, num_jobs: usize) -> DbResult<Option<Duration>> {
     let num_jobs =
         i64::try_from(num_jobs).map_err(|_| AnyError::from("Job count is too large".to_owned()))?;
-    conn.execute_batch(include_str!("sql/build_timings.sql"))?;
-    conn.execute(
-        "INSERT OR REPLACE INTO BuildInfo (id, num_jobs) VALUES (1, ?1)",
-        [num_jobs],
-    )?;
-    Ok(())
+    conn.create_build_timing_tables()?;
+    let previous_mean = conn.mean_rule_timing(|row| row.get(0))?;
+    conn.clear_rule_timings()?;
+    conn.set_build_job_count(num_jobs)?;
+    Ok(previous_mean.map(|micros| Duration::from_micros(micros as u64)))
 }
 
 pub fn record_rule_timing(conn: &Connection, rule_id: i64, elapsed: Duration) -> DbResult<()> {
-    conn.prepare_cached("INSERT INTO RuleTiming (rule_id, elapsed_us) VALUES (?1, ?2)")?
-        .execute((rule_id, elapsed.as_micros() as i64))?;
+    conn.insert_rule_timing(rule_id, elapsed.as_micros() as i64)?;
     Ok(())
 }
 

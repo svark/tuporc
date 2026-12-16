@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use eyre::{eyre, Context, Result};
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{
+    HumanDuration, MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle,
+};
 
 use crate::parse::{gather_modified_tupfiles, parse_tupfiles_in_db, parse_tupfiles_in_db_for_dump};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,6 +51,7 @@ mod scan;
 
 static APPNAME: &str = "tuporc";
 const SPINNER_TICKS: &[&str] = &["-", "\\", "|", "/", " "];
+const PROGRESS_REFRESH_HZ: u8 = 10;
 #[derive(Clone, Debug)]
 pub(crate) struct TermProgress {
     mb: MultiProgress,
@@ -62,7 +65,7 @@ impl TermProgress {
             && io::stderr().is_terminal()
             && !matches!(std::env::var("TERM").as_deref(), Ok("dumb"))
         {
-            ProgressDrawTarget::stderr()
+            ProgressDrawTarget::stderr_with_hz(PROGRESS_REFRESH_HZ)
         } else {
             ProgressDrawTarget::hidden()
         };
@@ -79,34 +82,47 @@ impl TermProgress {
         self.set_counted_main(
             len,
             msg,
-            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}",
+            ProgressStyle::with_template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}",
+            )
+            .unwrap(),
         );
     }
 
-    pub fn set_rule_execution_len(&self, len: u64) {
+    pub fn set_rule_execution_len(
+        &self,
+        len: u64,
+        eta: impl Fn(&ProgressState) -> Duration + Clone + Send + Sync + 'static,
+    ) {
         self.set_counted_main(
             len,
             "Executing rules",
-            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} ETA {eta} {msg}",
+            ProgressStyle::with_template(
+                "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} ETA {eta} {msg}",
+            )
+            .unwrap()
+            .with_key(
+                "eta",
+                move |state: &ProgressState, out: &mut dyn std::fmt::Write| {
+                    write!(out, "{:#}", HumanDuration(eta(state))).unwrap();
+                },
+            ),
         );
     }
 
-    fn set_counted_main(&self, len: u64, msg: &'static str, template: &str) {
+    fn set_counted_main(&self, len: u64, msg: &'static str, style: ProgressStyle) {
         self.pb_main.reset();
         self.pb_main.set_length(len);
-        self.pb_main.set_style(
-            ProgressStyle::with_template(template)
-                .unwrap()
-                .progress_chars("#>-")
-                .tick_strings(SPINNER_TICKS),
-        );
+        self.pb_main
+            .set_style(style.progress_chars("#>-").tick_strings(SPINNER_TICKS));
         self.pb_main.set_message(msg);
         self.start_ticker();
     }
 
     fn start_ticker(&self) {
         if !self.mb.is_hidden() {
-            self.pb_main.enable_steady_tick(Duration::from_millis(120));
+            self.pb_main
+                .enable_steady_tick(Duration::from_secs(1) / u32::from(PROGRESS_REFRESH_HZ));
         }
     }
 
@@ -553,17 +569,18 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                     let connection_pool = start_tup_connection(args.db_pool_size)
                         .wrap_err("Update action: could not establish connection to .tup/db")?;
                     // Track run status and handle interrupted runs.
-                    {
+                    let previous_mean_rule_time = {
                         let mut conn = connection_pool.get()?;
                         let tx = conn.transaction()?;
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs() as i64;
-                        tupdb::db::reset_build_timings(&tx, num_jobs)?;
+                        let previous_mean = tupdb::db::reset_build_timings(&tx, num_jobs)?;
                         tx.set_run_status("update", "in_progress", now)?;
                         tx.commit()?;
-                    }
+                        previous_mean
+                    };
                     let result = (|| -> Result<()> {
                         BuildTimings::measure(&mut build_timings.scan, || {
                             scan_for_modified_tupfiles(
@@ -587,6 +604,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                             keep_going,
                             verbose: args.verbose,
                             num_jobs,
+                            previous_mean_rule_time,
                             term_progress: TermProgress::new("Executing "),
                             timeout: Duration::from_secs(timeout),
                         };
