@@ -467,7 +467,6 @@ fn install_accepts_build_side_outputs_but_checks_install_side_outputs() -> Resul
     ];
     reconcile(&db, 2, 2, &tasks)?;
     let plan = Plan::load(&db)?;
-    db.execute("INSERT INTO ObservedOutput VALUES (3, './debug.pdb')", [])?;
     let copy = || run_declared(root, &db, command(&plan, "copy"));
     let shell = || {
         replay(
@@ -479,6 +478,10 @@ fn install_accepts_build_side_outputs_but_checks_install_side_outputs() -> Resul
         )
     };
     assert_eq!(copy()?, Outcome::Published);
+    assert_eq!(fs::read_to_string(root.join("staged.pdb"))?, "symbols");
+    // Older workspaces may still have a build-side attribution for this PDB.
+    db.execute("INSERT INTO ObservedOutput VALUES (3, './debug.pdb')", [])?;
+    assert_eq!(copy()?, Outcome::Clean);
     assert_eq!(shell()?, Outcome::Published);
     db.execute("UPDATE Node SET flags='i' WHERE id=3", [])?;
     let copy = copy().unwrap_err();

@@ -11,17 +11,21 @@ builds the current directory. Run `tuporc install` to build and verify the
 selected targets first, then run pending install steps. Both commands accept
 the same directory targets and build options.
 
-If a script used `tuporc upd`, switch it to `tuporc install` to keep the
-previous behavior or `tuporc build` to skip installation.
+During a build, Tuporc shows one progress indicator and prints each completed
+rule and its output above it. Failed rules include the working directory,
+command, and failure reason. Redirected output includes the same details.
 
-During a build, Tuporc shows one progress indicator and prints each completed rule and its
-output above it. Failed rules are labeled with their working directory, command, and failure
-reason; the same rule output is available when output is redirected.
+### Dependencies within a phase
 
-When one rule reads another rule's output in the same phase, the Tupfile must establish their
-execution order. A primary input, an order-only input after `|`, or a group
-dependency can establish that order, including through intermediate rules.
-For example, the compiler can read `generated.h` through this group dependency.
+When one rule reads another rule's output in the same phase, the Tupfile must
+establish their execution order. A primary input, an order-only input after
+`|`, or a group dependency can establish that order, including through
+intermediate rules.
+
+A **group** is a named collection of outputs from one or more rules. Here,
+the first rule adds `generated.h` to `<headers>`. The second lists `<headers>`
+after `|` so compilation waits for all headers in the group without adding
+them to `%f`.
 
 ```make
 : schema.txt |> generate %f > %o |> generated.h <headers>
@@ -29,7 +33,54 @@ For example, the compiler can read `generated.h` through this group dependency.
 ```
 
 Tuporc reports a missing dependency if only a previous trace connects the
-rules. This check includes writes to excluded paths and Windows `.pdb` files.
+rules. This check includes writes to excluded paths.
+If the producer has a group that the reader can depend on without creating a
+cycle, the error suggests its path relative to the reader's Tupfile. In the
+example above, omitting `| <headers>` would prompt you to add `<headers>` after `|`.
+
+If a rule writes an undeclared file that other rules may have read out of
+order, Tuporc keeps the writer, those readers, and their downstream dependents
+pending for the next build that selects them. Fix the dependency in the
+Tupfile before rebuilding.
+
+### Why installation waits for the build
+
+`tuporc install` waits for all selected build rules to finish and pass file
+I/O verification before starting any `install :` rule or `defineinstall` task.
+If the build fails, Tuporc skips installation even with `-k`.
+
+This lets an install script read existing workspace files and outputs from
+the completed build, including excluded files and Windows `.pdb` files,
+without listing each one just to establish execution order. The cost is less
+parallelism. Even if `app.exe` is ready to copy, the copy waits for unrelated
+build rules in the same selection to finish.
+
+Install steps can use build outputs, but build rules cannot depend on install
+outputs. For example, if compiling `main.c` requires a copy of `config.h` in
+`include/`, an install step would copy it too late. Use a regular build rule
+to copy the header and list `include/config.h` as an input to the compile rule.
+
+### MSVC debug builds with `/Zi`
+
+With [`/Zi`][msvc-debug], MSVC stores debug information in a compiler PDB.
+Several compiler processes can share that file. With [`/FS`][msvc-fs],
+the long-running `MSPDBSRV.EXE` process writes it on their behalf. A trace
+can then attribute a write to the rule that started the server even when
+another rule requested the write.
+
+To avoid false dependency errors, Tuporc ignores traced `.pdb` reads and
+writes during Windows build verification. **This also hides real missing
+dependencies on PDBs**, including those produced by the linker. If a build
+rule needs a PDB, declare the dependency in the Tupfile. Tuporc still honors
+explicit dependencies. Install steps can copy PDBs like any other file, and
+dependencies between install steps are still checked.
+
+An alternative is `/Z7`. It embeds debug information in each `.obj`, avoiding
+the shared compiler PDB at the cost of larger object files and static
+libraries. The linker can still produce a final PDB with `/DEBUG`.
+
+[msvc-debug]: https://learn.microsoft.com/en-us/cpp/build/reference/z7-zi-zi-debug-information-format?view=msvc-170
+[msvc-fs]: https://learn.microsoft.com/en-us/cpp/build/reference/fs-force-synchronous-pdb-writes?view=msvc-170
 
 ## Previewing a task recipe
 
@@ -54,8 +105,7 @@ Normal parse-time expressions such as `$(shell ...)` are still evaluated.
 
 ## Installing after a successful build
 
-Prefix a rule with `install` to defer it until `tuporc install` has finished all
-selected regular rules and verified their file I/O.
+Prefix a rule with `install` to run it in the [install phase](#why-installation-waits-for-the-build).
 
 ```make
 EXEC := app.exe
@@ -66,9 +116,7 @@ install : $(EXEC) |> $(CP) -f %f %o |> $(INSTALL_DIR)/%b
 ```
 
 This copies `app.exe` to `bin/app.exe`. Install rules follow the usual target
-selection and incremental rebuild checks. A failed build skips installation,
-even with `-k`. If a regular rule needs an install rule's output, make the
-producer a regular rule too.
+selection and incremental rebuild checks.
 
 ### Tracked install tasks
 
@@ -89,11 +137,9 @@ after the optional colon, for example `defineinstall alias : install_python`.
 Prefix a line with `@` to suppress echo or `-` to continue after a nonzero
 exit and retry the line on the next installation.
 
-Installation starts after the build finishes, so install steps can read plain
-workspace files and any build output implicitly, including excluded files
-and `.pdb` files. Within installation, declare the producing task as a
-predecessor, directly or transitively. Within one task, put the producing
-command before the command that reads its output.
+If one install task reads a file produced by another, declare the producing
+task as a predecessor, directly or transitively. Within one task, put the
+producing command before the command that reads its output.
 
 Tuporc checks previously observed files and directory contents before
 rerunning a line. Use an empty staging directory for initial discovery.
