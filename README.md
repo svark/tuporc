@@ -15,6 +15,23 @@ During a build, Tuporc shows one progress indicator and prints each completed
 rule and its output above it. Failed rules include the working directory,
 command, and failure reason. Redirected output includes the same details.
 
+### Environment values in Tupfiles
+
+Use `import NAME` to make an environment value available to `$(NAME)`.
+`import NAME=default` supplies a fallback if the variable is absent.
+`export NAME` alone leaves `$(NAME)` unset. Build commands still inherit
+the environment supplied by the launcher.
+
+Tup's `$(shell-io ...)`, `$(shell-noio ...)`, and `run` start with a small
+process environment for locating and starting tools. They also receive
+values from explicit imports in scope. Lua's own process and environment
+APIs use the environment supplied to Tuporc by its launcher.
+
+Changes to recorded parse-time environment values cause the affected
+Tupfiles to be parsed again. Tuporc schedules work using the resulting graph.
+To make a runtime-only variable affect incremental builds, import it and use
+its value in the rule, or represent the value in a declared input file.
+
 ### Dependencies within a phase
 
 When one rule reads another rule's output in the same phase, the Tupfile must

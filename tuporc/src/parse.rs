@@ -6,7 +6,7 @@ use crossbeam::channel::{Receiver, Sender};
 use eyre::{bail, eyre, Context, OptionExt, Report, Result};
 use log::debug;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::fs;
 use std::ops::Deref;
@@ -30,7 +30,7 @@ use tupparser::buffers::{GlobPath, InputResolvedType, MatchingPath, NormalPath, 
 use tupparser::buffers::{OutputHolder, PathBuffers};
 use tupparser::decode::{DirSearcher, OutputHandler, PathDiscovery, PathSearcher};
 use tupparser::errors::Error;
-use tupparser::transform::{compute_dir_hash, compute_hash, StatementsToResolve};
+use tupparser::transform::{compute_dir_hash, compute_hash, parse_env_signature, StatementsToResolve};
 use tupparser::{
     EnvDescriptor, GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RuleDescriptor,
     RuleRefDescriptor, TaskDescriptor, TupPathDescriptor,
@@ -1277,7 +1277,8 @@ pub fn gather_modified_tupfiles(
     term_progress
         .pb_main
         .set_message("Looking up modified Tupfiles");
-    conn.for_each_modified_tupfile(|n: Node| {
+    let mut candidates = Vec::new();
+    conn.for_each_tupfile_parse_state(|n, modified, env| {
         // name stores a full path here
         debug!("tupfile to parse:{}", n.get_name());
         if target_dirs_and_names.is_empty()
@@ -1285,11 +1286,31 @@ pub fn gather_modified_tupfiles(
                 .iter()
                 .any(|target| Path::new(n.get_name()).starts_with(target))
         {
-            debug!("tupfile at target{}", n.get_name());
-            tupfiles.push(n);
+            candidates.push((n, modified, env));
         }
         Ok(())
     })?;
+    let mut current_env = HashMap::new();
+    for (node, modified, stored_env) in candidates {
+        let parse_needed = match stored_env {
+            Some(snapshot) if !modified => {
+                let inputs: BTreeMap<String, Option<u64>> = serde_json::from_str(&snapshot)
+                    .wrap_err_with(|| format!("Read parse environment for {}", node.get_name()))?;
+                inputs.into_iter().any(|(name, recorded)| {
+                    let current = current_env.entry(name.clone()).or_insert_with(|| {
+                        parse_env_signature(std::env::var(&name).ok().as_deref())
+                    });
+                    *current != recorded
+                })
+            }
+            // Old databases have no snapshot until the Tupfile is reparsed once.
+            _ => true,
+        };
+        if parse_needed {
+            debug!("tupfile at target{}", node.get_name());
+            tupfiles.push(node);
+        }
+    }
     term_progress.finish_main("Gathered modified Tupfiles");
     Ok(tupfiles)
 }
@@ -1485,6 +1506,7 @@ struct TupBuildGraphSnapshot {
     envs_to_insert: HashSet<EnvDescriptor>,
     nodes_to_insert: Vec<NodeToInsert>,
     link_collector: LinkCollector,
+    parse_env: String,
 }
 impl TupBuildGraphSnapshot {
     fn new(
@@ -1493,6 +1515,7 @@ impl TupBuildGraphSnapshot {
         envs_to_insert: HashSet<EnvDescriptor>,
         nodes_to_insert: Vec<NodeToInsert>,
         link_collector: LinkCollector,
+        parse_env: String,
     ) -> Self {
         TupBuildGraphSnapshot {
             install_tasks,
@@ -1500,6 +1523,7 @@ impl TupBuildGraphSnapshot {
             envs_to_insert,
             nodes_to_insert,
             link_collector,
+            parse_env,
         }
     }
     fn get_tup_id(&self) -> &TupPathDescriptor {
@@ -1570,6 +1594,7 @@ fn graph_snapshot(
         envs_to_insert,
         nodes,
         link_collector,
+        serde_json::to_string(&parsed.env_inputs)?,
     ))
 }
 
@@ -1760,6 +1785,7 @@ where
                     .get_tup_db_id(&tup_id)
                     .ok_or_else(|| eyre!("Could not fetch db id for tupfile {}", &tup_id))?;
                 tx.unmark_modified(dbid)?;
+                tx.save_tupfile_parse_env(dbid, &tup_link_info.parse_env)?;
                 crate::install::reconcile(tx, dbid, generation, &tup_link_info.install_tasks)?;
                 insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
                     .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;

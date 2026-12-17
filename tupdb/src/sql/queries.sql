@@ -165,6 +165,14 @@ from TupPathBuf tpb
          join ModifyList on tpb.id = ModifyList.id;
 -- <eos>
 
+-- name: for_each_tupfile_parse_state_inner&
+-- Fetch Tupfiles with their graph state and last successful parse environment.
+SELECT tpb.id, tpb.dir, tpb.name, ModifyList.id IS NOT NULL, env.inputs
+from TupPathBuf tpb
+         left join ModifyList on tpb.id = ModifyList.id
+         left join TupfileParseEnv env on tpb.id = env.tupfile;
+-- <eos>
+
 -- name: for_each_tupnode_inner&
 -- Fetch all the tup files
 SELECT id, dir, name

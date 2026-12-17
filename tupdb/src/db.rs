@@ -511,6 +511,7 @@ pub fn init_db() -> DbResult<()> {
             ))
         })?;
     conn.execute_batch(include_str!("sql/install.sql"))?;
+    conn.execute_batch(include_str!("sql/parse_env.sql"))?;
     io_conn.execute_batch(include_str!("sql/dynio.sql"))
         .map_err(|e| {
             AnyError::from(format!(
@@ -771,6 +772,9 @@ pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     let conn = pool.get()?;
     if !is_initialized(&conn, "InstallTask") {
         conn.execute_batch(include_str!("sql/install.sql"))?;
+    }
+    if !is_initialized(&conn, "TupfileParseEnv") {
+        conn.execute_batch(include_str!("sql/parse_env.sql"))?;
     }
     Ok(pool)
 }

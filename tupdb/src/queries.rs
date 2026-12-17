@@ -84,6 +84,10 @@ pub trait LibSqlQueries {
     where
         F: FnMut(Node) -> SqlResult<()>;
 
+    fn for_each_tupfile_parse_state<F>(&self, f: F) -> DbResult<()>
+    where
+        F: FnMut(Node, bool, Option<String>) -> SqlResult<()>;
+
     fn for_each_subdirectory<F>(&self, dir_id: i64, f: F) -> DbResult<()>
     where
         F: FnMut(i64, String) -> SqlResult<()>;
@@ -377,9 +381,17 @@ impl LibSqlQueries for rusqlite::Connection {
     where
         F: FnMut(Node) -> SqlResult<()>,
     {
-        self.for_each_modified_tupfile_inner(|row| {
+        self.for_each_modified_tupfile_inner(|row| f(make_tup_node(row)?))?;
+        Ok(())
+    }
+
+    fn for_each_tupfile_parse_state<F>(&self, mut f: F) -> DbResult<()>
+    where
+        F: FnMut(Node, bool, Option<String>) -> SqlResult<()>,
+    {
+        self.for_each_tupfile_parse_state_inner(|row| {
             let node = make_tup_node(row)?;
-            f(node)
+            f(node, row.get(3)?, row.get(4)?)
         })?;
         Ok(())
     }
