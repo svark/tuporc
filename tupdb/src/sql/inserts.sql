@@ -320,6 +320,14 @@ VALUES (:path_id, :pid, :gen, :typ, :childcnt);
 -- <eos>
 
 
+-- name: save_parse_env!
+-- # Parameters
+-- param: tupfile : i64
+-- param: inputs : &str
+INSERT INTO TupfileParseEnv (tupfile, inputs) VALUES (:tupfile, :inputs)
+ON CONFLICT(tupfile) DO UPDATE SET inputs=excluded.inputs;
+-- <eos>
+
 -- name: mark_dependent_tupfiles_inner!
 -- Enrich the modify list with tupfiles that use modified globs
 INSERT OR IGNORE INTO ChangeList (id, type, change)

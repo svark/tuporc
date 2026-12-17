@@ -22,6 +22,7 @@ use std::io::{self, IsTerminal};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -54,6 +55,7 @@ mod scan;
 static APPNAME: &str = "tuporc";
 const SPINNER_TICKS: &[&str] = &["-", "\\", "|", "/", " "];
 const PROGRESS_REFRESH_HZ: u8 = 10;
+static HIDE_PROGRESS: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Debug)]
 pub(crate) struct TermProgress {
     mb: MultiProgress,
@@ -63,11 +65,15 @@ pub(crate) struct TermProgress {
 impl TermProgress {
     pub fn new(msg: &'static str) -> Self {
         let pb_main = ProgressBar::hidden();
-        let draw_target = if io::stdout().is_terminal()
+        let draw_target = if !HIDE_PROGRESS.load(Ordering::Relaxed)
+            && io::stdout().is_terminal()
             && io::stderr().is_terminal()
-            && !matches!(std::env::var("TERM").as_deref(), Ok("dumb"))
         {
-            ProgressDrawTarget::stderr_with_hz(PROGRESS_REFRESH_HZ)
+            // The standard stderr target also consults TERM.
+            ProgressDrawTarget::term_like_with_hz(
+                Box::new(console::Term::buffered_stderr()),
+                PROGRESS_REFRESH_HZ,
+            )
         } else {
             ProgressDrawTarget::hidden()
         };
@@ -236,6 +242,9 @@ struct Args {
     /// Verbose output of the build steps
     #[clap(long)]
     verbose: bool,
+    /// Terminal type for progress rendering. Use dumb to hide progress bars.
+    #[clap(long, global = true, value_name = "TERM")]
+    term: Option<String>,
 
     #[clap(long, default_value_t = num_cpus::get() as u32)]
     /// Number of database connections in the pool
@@ -417,6 +426,7 @@ fn main() -> ExitCode {
 
 fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
     let args = Args::parse();
+    HIDE_PROGRESS.store(args.term.as_deref() == Some("dumb"), Ordering::Relaxed);
     #[cfg(windows)]
     if let Some(bootstrap) = args.trace_helper {
         return elevation::trace_daemon(&bootstrap);

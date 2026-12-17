@@ -533,7 +533,11 @@ pub fn init_db() -> DbResult<()> {
             ))
         })?;
     conn.execute_batch(include_str!("sql/install.sql"))?;
+<<<<<<< HEAD
     conn.execute_batch(RULE_PARALLELISM_SCHEMA)?;
+=======
+    conn.execute_batch(include_str!("sql/parse_env.sql"))?;
+>>>>>>> 6d69ef9acbc2a3863a9fa44b00c85c8b63626511
     io_conn.execute_batch(include_str!("sql/dynio.sql"))
         .map_err(|e| {
             AnyError::from(format!(
@@ -795,8 +799,13 @@ pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     if !is_initialized(&conn, "InstallTask") {
         conn.execute_batch(include_str!("sql/install.sql"))?;
     }
+<<<<<<< HEAD
     if !is_initialized(&conn, "RuleParallelism") {
         conn.execute_batch(RULE_PARALLELISM_SCHEMA)?;
+=======
+    if !is_initialized(&conn, "TupfileParseEnv") {
+        conn.execute_batch(include_str!("sql/parse_env.sql"))?;
+>>>>>>> 6d69ef9acbc2a3863a9fa44b00c85c8b63626511
     }
     Ok(pool)
 }

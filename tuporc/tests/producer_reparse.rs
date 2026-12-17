@@ -315,6 +315,94 @@ fn parse_output_only_names_tupfiles_with_errors() {
 }
 
 #[test]
+fn import_changes_reconcile_the_expanded_graph() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("input"), "input").unwrap();
+    fs::write(root.path().join("selected.out"), "default\n").unwrap();
+    fs::write(root.path().join("unchanged.out"), "constant\n").unwrap();
+    fs::write(root.path().join("tup.config"), "import TUP_TEST_GRAPH_ENV=default\n").unwrap();
+    fs::write(
+        root.path().join("Tupfile"),
+        concat!(
+            ": input |> echo $(TUP_TEST_GRAPH_ENV) > %o |> selected.out\n",
+            ": input |> echo constant > %o |> unchanged.out\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(root.path(), &["init"]));
+    let parse = |value: Option<&str>, unrelated: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tuporc"));
+        command.arg("parse").current_dir(root.path()).env("TUP_TEST_UNRELATED_ENV", unrelated);
+        if let Some(value) = value {
+            command.env("TUP_TEST_GRAPH_ENV", value);
+        } else {
+            command.env_remove("TUP_TEST_GRAPH_ENV");
+        }
+        assert_success(command.output().unwrap());
+    };
+    parse(None, "first");
+    let db = root.path().join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    assert!(conn.fetch_node_by_dir_and_name(-2, "").is_err());
+    for rule in conn.fetch_rules_to_run().unwrap() {
+        conn.unmark_modified(rule.get_id()).unwrap();
+    }
+    parse(None, "second");
+    assert!(conn.fetch_rules_to_run().unwrap().is_empty());
+
+    parse(Some("new_value"), "second");
+    let rules = conn.fetch_rules_to_run().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].get_name(), "echo new_value > selected.out");
+    conn.unmark_modified(rules[0].get_id()).unwrap();
+
+    parse(None, "second");
+    let rules = conn.fetch_rules_to_run().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].get_name(), "echo default > selected.out");
+}
+
+#[test]
+fn parse_shell_and_substitution_only_see_explicit_imports() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("Tupfile.ini"), "").unwrap();
+    fs::write(
+        root.path().join("emit.sh"),
+        "printf '%s := [%s]\\n' \"$1\" \"$TUP_TEST_PARSE_ENV\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("Tupfile"),
+        concat!(
+            "export TUP_TEST_PARSE_ENV\n",
+            "BEFORE := [$(TUP_TEST_PARSE_ENV)]\n",
+            "SHELL_BEFORE := [$(shell-noio printenv TUP_TEST_PARSE_ENV || true)]\n",
+            "run sh ./emit.sh RUN_BEFORE\n",
+            "import TUP_TEST_PARSE_ENV\n",
+            "SHELL_AFTER := [$(shell-noio printenv TUP_TEST_PARSE_ENV || true)]\n",
+            "run sh ./emit.sh RUN_AFTER\n",
+            "definetask inspect :\n",
+            "  echo $(BEFORE) $(SHELL_BEFORE) $(RUN_BEFORE) [$(TUP_TEST_PARSE_ENV)] $(SHELL_AFTER) $(RUN_AFTER) [$(PATH)]\n",
+            "endtask\n",
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tuporc"))
+        .args(["print-task", "inspect"])
+        .current_dir(root.path())
+        .env("SHELL", "sh")
+        .env("TUP_TEST_PARSE_ENV", "explicit")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n").trim(),
+        "echo [] [] [] [explicit] [explicit\n] [explicit] []",
+    );
+    assert_success(output);
+}
+
+#[test]
 fn imported_environment_values_are_available_during_parse() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(
@@ -335,14 +423,16 @@ fn imported_environment_values_are_available_during_parse() {
     )
     .unwrap();
     assert_success(tuporc(&root.0, &["init"]));
-    let output = Command::new(env!("CARGO_BIN_EXE_tuporc"))
-        .arg("parse")
-        .current_dir(&root.0)
-        .env("TUP_TEST_IMPORT_VALUE", "from_env")
-        .env_remove("TUP_TEST_ABSENT")
-        .output()
-        .unwrap();
-    assert_success(output);
+    let parse = || {
+        assert_success(Command::new(env!("CARGO_BIN_EXE_tuporc"))
+            .arg("parse")
+            .current_dir(&root.0)
+            .env("TUP_TEST_IMPORT_VALUE", "from_env")
+            .env_remove("TUP_TEST_ABSENT")
+            .output()
+            .unwrap());
+    };
+    parse();
 
     let db = root.0.join(".tup/db");
     let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
@@ -363,7 +453,7 @@ fn imported_environment_values_are_available_during_parse() {
     assert_eq!(outputs, ["./bin/layout/out.txt"]);
     fs::remove_dir(root.0.join("bin/layout")).unwrap();
     fs::remove_dir(root.0.join("bin")).unwrap();
-    assert_success(tuporc(&root.0, &["parse"]));
+    parse();
     let mut outputs = Vec::new();
     conn.for_each_rule_output(producer, |output| {
         outputs.push(output.get_name().to_owned());
