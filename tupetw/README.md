@@ -98,6 +98,26 @@ privileges. The Linux kernel integration test is ignored by default; run
 `cargo test -p tupetw --test linux_tracing -- --ignored` with tracing privileges
 to exercise concurrent sessions, nested processes, reads, creation, and truncation.
 
+## Linux tracing daemon
+
+For an unprivileged build user, run Tuporc's Linux tracing daemon as an
+administrator. The daemon loads a separate trace for each authenticated client
+and forwards file events over a local Unix socket. Tuporc still starts and
+runs each build command in the invoking user's process.
+
+```sh
+# As root, set the UID and primary GID of the build user.
+tuporc trace-daemon serve --uid 1000 --gid 1000
+
+# In the build user's shell.
+tuporc trace-daemon status
+tuporc trace-daemon stop
+```
+
+The runtime socket is under `/run/tuporc-trace`. The daemon checks the
+socket's peer credentials and requires kernel support for `SO_PEERPIDFD`.
+Stopping the daemon allows active traces to complete.
+
 ## Linux event semantics and limits
 
 Process fork/exec/exit hooks maintain ownership and task counts in BPF maps.
@@ -108,10 +128,15 @@ fail. Successful opens with creation/truncation flags also report a write,
 including empty outputs. This is conservative dependency tracking, not an audit
 of successfully transferred bytes.
 
-The backend currently excludes directory and failed pathname lookups, metadata
-changes such as unlink/rename, and writes made only through shared memory
-mappings. I/O executed by unrelated kernel workers can also be missed. It is
-not a complete filesystem activity auditor.
+For files created with `O_CREAT | O_EXCL`, the Linux backend pairs
+successful unlinks of the same directory entry with its creation by the
+same rule. A rename or hard-link attempt disqualifies that pair. Tuporc
+still verifies writes to files left behind and checks whether another
+rule read a temporary file.
+
+The backend does not trace general metadata changes, directory and failed
+pathname lookups, or writes made only through shared memory mappings.
+I/O executed by unrelated kernel workers can also be missed.
 
 Ring buffer overflow, failed process map insertions, and unresolvable/overlong
 regular file paths increment a loss counter. `try_stop`/`finish` return

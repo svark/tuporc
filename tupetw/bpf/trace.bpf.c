@@ -27,7 +27,9 @@ typedef unsigned long long u64;
     int name(u64 *ctx) { return ____##name((t1)ctx[0], (t2)ctx[1], (t3)ctx[2]); } \
     INLINE int ____##name(t1 a1, t2 a2, t3 a3)
 
-struct path { void *mnt; void *dentry; } CORE;
+struct dentry;
+struct path { void *mnt; struct dentry *dentry; } CORE;
+struct renamedata { struct dentry *old_dentry; struct dentry *new_dentry; } CORE;
 struct inode { unsigned short i_mode; } CORE;
 struct file { struct path f_path; struct inode *f_inode; unsigned int f_flags; } CORE;
 struct ns_common { u32 inum; } CORE;
@@ -47,6 +49,7 @@ static long (*map_delete)(void *, const void *) = (void *)3;
 static u64 (*pid_tgid)(void) = (void *)14;
 static long (*ring_output)(void *, void *, u64, u64) = (void *)130;
 static long (*d_path)(struct path *, char *, u32) = (void *)147;
+static long (*get_func_ret)(void *, u64 *) = (void *)184;
 
 // Stable wire format, decoded explicitly in Rust (native target endianness).
 struct header { u64 process; u64 owner; u32 kind; u32 remaining; u32 path_len; u32 reserved; };
@@ -54,12 +57,17 @@ struct event { struct header header; char path[4096]; };
 struct task_state { u64 process; u64 owner; };
 struct configuration { u32 root; u32 namespace_inum; };
 
+enum { EXCLUSIVE_CREATE = 9, EXCLUSIVE_UNLINK = 10 };
+
 struct { UINT(type, 2); UINT(max_entries, 1); TYPE(key, u32); TYPE(value, struct configuration); } config SEC(".maps");
 struct { UINT(type, 1); UINT(max_entries, 65536); TYPE(key, u32); TYPE(value, struct task_state); } tasks SEC(".maps");
 struct { UINT(type, 1); UINT(max_entries, 65536); TYPE(key, u64); TYPE(value, u64); } counts SEC(".maps");
 struct { UINT(type, 27); UINT(max_entries, 8 * 1024 * 1024); } events SEC(".maps");
 struct { UINT(type, 6); UINT(max_entries, 1); TYPE(key, u32); TYPE(value, struct event); } scratch SEC(".maps");
 struct { UINT(type, 6); UINT(max_entries, 1); TYPE(key, u32); TYPE(value, u64); } lost SEC(".maps");
+// Store the path seen at exclusive creation for correlation with a VFS unlink.
+// Eviction leaves the ordinary write visible and cannot mark a file temporary.
+struct { UINT(type, 9); UINT(max_entries, 1024); TYPE(key, u64); TYPE(value, struct event); } exclusive_files SEC(".maps");
 
 INLINE void loss(void) {
     u32 zero = 0;
@@ -75,10 +83,10 @@ INLINE u32 namespace_pid(struct task_struct *task, u32 namespace_inum) {
     u32 level = pid->level;
     for (u32 i = 0; i < 32; i++) {
         if (i > level) break;
-        struct upid number = pid->numbers[i];
-        if (!number.ns) continue;
-        u32 inum = number.ns->ns.inum;
-        if (inum == namespace_inum) return number.nr;
+        // Keep the member loads separate for the BTF verifier.
+        const volatile struct upid *number = &pid->numbers[i];
+        struct pid_namespace *ns = number->ns;
+        if (ns && ns->ns.inum == namespace_inum) return number->nr;
     }
     return 0;
 }
@@ -173,6 +181,12 @@ INLINE int file_event(struct file *file, u32 kind) {
     long length = d_path(&file->f_path, event->path, sizeof(event->path));
     if (length <= 0 || length > sizeof(event->path)) { loss(); return 0; }
     event->header.path_len = length;
+    if (kind == EXCLUSIVE_CREATE) {
+        u64 key = (u64)file->f_path.dentry;
+        if (map_update(&exclusive_files, &key, event, 0)) {
+            event->header.kind = 2; // No correlation available; retain a normal write.
+        }
+    }
     if (ring_output(&events, event, sizeof(struct header) + length, 0)) loss();
     return 0;
 }
@@ -187,7 +201,11 @@ int file_open(u64 *ctx) {
     file_event(file, 0);
     unsigned int flags = file->f_flags;
     // Creation and truncation can change a file without a write syscall.
-    if (flags & (0100 | 01000)) file_event(file, 2); // O_CREAT | O_TRUNC
+    if ((flags & (0100 | 0200)) == (0100 | 0200)) { // O_CREAT | O_EXCL
+        file_event(file, EXCLUSIVE_CREATE);
+    } else if (flags & (0100 | 01000)) { // O_CREAT | O_TRUNC
+        file_event(file, 2);
+    }
     return 0;
 }
 
@@ -197,6 +215,48 @@ int file_permission(u64 *ctx) {
     int mask = (int)ctx[1];
     if (mask & 4) file_event((void *)ctx[0], 1); // MAY_READ
     if (mask & 2) file_event((void *)ctx[0], 2); // MAY_WRITE
+    return 0;
+}
+
+// Match the successful removal of the very same directory entry, by the
+// same rule. Clear the entry even if another process deleted it.
+SEC("fexit/vfs_unlink")
+int exclusive_unlink(u64 *ctx) {
+    u64 ret;
+    if (get_func_ret(ctx, &ret) || ret) return 0;
+    u64 key = ctx[2];
+    struct event *event = map_lookup(&exclusive_files, &key);
+    if (!event) return 0;
+
+    u32 tid = (u32)pid_tgid();
+    struct task_state *state = map_lookup(&tasks, &tid);
+    if (state && state->owner == event->header.owner) {
+        u32 length = event->header.path_len;
+        if (length > 0 && length <= sizeof(event->path)) {
+            event->header.kind = EXCLUSIVE_UNLINK;
+            event->header.process = state->process;
+            if (ring_output(&events, event, sizeof(struct header) + length, 0)) loss();
+        }
+    }
+    map_delete(&exclusive_files, &key);
+    return 0;
+}
+
+// A moved or hard-linked file might leave a different persistent output.
+// Do not claim it was temporary, even if its directory entry is later unlinked.
+SEC("fentry/vfs_rename")
+BPF_PROG1(exclusive_rename, struct renamedata *, rename) {
+    if (!rename) return 0;
+    u64 old = (u64)rename->old_dentry, new = (u64)rename->new_dentry;
+    map_delete(&exclusive_files, &old);
+    map_delete(&exclusive_files, &new);
+    return 0;
+}
+
+SEC("fentry/vfs_link")
+int exclusive_link(u64 *ctx) {
+    u64 key = ctx[0];
+    map_delete(&exclusive_files, &key);
     return 0;
 }
 

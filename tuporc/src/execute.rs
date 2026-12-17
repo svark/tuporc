@@ -966,10 +966,9 @@ fn execute_rule(
     rule_node: &Node,
     dirpath: &Path,
     spawned_child_id_sender: &crossbeam::channel::Sender<u32>,
-    children: &mut Vec<Arc<Mutex<RunningChild>>>,
     declared_outputs: Vec<String>,
     verbose: bool,
-) -> Result<()> {
+) -> Result<Arc<Mutex<RunningChild>>> {
     for path in &declared_outputs {
         if let Some(parent) = Path::new(path).parent() {
             if !parent.is_dir() {
@@ -1020,7 +1019,7 @@ fn execute_rule(
         ));
     }
 
-    children.push(Arc::new(Mutex::new(RunningChild {
+    Ok(Arc::new(Mutex::new(RunningChild {
         child: ch,
         rule_id: rule_node.get_id(),
         display: rule_label(rule_node).into_owned(),
@@ -1031,8 +1030,7 @@ fn execute_rule(
         timeout_start: Instant::now(),
         stdout: Some(stdout),
         stderr: Some(stderr),
-    })));
-    Ok(())
+    })))
 }
 
 #[derive(Default)]
@@ -1080,6 +1078,7 @@ fn exec_nodes_to_run(
     let term_progress = &exec_options.term_progress;
     let timeout =  &exec_options.timeout;
     let conn = connection_pool.get()?;
+    let rule_limits = tupdb::db::load_rule_parallelism(&conn)?;
     let (trace_sender, trace_receiver) = crossbeam::channel::unbounded();
     let (completed_child_id_sender, completed_child_id_receiver) = crossbeam::channel::unbounded();
     let (spawned_child_id_sender, spawned_child_id_receiver) = crossbeam::channel::unbounded();
@@ -1228,12 +1227,30 @@ fn exec_nodes_to_run(
                 progress.size = size;
                 progress.later_waves = later_waves;
             }
-            let (child_to_wait_tx, child_to_wait_rx) = crossbeam::channel::unbounded::<Arc<Mutex<RunningChild>>>();
-            let (slot_tx, slot_rx) = crossbeam::channel::bounded(num_threads);
-            for _ in 0..num_threads {
-                slot_tx.send(()).unwrap(); // initially we allow execution of num_threads rules,
-                // after that a thread will only send on slot_tx after it finishes executing a rule and is ready to execute another one
+            let (child_to_wait_tx, child_to_wait_rx) =
+                crossbeam::channel::unbounded::<(Arc<Mutex<RunningChild>>, Option<i64>)>();
+            let (finished_tx, finished_rx) = crossbeam::channel::unbounded();
+            let mut ready = VecDeque::new();
+            let mut deferred = HashMap::<i64, VecDeque<usize>>::new();
+            let mut reserved = HashMap::<i64, usize>::new();
+            // Reserve up to the cap in each group. A saturated group must not
+            // keep an independent rule from using an available global slot.
+            for j in min_idx..max_idx {
+                if let Some(limit) = rule_limits.get(&valid_rules[j].get_id()) {
+                    let count = reserved.entry(limit.group_id).or_default();
+                    if *count == limit.max_jobs.get() as usize {
+                        deferred.entry(limit.group_id).or_default().push_back(j);
+                        continue;
+                    }
+                    *count += 1;
+                }
+                ready.push_back(j);
             }
+            let mut release_slot = |group: Option<i64>, ready: &mut VecDeque<_>| {
+                if let Some(queue) = group.and_then(|id| deferred.get_mut(&id)) {
+                    ready.extend(queue.pop_front());
+                }
+            };
 
             let wg = crossbeam::sync::WaitGroup::new();
             for _ in 0..num_threads {
@@ -1242,10 +1259,10 @@ fn exec_nodes_to_run(
                 let completed_child_id_sender = completed_child_id_sender.clone();
                 let wg = wg.clone();
                 let term_progress = term_progress.clone();
-                let slot_tx = slot_tx.clone();
+                let finished_tx = finished_tx.clone();
                 let batch_progress = Arc::clone(&batch_progress);
                 s.spawn(move |_| {
-                    while let Ok(child) = child_to_wait_rx.recv() {
+                    while let Ok((child, group_id)) = child_to_wait_rx.recv() {
                         let completed = wait_for_children(
                             poisoned.clone(),
                             child,
@@ -1254,28 +1271,39 @@ fn exec_nodes_to_run(
                             &timeout,
                         );
                         let _ = completed_child_id_sender.send(completed);
-                        slot_tx.send(()).ok();
+                        let _ = finished_tx.send(group_id);
                     }
                     drop(wg);
                 });
             }
             drop(child_to_wait_rx);
+            drop(finished_tx);
 
-            for (j, _) in (min_idx..max_idx).zip(&slot_rx) {
+            let mut running = 0;
+            while !poisoned.should_stop() && (running > 0 || !ready.is_empty()) {
+                if running == num_threads || ready.is_empty() {
+                    release_slot(finished_rx.recv()?, &mut ready);
+                    running -= 1;
+                    continue;
+                }
+                let j = ready.pop_front().unwrap();
                 let rule_node = &valid_rules[j];
-                if poisoned.should_stop() {
-                    break;
-                } else {
-                    let mut children = Vec::new();
-                    let (directory, declared_outputs) = &mut rule_paths[j];
-                    if let Err(e) = execute_rule(
-                        rule_node,
-                        directory,
-                        &spawned_child_id_sender,
-                        &mut children,
-                        std::mem::take(declared_outputs),
-                        verbose,
-                    ) {
+                let group_id = rule_limits.get(&rule_node.get_id()).map(|limit| limit.group_id);
+                let (directory, declared_outputs) = &mut rule_paths[j];
+                match execute_rule(
+                    rule_node,
+                    directory,
+                    &spawned_child_id_sender,
+                    std::mem::take(declared_outputs),
+                    verbose,
+                ) {
+                    Ok(child) => {
+                        #[cfg(windows)]
+                        traced_children.push(Arc::clone(&child));
+                        child_to_wait_tx.send((child, group_id)).unwrap();
+                        running += 1;
+                    }
+                    Err(e) => {
                         let details = format_rule_failure(
                             directory,
                             &rule_command_output(rule_node, verbose),
@@ -1287,16 +1315,7 @@ fn exec_nodes_to_run(
                             &details,
                         );
                         term_progress.update_main();
-                        if poisoned.should_stop() {
-                            break;
-                        }
-                        slot_tx.send(())?;
-                        continue;
-                    }
-                    for child in children {
-                        #[cfg(windows)]
-                        traced_children.push(Arc::clone(&child));
-                        child_to_wait_tx.send(child).unwrap();
+                        release_slot(group_id, &mut ready);
                     }
                 }
             }
@@ -1570,6 +1589,8 @@ struct IoConn<'b> {
     conn: &'b TupConnection,
     path_ids: HashMap<String, i64>,
     readers: HashMap<i64, Vec<i64>>,
+    // An exclusive creation is a candidate until the same rule unlinks it.
+    exclusive_files: HashMap<(u32, u32, i64), bool>,
     raw_events: u64,
     file_rows: u64,
     sampled_peak: usize,
@@ -1763,6 +1784,7 @@ impl<'b> IoConn<'b> {
             conn,
             path_ids: HashMap::new(),
             readers: HashMap::new(),
+            exclusive_files: HashMap::new(),
             raw_events: 0,
             file_rows: 0,
             sampled_peak: 0,
@@ -1785,13 +1807,14 @@ impl<'b> IoConn<'b> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT path_id, pid, gen FROM DynIO
              WHERE typ IN (?1, ?2) AND path_id IN
-                 (SELECT path_id FROM DynIO WHERE typ IN (?3, ?4))",
+                 (SELECT path_id FROM DynIO WHERE typ IN (?3, ?4, ?5))",
         )?;
         let mut rows = stmt.query((
             EventType::Read as u8,
             EventType::MapFile as u8,
             EventType::Write as u8,
             EventType::CreateOrOverwrite as u8,
+            EventType::ExclusiveCreate as u8,
         ))?;
         while let Some(row) = rows.next()? {
             let process = (row.get(1)?, row.get(2)?);
@@ -1856,7 +1879,9 @@ impl<'b> IoConn<'b> {
             | EventType::Delete
             | EventType::MapFile
             | EventType::DirectoryEnumeration
-            | EventType::CreateOrOverwrite => {
+            | EventType::CreateOrOverwrite
+            | EventType::ExclusiveCreate
+            | EventType::ExclusiveUnlink => {
                 // only add paths relative to root
                 if let Some(rel_path) = pathdiff::diff_paths(Path::new(file_path.as_str()), root) {
                     if !rel_path.starts_with("..") {
@@ -1878,15 +1903,45 @@ impl<'b> IoConn<'b> {
 
                         let path = rel_path.to_string_lossy();
                         let generation = evt_header.get_parent_process_gen();
-                        let event_type = event_type as u8;
-                        if file_events.insert((parent_process_id, generation, event_type, path.to_string())) {
+                        let kind = event_type.clone() as u8;
+                        let first = file_events.insert((
+                            parent_process_id, generation, kind, path.to_string(),
+                        ));
+                        if first {
                             self.insert_trace_row(
-                                &path,
-                                parent_process_id.into(),
-                                generation.into(),
-                                event_type,
-                                child_cnt.into(),
+                                &path, parent_process_id.into(), generation.into(), kind, child_cnt.into(),
                             )?;
+                        }
+                        if let Some(path_id) = self.path_ids.get(path.as_ref()) {
+                            let key = (parent_process_id, generation, *path_id);
+                            match event_type {
+                                EventType::ExclusiveCreate => {
+                                    // A prior write or a lossy path cannot prove an exclusive lifetime.
+                                    let prior_write = [EventType::Write, EventType::CreateOrOverwrite]
+                                        .into_iter().any(|write| file_events.contains(&(
+                                            parent_process_id, generation, write as u8, path.to_string(),
+                                        )));
+                                    if first && !prior_write && evt_header.get_path().to_str().is_some() {
+                                        self.exclusive_files.insert(key, false);
+                                    } else {
+                                        self.exclusive_files.remove(&key);
+                                    }
+                                }
+                                EventType::ExclusiveUnlink => {
+                                    if evt_header.get_path().to_str().is_some() {
+                                        if let Some(unlinked) = self.exclusive_files.get_mut(&key) {
+                                            *unlinked = true;
+                                        }
+                                    }
+                                }
+                                EventType::Write | EventType::CreateOrOverwrite => {
+                                    // Inspect repeats too: the deduplicated trace rows lose this order.
+                                    if self.exclusive_files.get(&key) == Some(&true) {
+                                        self.exclusive_files.remove(&key);
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -2198,6 +2253,7 @@ fn check_node_io(
                     && !io_vec.iter().any(|trace| {
                         same_workspace_path(&trace.path, out.get_name())
                             && (trace.kind == EventType::Write as u8
+                                || trace.kind == EventType::ExclusiveCreate as u8
                                 || (trace.kind == EventType::CreateOrOverwrite as u8
                                     && Path::new(out.get_name()).is_file()))
                     })
@@ -2328,6 +2384,17 @@ fn check_node_io(
                     continue;
                 }
             }
+            // Only waive an undeclared output after a proven create/unlink pair.
+            // Keep checks for declared files, other readers and surviving paths.
+            if file.is_none()
+                && generation.is_some_and(|gen| {
+                    io_conn.exclusive_files.get(&(ch_id, gen, trace.path_id)) == Some(&true)
+                })
+                && Path::new(file_node).symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
             if excluded {
                 process_checker
                     .conn
@@ -2385,7 +2452,9 @@ fn is_input_access(event_type: u8) -> bool {
 }
 
 fn is_write(kind: u8) -> bool {
-    kind == EventType::Write as u8 || kind == EventType::CreateOrOverwrite as u8
+    kind == EventType::Write as u8
+        || kind == EventType::CreateOrOverwrite as u8
+        || kind == EventType::ExclusiveCreate as u8
 }
 
 fn output_matches_declared(outs: &[Node], file_node_name: &str) -> bool {
@@ -2606,12 +2675,11 @@ mod execution_progress_tests {
         progress.set_rule_execution_len(1, indicatif::ProgressState::eta);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
-        let mut children = Vec::new();
-        execute_rule(&rule, Path::new("."), &sender, &mut children, Vec::new(), verbose).unwrap();
+        let child = execute_rule(&rule, Path::new("."), &sender, Vec::new(), verbose).unwrap();
         let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
-            children.pop().unwrap(),
+            child,
             &progress,
             &batch_progress,
             &Duration::from_secs(30),
@@ -2773,12 +2841,11 @@ mod execution_progress_tests {
         progress.set_rule_execution_len(1, indicatif::ProgressState::eta);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
-        let mut children = Vec::new();
-        execute_rule(&rule, Path::new("."), &sender, &mut children, Vec::new(), false).unwrap();
+        let child = execute_rule(&rule, Path::new("."), &sender, Vec::new(), false).unwrap();
         let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
-            children.pop().unwrap(),
+            child,
             &progress,
             &batch_progress,
             &Duration::from_millis(50),
@@ -2860,6 +2927,48 @@ mod execution_progress_tests {
             assert_eq!(generations.get(&1234), Some(&0));
         }
         assert_eq!(io.conn.fetch_io_for_generation(1234, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn verification_requires_a_paired_exclusive_file_lifetime() -> Result<()> {
+        use EventType::{ExclusiveCreate, ExclusiveUnlink, Write};
+
+        let root = std::env::current_dir()?;
+        let scratch = tempfile::tempdir_in(&root)?;
+        let path = scratch.path().join("scratch").to_string_lossy().into_owned();
+        let pool = TupConnectionPool::new(":memory:", 2);
+        let mut trace = pool.get()?;
+        tupdb::db::create_dyn_io_temp_tables(&mut trace)?;
+        let mut db = pool.get()?;
+        db.execute_batch(include_str!("../../tupdb/src/sql/node_table.sql"))?;
+        db.execute_batch(
+            "CREATE TABLE DirPathBuf (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO DirPathBuf VALUES (1, '.');
+             INSERT INTO Node (id, dir, type, name, flags) VALUES (11, 1, 1, 'archive', '');",
+        )?;
+        let rule = db.fetch_node_by_id(11)?.unwrap();
+        let mut io = IoConn::new(&mut trace)?;
+        let mut seen = HashSet::new();
+        let cases: &[(&[EventType], bool)] = &[
+            (&[ExclusiveCreate, Write, ExclusiveUnlink], true),
+            (&[ExclusiveCreate, Write], false),
+            (&[Write, ExclusiveCreate, ExclusiveUnlink], false),
+            (&[ExclusiveCreate, Write, ExclusiveUnlink, Write], false),
+            (&[Write, ExclusiveUnlink], false),
+        ];
+        for (i, (events, expected)) in cases.iter().enumerate() {
+            let pid = 100 + i as u32;
+            let id = i64::from(pid) << 32;
+            for kind in *events {
+                io.insert_trace(&root, &EventHeader::new(id, id, kind.clone(), path.clone(), 0), &mut seen)?;
+            }
+            let result = verify_test_node_io(pid, Some(0), &rule, "archive", &io, &mut db);
+            assert_eq!(result.is_ok(), *expected, "{events:?}: {result:?}");
+        }
+        std::fs::write(&path, "remnant")?;
+        let error = verify_test_node_io(100, Some(0), &rule, "archive", &io, &mut db).unwrap_err();
+        assert!(error.to_string().contains("being written was not an output"), "{error:#}");
+        Ok(())
     }
 
     #[test]

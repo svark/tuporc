@@ -135,10 +135,10 @@ pub(super) fn classify(
                     *entry = kind as u8;
                 }
             }
-            EventType::Write | EventType::CreateOrOverwrite => {
+            EventType::Write | EventType::CreateOrOverwrite | EventType::ExclusiveCreate => {
                 seen.writes.insert(path);
             }
-            EventType::Delete => {
+            EventType::Delete | EventType::ExclusiveUnlink => {
                 seen.deletes.insert(path);
             }
             EventType::DirectoryEnumeration => {

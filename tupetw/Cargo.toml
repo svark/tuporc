@@ -16,6 +16,7 @@ windows = { version = "0.57", features = ["Win32_Storage_FileSystem", "Win32_Sys
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = "0.14.0"
+libc = "0.2"
 
 
 

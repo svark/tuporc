@@ -498,6 +498,57 @@ fn install_prefix_persists_on_expanded_rules_and_can_be_removed() {
 }
 
 #[test]
+fn max_parallel_groups_expanded_rules_and_refreshes_on_reparse() {
+    let root = tempfile::tempdir().unwrap();
+    let tupfile = root.path().join("Tupfile");
+    let lua = root.path().join("rules.lua");
+    for input in ["a.in", "b.in"] {
+        fs::write(root.path().join(input), "input").unwrap();
+    }
+    let rules = concat!(
+        "!copy = |> cp %f %o |>\n",
+        ".MAXPARALLEL 1 # serial expansion\n",
+        ": foreach *.in |> !copy |> %B.one\n",
+        ".MAXPARALLEL 2\n",
+        ": foreach *.in |> cp %f %o |> %B.two\n",
+        "include rules.lua\n",
+    );
+    fs::write(&tupfile, rules).unwrap();
+    fs::write(
+        &lua,
+        "for _, name in ipairs({'a', 'b'}) do\n\
+         tup:rule(name .. '.in', 'cp %f %o', {name .. '.lua-out', max_parallel = 1})\n\
+         end\n",
+    ).unwrap();
+    assert_success(tuporc(root.path(), &["init"]));
+
+    let conn = rusqlite::Connection::open(root.path().join(".tup/db")).unwrap();
+    // Exercise startup against a database written before scheduling limits existed.
+    conn.execute_batch("DROP TRIGGER RemoveRuleParallelism; DROP TABLE RuleParallelism;").unwrap();
+    assert_success(tuporc(root.path(), &["parse"]));
+    let groups = || {
+        let mut query = conn.prepare(
+            "SELECT max_jobs, count(*) FROM RuleParallelism
+             GROUP BY group_id, max_jobs ORDER BY max_jobs, group_id",
+        ).unwrap();
+        query.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    assert_eq!(groups(), [(1, 2), (1, 2), (2, 2)]);
+
+    fs::write(&tupfile, rules.replace(".MAXPARALLEL 2\n", "")).unwrap();
+    assert_success(tuporc(root.path(), &["parse"]));
+    assert_eq!(groups(), [(1, 2), (1, 2)]);
+
+    fs::write(&tupfile, rules.replace(".MAXPARALLEL 2", ".MAXPARALLEL 0")).unwrap();
+    let failed = tuporc(root.path(), &["parse"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains(".MAXPARALLEL expects a positive integer"));
+    assert_eq!(groups(), [(1, 2), (1, 2)]);
+}
+
+#[test]
 fn reparse_replaces_obsolete_producer_but_rejects_second_owner() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let root = Fixture(std::env::temp_dir().join(format!(
@@ -1036,12 +1087,15 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     fs::write(
         root.0.join("producer/Tupfile"),
         ": |> echo a > %o |> a.lib ../<a_lib>\n\
-         : |> echo b > %o |> b.lib ../<b_lib>\n",
+         : |> echo b > %o |> libb.lib ../<libb_lib>\n\
+         : |> echo dh > %o |> libdh.a ../<dh_lib>\n\
+         : |> echo mesh > %o |> libmesh.kernel.so.2.1 ../<mesh.kernel_lib>\n\
+         : |> echo flag > %o |> flag.lib ../<flag_lib>\n",
     )
     .unwrap();
     fs::write(
         root.0.join("consumer/Tupfile"),
-        "DLIBS += $(formatpath ../<%B_lib>, ../producer/a.lib ../producer/b.lib)\n\
+        "DLIBS += $(formatpath ../<%B_lib>, $(groupname -L../producer ../producer/a.lib ../producer/libb.lib \"../producer/libdh.a\" ../producer/libmesh.kernel.so.2.1 -lflag))\n\
          include link.lua\n\
          : linked.lib |> echo %f > %o |> downstream.exe\n",
     )
@@ -1088,7 +1142,7 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     })
     .unwrap();
     groups.sort();
-    assert_eq!(groups, ["a_lib", "b_lib"]);
+    assert_eq!(groups, ["a_lib", "dh_lib", "flag_lib", "libb_lib", "mesh.kernel_lib"]);
 }
 
 #[test]

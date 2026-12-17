@@ -42,6 +42,8 @@ use tupparser::buffers::NormalPath;
 use tupparser::locate_file;
 #[cfg(windows)]
 mod elevation;
+#[cfg(target_os = "linux")]
+mod trace_daemon;
 mod build_log;
 mod execute;
 mod install;
@@ -303,6 +305,12 @@ enum Action {
     TraceDaemon {
         #[command(subcommand)]
         action: elevation::DaemonAction,
+    },
+    #[cfg(target_os = "linux")]
+    #[clap(about = "Manage the Linux eBPF tracing daemon")]
+    TraceDaemon {
+        #[command(subcommand)]
+        action: trace_daemon::DaemonAction,
     },
     #[cfg(windows)]
     #[clap(about = "Stop ETW traces left by exited Tuporc builds")]
@@ -637,6 +645,8 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
             }
             #[cfg(windows)]
             Action::TraceDaemon { action } => return elevation::manage_daemon(action),
+            #[cfg(target_os = "linux")]
+            Action::TraceDaemon { action } => return trace_daemon::manage(action),
             #[cfg(windows)]
             Action::StopTraces { build_pid } => return elevation::stop_traces(build_pid),
             Action::Monitor { stop, action } => {

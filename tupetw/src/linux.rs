@@ -1,12 +1,14 @@
 use crate::{EventHeader, EventType, TraceError};
 use aya::maps::{Array, MapData, PerCpuArray, RingBuf};
-use aya::programs::{BtfTracePoint, FExit};
+use aya::programs::{BtfTracePoint, FEntry, FExit};
 use aya::{Btf, Ebpf};
 use crossbeam_channel::{Receiver, Sender};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+pub mod daemon;
 
 /// Linux eBPF implementation of process tree and file access tracing.
 ///
@@ -18,7 +20,12 @@ pub struct DynDepTracker {
     session: Option<Session>,
 }
 
-struct Session {
+enum Session {
+    Local(LocalSession),
+    Remote(daemon::RemoteSession),
+}
+
+struct LocalSession {
     // Dropping the object detaches all programs before the reader is drained.
     bpf: Ebpf,
     stop: Sender<()>,
@@ -50,6 +57,19 @@ impl DynDepTracker {
         if self.session.is_some() || self.tracer.is_none() {
             return Err(TraceError::AlreadyRunning);
         }
+        if self.root_process_id == std::process::id() {
+            if let Some(stream) = daemon::connect()? {
+                let tracer = self.tracer.as_ref().ok_or(TraceError::AlreadyRunning)?.clone();
+                let remote = daemon::RemoteSession::start(stream, tracer)?;
+                self.tracer.take();
+                self.session = Some(Session::Remote(remote));
+                return Ok(());
+            }
+        }
+        self.start_local()
+    }
+
+    fn start_local(&mut self) -> Result<(), TraceError> {
         let mut bpf = Ebpf::load(aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
             "/trace.bpf.o"
@@ -84,8 +104,18 @@ impl DynDepTracker {
         for (name, hook) in [
             ("file_open", "security_file_open"),
             ("file_permission", "security_file_permission"),
+            ("exclusive_unlink", "vfs_unlink"),
         ] {
             let program: &mut FExit = bpf
+                .program_mut(name)
+                .ok_or_else(|| TraceError::backend(format!("missing program {name}")))?
+                .try_into()
+                .map_err(TraceError::backend)?;
+            program.load(hook, &btf).map_err(TraceError::backend)?;
+            program.attach().map_err(TraceError::backend)?;
+        }
+        for (name, hook) in [("exclusive_rename", "vfs_rename"), ("exclusive_link", "vfs_link")] {
+            let program: &mut FEntry = bpf
                 .program_mut(name)
                 .ok_or_else(|| TraceError::backend(format!("missing program {name}")))?
                 .try_into()
@@ -109,20 +139,23 @@ impl DynDepTracker {
             .name("tupetw-bpf".into())
             .spawn(move || consume(ring, lost, tracer, stopped))
             .map_err(TraceError::backend)?;
-        self.session = Some(Session { bpf, stop, thread });
+        self.session = Some(Session::Local(LocalSession { bpf, stop, thread }));
         Ok(())
     }
 
     /// Detach probes, drain committed records, and report incomplete traces.
     pub fn try_stop(&mut self) -> Result<(), TraceError> {
-        if let Some(Session { bpf, stop, thread }) = self.session.take() {
-            drop(bpf);
-            let _ = stop.send(());
-            thread
-                .join()
-                .map_err(|_| TraceError::backend("BPF reader thread panicked"))??;
+        match self.session.take() {
+            Some(Session::Remote(session)) => session.stop(),
+            Some(Session::Local(LocalSession { bpf, stop, thread })) => {
+                drop(bpf);
+                let _ = stop.send(());
+                thread
+                    .join()
+                    .map_err(|_| TraceError::backend("BPF reader thread panicked"))?
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Stop tracing, logging any failure. Use `try_stop` to handle errors.
@@ -188,6 +221,8 @@ fn decode(bytes: &[u8]) -> Result<EventHeader, TraceError> {
         2 => EventType::Write,
         3 => EventType::ProcessCreation,
         4 => EventType::ProcessDeletion,
+        9 => EventType::ExclusiveCreate,
+        10 => EventType::ExclusiveUnlink,
         _ => return Err(TraceError::backend("unknown BPF event kind")),
     };
     if length > 4096 || bytes.len() != HEADER_SIZE + length {

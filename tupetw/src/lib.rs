@@ -14,6 +14,8 @@ pub use windows::DynDepTracker;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::DynDepTracker;
+#[cfg(target_os = "linux")]
+pub use linux::daemon;
 #[cfg(not(any(windows, target_os = "linux")))]
 mod unsupported;
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -73,6 +75,10 @@ pub enum EventType {
     CreateOrOverwrite = 7,
     /// A query for directory entries, distinct from opening a file or probing metadata.
     DirectoryEnumeration = 8,
+    /// Creation of a new file with O_CREAT and O_EXCL.
+    ExclusiveCreate = 9,
+    /// Successful unlink of the same exclusively created entry by its rule.
+    ExclusiveUnlink = 10,
 }
 
 #[derive(Clone, Debug)]

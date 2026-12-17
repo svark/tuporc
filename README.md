@@ -15,6 +15,22 @@ During a build, Tuporc shows one progress indicator and prints each completed
 rule and its output above it. Failed rules include the working directory,
 command, and failure reason. Redirected output includes the same details.
 
+### Limiting concurrency for a rule
+
+Put `.MAXPARALLEL n` immediately above a rule, with `n` a positive integer.
+
+```make
+.MAXPARALLEL 2
+: foreach *.cc |> c++ -c %f -o %o |> %B.o
+```
+
+Tuporc runs at most two jobs from that declaration at a time. Other ready
+rules can fill the remaining slots under the global `-j` limit. Each annotated
+declaration has its own limit. The limit counts jobs started by Tuporc.
+
+For Lua rules, set `max_parallel` in the output table. Repeated calls from
+the same line in one Tupfile's Lua evaluation share the limit.
+
 ### Dependencies within a phase
 
 When one rule reads another rule's output in the same phase, the Tupfile must

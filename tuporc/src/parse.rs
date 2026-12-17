@@ -1481,6 +1481,7 @@ enum ParseBatch {
 #[derive(Debug, Clone)]
 struct TupBuildGraphSnapshot {
     install_tasks: Vec<tupparser::transform::InstallTask>,
+    rule_limits: Vec<(RuleDescriptor, RuleRefDescriptor, std::num::NonZeroU32)>,
     tup_id: TupPathDescriptor,
     envs_to_insert: HashSet<EnvDescriptor>,
     nodes_to_insert: Vec<NodeToInsert>,
@@ -1489,6 +1490,7 @@ struct TupBuildGraphSnapshot {
 impl TupBuildGraphSnapshot {
     fn new(
         install_tasks: Vec<tupparser::transform::InstallTask>,
+        rule_limits: Vec<(RuleDescriptor, RuleRefDescriptor, std::num::NonZeroU32)>,
         tup_id: TupPathDescriptor,
         envs_to_insert: HashSet<EnvDescriptor>,
         nodes_to_insert: Vec<NodeToInsert>,
@@ -1496,6 +1498,7 @@ impl TupBuildGraphSnapshot {
     ) -> Self {
         TupBuildGraphSnapshot {
             install_tasks,
+            rule_limits,
             tup_id,
             envs_to_insert,
             nodes_to_insert,
@@ -1566,6 +1569,13 @@ fn graph_snapshot(
     add_links_from_to_rules_and_groups(resolved_rules, &mut link_collector, poisoned);
     Ok(TupBuildGraphSnapshot::new(
         parsed.install_tasks,
+        resolved_rules.get_rules().iter().filter_map(|rule| {
+            Some((
+                rule.get_rule_desc().clone(),
+                rule.get_rule_ref().clone(),
+                rule.max_parallel()?,
+            ))
+        }).collect(),
         resolved_rules.get_tupid().clone(),
         envs_to_insert,
         nodes,
@@ -1760,6 +1770,22 @@ where
                     .get_tup_db_id(&tup_id)
                     .ok_or_else(|| eyre!("Could not fetch db id for tupfile {}", &tup_id))?;
                 tx.unmark_modified(dbid)?;
+                let mut groups = HashMap::new();
+                let mut rule_limits = Vec::with_capacity(tup_link_info.rule_limits.len());
+                for (rule, declaration, max_jobs) in &tup_link_info.rule_limits {
+                    let rule_id = crossref.get_rule_db_id_ok(rule)?.0;
+                    let (group_id, group_limit) = *groups
+                        .entry(declaration)
+                        .or_insert((rule_id, *max_jobs));
+                    if *max_jobs != group_limit {
+                        return Err(eyre!("Conflicting .MAXPARALLEL values for rule {declaration}"));
+                    }
+                    rule_limits.push((rule_id, tupdb::db::RuleParallelism {
+                        group_id,
+                        max_jobs: *max_jobs,
+                    }));
+                }
+                tupdb::db::replace_rule_parallelism(tx, dbid, &rule_limits)?;
                 crate::install::reconcile(tx, dbid, generation, &tup_link_info.install_tasks)?;
                 insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
                     .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;

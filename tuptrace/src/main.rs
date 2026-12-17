@@ -64,6 +64,7 @@ impl ProcHandler {
                 EventType::Read | EventType::Open => "Open/Read",
                 EventType::MapFile => "MapFile",
                 EventType::CreateOrOverwrite => "CreateOrOverwrite",
+                EventType::ExclusiveCreate => "ExclusiveCreate",
                 EventType::DirectoryEnumeration => "DirectoryEnumeration",
                 _ => "Unknown",
             },
@@ -78,6 +79,7 @@ impl ProcHandler {
             "{} recvd {} event performed by process id:{}",
             match event_type {
                 EventType::Delete => "Delete",
+                EventType::ExclusiveUnlink => "ExclusiveUnlink",
                 _ => "Unknown",
             },
             file_path,
@@ -137,7 +139,8 @@ fn insert_trace(proc_handler: &mut ProcHandler, evt_header: &EventHeader) {
         | EventType::Write
         | EventType::MapFile
         | EventType::DirectoryEnumeration
-        | EventType::CreateOrOverwrite => {
+        | EventType::CreateOrOverwrite
+        | EventType::ExclusiveCreate => {
             if !proc_handler.is_valid_proc(process_id) {
                 return;
             }
@@ -154,7 +157,7 @@ fn insert_trace(proc_handler: &mut ProcHandler, evt_header: &EventHeader) {
                 }
             }
         }
-        EventType::Delete => {
+        EventType::Delete | EventType::ExclusiveUnlink => {
             if !proc_handler.is_valid_proc(process_id) {
                 return;
             }

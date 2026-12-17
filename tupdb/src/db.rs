@@ -7,8 +7,10 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::TransactionBehavior::Deferred;
 use rusqlite::{Connection, Row, Savepoint, Transaction};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::fs::File;
+use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, MAIN_SEPARATOR};
 use std::sync::Arc;
@@ -17,6 +19,26 @@ use tupdb_sql_macro::generate_prepared_statements;
 
 generate_prepared_statements!("sql/build_timings.sql");
 const _: &str = include_str!("sql/build_timings.sql");
+
+const RULE_PARALLELISM_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS RuleParallelism (
+        rule_id INTEGER PRIMARY KEY REFERENCES Node(id) ON DELETE CASCADE,
+        tupfile_id INTEGER NOT NULL REFERENCES Node(id) ON DELETE CASCADE,
+        group_id INTEGER NOT NULL,
+        max_jobs INTEGER NOT NULL CHECK (max_jobs BETWEEN 1 AND 4294967295)
+    );
+    CREATE INDEX IF NOT EXISTS RuleParallelismTupfile ON RuleParallelism (tupfile_id);
+    CREATE TRIGGER IF NOT EXISTS RemoveRuleParallelism AFTER DELETE ON Node
+    WHEN OLD.type IN (1, 5)
+    BEGIN
+        DELETE FROM RuleParallelism WHERE rule_id = OLD.id OR tupfile_id = OLD.id;
+    END;";
+
+#[derive(Clone, Copy)]
+pub struct RuleParallelism {
+    pub group_id: i64,
+    pub max_jobs: NonZeroU32,
+}
 
 pub const MAX_CONNECTIONS: u32 = 20;
 //returns change status of a db command
@@ -511,6 +533,7 @@ pub fn init_db() -> DbResult<()> {
             ))
         })?;
     conn.execute_batch(include_str!("sql/install.sql"))?;
+    conn.execute_batch(RULE_PARALLELISM_SCHEMA)?;
     io_conn.execute_batch(include_str!("sql/dynio.sql"))
         .map_err(|e| {
             AnyError::from(format!(
@@ -772,7 +795,40 @@ pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     if !is_initialized(&conn, "InstallTask") {
         conn.execute_batch(include_str!("sql/install.sql"))?;
     }
+    if !is_initialized(&conn, "RuleParallelism") {
+        conn.execute_batch(RULE_PARALLELISM_SCHEMA)?;
+    }
     Ok(pool)
+}
+
+pub fn replace_rule_parallelism(
+    tx: &TupTransaction<'_>,
+    tupfile_id: i64,
+    rules: &[(i64, RuleParallelism)],
+) -> DbResult<()> {
+    tx.prepare_cached("DELETE FROM RuleParallelism WHERE tupfile_id = ?1")?
+        .execute([tupfile_id])?;
+    if !rules.is_empty() {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO RuleParallelism (rule_id, tupfile_id, group_id, max_jobs)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for &(rule_id, limit) in rules {
+            insert.execute((rule_id, tupfile_id, limit.group_id, limit.max_jobs.get()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn load_rule_parallelism(conn: &Connection) -> DbResult<HashMap<i64, RuleParallelism>> {
+    let mut select = conn.prepare("SELECT rule_id, group_id, max_jobs FROM RuleParallelism")?;
+    let rows = select.query_map([], |row| {
+        Ok((row.get(0)?, RuleParallelism {
+            group_id: row.get(1)?,
+            max_jobs: row.get(2)?,
+        }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Reset timing collection and return the previous build's mean rule duration.

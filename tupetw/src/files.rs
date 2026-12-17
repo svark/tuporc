@@ -39,7 +39,11 @@ impl FileAccesses {
                 EventType::Open | EventType::Read | EventType::MapFile => {
                     accesses.reads.insert(relative.to_path_buf());
                 }
-                EventType::Write | EventType::Delete | EventType::CreateOrOverwrite => {
+                EventType::Write
+                | EventType::Delete
+                | EventType::CreateOrOverwrite
+                | EventType::ExclusiveCreate
+                | EventType::ExclusiveUnlink => {
                     accesses.writes.insert(relative.to_path_buf());
                 }
                 _ => {}
