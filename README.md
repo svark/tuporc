@@ -15,7 +15,6 @@ During a build, Tuporc shows one progress indicator and prints each completed
 rule and its output above it. Failed rules include the working directory,
 command, and failure reason. Redirected output includes the same details.
 
-<<<<<<< HEAD
 ### Limiting concurrency for a rule
 
 Put `.MAXPARALLEL n` immediately above a rule, with `n` a positive integer.
@@ -31,7 +30,7 @@ declaration has its own limit. The limit counts jobs started by Tuporc.
 
 For Lua rules, set `max_parallel` in the output table. Repeated calls from
 the same line in one Tupfile's Lua evaluation share the limit.
-=======
+
 ### Environment values in Tupfiles
 
 Use `import NAME` to make an environment value available to `$(NAME)`.
@@ -48,7 +47,6 @@ Changes to recorded parse-time environment values cause the affected
 Tupfiles to be parsed again. Tuporc schedules work using the resulting graph.
 To make a runtime-only variable affect incremental builds, import it and use
 its value in the rule, or represent the value in a declared input file.
->>>>>>> 6d69ef9acbc2a3863a9fa44b00c85c8b63626511
 
 ### Dependencies within a phase
 

@@ -1795,7 +1795,6 @@ where
                     .get_tup_db_id(&tup_id)
                     .ok_or_else(|| eyre!("Could not fetch db id for tupfile {}", &tup_id))?;
                 tx.unmark_modified(dbid)?;
-<<<<<<< HEAD
                 let mut groups = HashMap::new();
                 let mut rule_limits = Vec::with_capacity(tup_link_info.rule_limits.len());
                 for (rule, declaration, max_jobs) in &tup_link_info.rule_limits {
@@ -1812,9 +1811,7 @@ where
                     }));
                 }
                 tupdb::db::replace_rule_parallelism(tx, dbid, &rule_limits)?;
-=======
                 tx.save_tupfile_parse_env(dbid, &tup_link_info.parse_env)?;
->>>>>>> 6d69ef9acbc2a3863a9fa44b00c85c8b63626511
                 crate::install::reconcile(tx, dbid, generation, &tup_link_info.install_tasks)?;
                 insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
                     .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;
