@@ -199,7 +199,7 @@ pub(crate) fn run(
             if let Some(status) = child.try_wait()? {
                 return Ok((child, status));
             }
-            if crate::parse::cancel_flag().load(std::sync::atomic::Ordering::Relaxed)
+            if crate::cancellation::requested()
                 || (!opts.timeout.is_zero() && timeout_start.elapsed() > opts.timeout)
             {
                 let _ = child.kill();

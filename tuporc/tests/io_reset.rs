@@ -87,6 +87,137 @@ fn update_reports_phase_timings_when_requested() {
     assert!(elapsed_seconds(total, "total ") >= 0.0, "{stdout}");
 }
 
+#[cfg(unix)]
+#[test]
+fn ctrl_c_skips_later_build_phases() {
+    struct Running(std::process::Child);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn wait_for(mut ready: impl FnMut() -> bool, description: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for {description}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    for interrupt_scan in [true, false] {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let tuporc = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tuporc"));
+            command.current_dir(root).env("RAYON_NUM_THREADS", "12");
+            command
+        };
+        assert_success(tuporc().arg("init").output().unwrap());
+        let io_path = root.join(".tup/io.db");
+        let pool = TupConnectionPool::new(io_path.to_str().unwrap(), 1);
+        let conn = pool.get().unwrap();
+        conn.insert_trace("earlier-event", 42, 0, 2, 0).unwrap();
+
+        let gate = if interrupt_scan {
+            let config = root.join("tup.config");
+            fs::write(&config, "").unwrap();
+            assert_success(tuporc().arg("scan").output().unwrap());
+            fs::remove_file(&config).unwrap();
+            fs::write(
+                root.join("Tupfile.lua"),
+                "error('parse started after scan interruption')\n",
+            )
+            .unwrap();
+            assert_success(Command::new("mkfifo").arg(&config).output().unwrap());
+            // Force a content hash during scan even on filesystems with coarse timestamps.
+            rusqlite::Connection::open(root.join(".tup/db"))
+                .unwrap()
+                .execute_batch(
+                    "UPDATE Node SET mtime_ns = -10 WHERE name = 'tup.config';
+                     INSERT INTO NODESHA (id, sha)
+                         SELECT id, 'previous hash' FROM Node WHERE name = 'tup.config';",
+                )
+                .unwrap();
+            // Opening the writer succeeds only when the scanner opens the FIFO.
+            Some(Running(
+                Command::new("sh")
+                    .args([
+                        "-c",
+                        "exec 3>tup.config; touch .tup/phase-ready; \
+                              while [ ! -e .tup/phase-release ]; do sleep 0.02; done",
+                    ])
+                    .current_dir(root)
+                    .spawn()
+                    .unwrap(),
+            ))
+        } else {
+            fs::write(
+                root.join("Tupfile.lua"),
+                r#"
+                assert(io.open(".tup/phase-ready", "w")):close()
+                repeat
+                    local gate = io.open(".tup/phase-release", "r")
+                    if gate then gate:close(); break end
+                until false
+                tup:rule({}, "echo unexpected > result", {"result"})
+            "#,
+            )
+            .unwrap();
+            None
+        };
+        let mut build = Running(
+            tuporc()
+                .args(["build", "-k", "--timings", "--log-file", ".tup/cancel.log"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let log_path = root.join(".tup/cancel.log");
+        wait_for(|| root.join(".tup/phase-ready").exists(), "phase entry");
+        assert_success(
+            Command::new("kill")
+                .args(["-s", "INT", &build.0.id().to_string()])
+                .output()
+                .unwrap(),
+        );
+        wait_for(
+            || {
+                fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .contains("Ctrl-C pressed")
+            },
+            "the Ctrl-C handler",
+        );
+        fs::write(root.join(".tup/phase-release"), "").unwrap();
+        wait_for(
+            || build.0.try_wait().unwrap().is_some(),
+            "cancelled build exit",
+        );
+        assert!(!build.0.wait().unwrap().success());
+        drop(gate);
+
+        let log = fs::read_to_string(log_path).unwrap();
+        assert!(log.contains("Interrupted by user (Ctrl-C)"), "{log}");
+        let timings = log
+            .lines()
+            .find(|line| line.starts_with("Build timings:"))
+            .unwrap();
+        assert_eq!(timings.contains("parse not run"), interrupt_scan, "{log}");
+        assert!(timings.contains("target runs not run"), "{log}");
+        assert_eq!(
+            conn.fetch_io(42).unwrap(),
+            [("earlier-event".to_owned(), 2)]
+        );
+    }
+}
+
 #[test]
 fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();

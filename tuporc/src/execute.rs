@@ -32,7 +32,8 @@ use tupparser::statements::{Loc, TupLoc};
 use tupparser::TupPathDescriptor;
 use incremental_topo::Node as N;
 
-use crate::parse::{cancel_flag, ConnWrapper};
+use crate::cancellation;
+use crate::parse::ConnWrapper;
 use crate::{TermProgress};
 use tupdb::db::RowType;
 use tupdb::db::RowType::Excluded;
@@ -112,10 +113,7 @@ impl PoisonedState {
         Some(eyre!("Build failed ({} errors).\n\n{details}", errors.len()))
     }
     fn should_stop(&self) -> bool {
-        if cancel_flag().load(Ordering::Relaxed) {
-            return true;
-        }
-        self.poisoned.load(Ordering::SeqCst)
+        cancellation::requested() || self.poisoned.load(Ordering::SeqCst)
     }
 }
 use std::collections::{HashSet, VecDeque};
@@ -326,6 +324,7 @@ pub(crate) struct ExecOptions {
     pub keep_going: bool, // keep going even if some rules fail
     pub term_progress: TermProgress,
     pub num_jobs: usize, // number of parallel jobs
+    pub profile: crate::build_profile::BuildProfile,
     pub previous_mean_rule_time: Option<Duration>,
     pub timeout: std::time::Duration, // timeout for each rule
     /// Verbose output
@@ -334,10 +333,12 @@ pub(crate) struct ExecOptions {
 }
 impl Default for ExecOptions {
     fn default() -> Self {
+        let profile = crate::build_profile::BuildProfile::detect();
         Self {
             keep_going: false,
             term_progress: TermProgress::new("Executing rules"),
-            num_jobs: num_cpus::get(),
+            num_jobs: profile.default_jobs(),
+            profile,
             previous_mean_rule_time: None,
             verbose: false,
             timeout: std::time::Duration::from_secs(15 * 60), // timeout for each rule
@@ -352,6 +353,7 @@ pub(crate) fn execute_targets(
     exec_options: &ExecOptions,
     install: bool,
 ) -> Result<()> {
+    cancellation::check()?;
     let io_pool = start_io_connection(1)?;
     io_pool
         .get()?
@@ -418,6 +420,7 @@ pub(crate) fn execute_targets(
         .filter(|node| selected(node.get_id()))
         .map(f)
         .collect::<DbResult<Vec<Node>>>()?;
+    cancellation::check()?;
     if rule_nodes.is_empty() && !plan.present() {
         exec_options.term_progress.finish_main("Nothing to do");
         crate::build_log::stdout(format_args!("Nothing to do"));
@@ -1062,6 +1065,12 @@ impl RuleBatchProgress {
     }
 }
 
+#[derive(Default)]
+struct TupfileJobSlots {
+    active: usize,
+    waiting: VecDeque<usize>,
+}
+
 fn exec_nodes_to_run(
     connection_pool: TupConnectionPool,
     mut valid_rules: Vec<Node>,
@@ -1071,6 +1080,7 @@ fn exec_nodes_to_run(
     exec_options: &ExecOptions,
     io_conn: TupConnection,
 ) -> Result<()> {
+    cancellation::check()?;
     // order the rules based on their dependencies
     let keep_going = exec_options.keep_going;
     let verbose = exec_options.verbose;
@@ -1079,6 +1089,15 @@ fn exec_nodes_to_run(
     let timeout =  &exec_options.timeout;
     let conn = connection_pool.get()?;
     let rule_limits = tupdb::db::load_rule_parallelism(&conn)?;
+    let mut tupfile_limits: HashMap<_, _> = tupdb::db::load_tupfile_parallelism(&conn)?
+        .into_iter()
+        .map(|(id, limit)| (id, limit.get() as usize))
+        .collect();
+    for (id, memory) in tupdb::db::load_tupfile_job_memory(&conn)? {
+        if let Some(jobs) = exec_options.profile.memory_jobs(memory) {
+            tupfile_limits.entry(id).and_modify(|limit| *limit = (*limit).min(jobs)).or_insert(jobs);
+        }
+    }
     let (trace_sender, trace_receiver) = crossbeam::channel::unbounded();
     let (completed_child_id_sender, completed_child_id_receiver) = crossbeam::channel::unbounded();
     let (spawned_child_id_sender, spawned_child_id_receiver) = crossbeam::channel::unbounded();
@@ -1121,9 +1140,7 @@ fn exec_nodes_to_run(
             .or_insert(0usize) += 1;
     }
     let poisoned = PoisonedState::new(keep_going);
-    let num_threads = num_threads
-        .min(connection_pool.max_size() as usize)
-        .min(valid_rules.len());
+    let num_threads = num_threads.min(valid_rules.len());
     let eta_jobs = num_threads.max(1);
     let mut later_waves = batch_sizes
         .values()
@@ -1145,7 +1162,6 @@ fn exec_nodes_to_run(
             .eta(eta_jobs, state.pos() as usize)
             .unwrap_or_else(|| state.eta())
     });
-    let _ = cancel_flag();
     valid_rules.sort_by(|x, y| {
         let xid = x.get_id() as i32;
         let yid = y.get_id() as i32;
@@ -1175,6 +1191,8 @@ fn exec_nodes_to_run(
             rule_paths.push((path, declared_outputs));
         }
     }
+    drop(conn);
+    cancellation::check()?;
     let mut min_idx = 0;
 
     #[cfg(windows)]
@@ -1228,7 +1246,7 @@ fn exec_nodes_to_run(
                 progress.later_waves = later_waves;
             }
             let (child_to_wait_tx, child_to_wait_rx) =
-                crossbeam::channel::unbounded::<(Arc<Mutex<RunningChild>>, Option<i64>)>();
+                crossbeam::channel::unbounded::<(Arc<Mutex<RunningChild>>, usize)>();
             let (finished_tx, finished_rx) = crossbeam::channel::unbounded();
             let mut ready = VecDeque::new();
             let mut deferred = HashMap::<i64, VecDeque<usize>>::new();
@@ -1246,9 +1264,19 @@ fn exec_nodes_to_run(
                 }
                 ready.push_back(j);
             }
-            let mut release_slot = |group: Option<i64>, ready: &mut VecDeque<_>| {
-                if let Some(queue) = group.and_then(|id| deferred.get_mut(&id)) {
+            let mut tupfile_slots = HashMap::<i64, TupfileJobSlots>::new();
+            let mut release_slots = |job: usize,
+                                     tupfile_slots: &mut HashMap<i64, TupfileJobSlots>,
+                                     ready: &mut VecDeque<usize>| {
+                let rule = &valid_rules[job];
+                if let Some(queue) = rule_limits.get(&rule.get_id())
+                    .and_then(|limit| deferred.get_mut(&limit.group_id))
+                {
                     ready.extend(queue.pop_front());
+                }
+                if let Some(slots) = tupfile_slots.get_mut(&rule.get_srcid()) {
+                    slots.active -= 1;
+                    ready.extend(slots.waiting.pop_front());
                 }
             };
 
@@ -1262,7 +1290,7 @@ fn exec_nodes_to_run(
                 let finished_tx = finished_tx.clone();
                 let batch_progress = Arc::clone(&batch_progress);
                 s.spawn(move |_| {
-                    while let Ok((child, group_id)) = child_to_wait_rx.recv() {
+                    while let Ok((child, job)) = child_to_wait_rx.recv() {
                         let completed = wait_for_children(
                             poisoned.clone(),
                             child,
@@ -1271,7 +1299,7 @@ fn exec_nodes_to_run(
                             &timeout,
                         );
                         let _ = completed_child_id_sender.send(completed);
-                        let _ = finished_tx.send(group_id);
+                        let _ = finished_tx.send(job);
                     }
                     drop(wg);
                 });
@@ -1282,13 +1310,21 @@ fn exec_nodes_to_run(
             let mut running = 0;
             while !poisoned.should_stop() && (running > 0 || !ready.is_empty()) {
                 if running == num_threads || ready.is_empty() {
-                    release_slot(finished_rx.recv()?, &mut ready);
+                    release_slots(finished_rx.recv()?, &mut tupfile_slots, &mut ready);
                     running -= 1;
                     continue;
                 }
                 let j = ready.pop_front().unwrap();
                 let rule_node = &valid_rules[j];
-                let group_id = rule_limits.get(&rule_node.get_id()).map(|limit| limit.group_id);
+                let tupfile = rule_node.get_srcid();
+                if let Some(limit) = tupfile_limits.get(&tupfile) {
+                    let slots = tupfile_slots.entry(tupfile).or_default();
+                    if slots.active == *limit {
+                        slots.waiting.push_back(j);
+                        continue;
+                    }
+                    slots.active += 1;
+                }
                 let (directory, declared_outputs) = &mut rule_paths[j];
                 match execute_rule(
                     rule_node,
@@ -1300,7 +1336,7 @@ fn exec_nodes_to_run(
                     Ok(child) => {
                         #[cfg(windows)]
                         traced_children.push(Arc::clone(&child));
-                        child_to_wait_tx.send((child, group_id)).unwrap();
+                        child_to_wait_tx.send((child, j)).unwrap();
                         running += 1;
                     }
                     Err(e) => {
@@ -1315,7 +1351,7 @@ fn exec_nodes_to_run(
                             &details,
                         );
                         term_progress.update_main();
-                        release_slot(group_id, &mut ready);
+                        release_slots(j, &mut tupfile_slots, &mut ready);
                     }
                 }
             }

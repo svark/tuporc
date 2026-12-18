@@ -4,7 +4,6 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +15,8 @@ use tupdb::db::{create_dirpathbuf_temptable, start_tup_connection, RowType, TupC
 use tupdb::queries::LibSqlQueries;
 use tupparser::buffers::{BufferObjects, PathBuffers};
 
-use crate::parse::{cancel_flag, insert_path, remove_path_tx, CrossRefMaps};
+use crate::cancellation;
+use crate::parse::{insert_path, remove_path_tx, CrossRefMaps};
 use crate::scan::{build_ignore, scan_root, TUP_CONFIG};
 use crate::TermProgress;
 
@@ -258,7 +258,7 @@ fn should_stop(conn: &TupConnection) -> Result<bool> {
     if quit {
         conn.execute("DELETE FROM MESSAGES WHERE message = 'QUIT'", [])?;
     }
-    Ok(quit || cancel_flag().load(Ordering::Relaxed))
+    Ok(quit || cancellation::requested())
 }
 
 fn run(root: &Path, pool_size: u32) -> Result<()> {

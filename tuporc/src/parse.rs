@@ -12,7 +12,8 @@ use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+use crate::cancellation::{check as check_cancel, requested as is_cancelled};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tupdb::db::RowType::{Dir, DirGen, Env, Excluded, File, GenF, Glob, Rule, Task, TupF};
 use tupdb::db::{
@@ -37,21 +38,6 @@ use tupparser::{
 };
 use tupparser::{ParsedTupfile, ReadWriteBufferObjects, ResolvedRules, TupParser};
 use RowType::Group;
-
-pub fn cancel_flag() -> &'static Arc<AtomicBool> {
-    static CANCEL_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-    CANCEL_FLAG.get_or_init(|| {
-        let flag = Arc::new(AtomicBool::new(false));
-        let handler_flag = flag.clone();
-        if let Err(e) = ctrlc::try_set_handler(move || {
-            crate::build_log::stderr(format_args!("Ctrl-C pressed, cancelling..."));
-            handler_flag.store(true, Ordering::SeqCst)
-        }) {
-            log::warn!("Ctrl-C handler already set: {}", e);
-        }
-        flag
-    })
-}
 
 // CrossRefMaps maps paths, groups and rules discovered during parsing with those found in database
 // These are two ways maps, so you can query both ways
@@ -927,6 +913,7 @@ pub(crate) fn parse_tupfiles_in_db_for_dump<P: AsRef<Path>>(
     term_progress: &TermProgress,
     var: &String,
 ) -> Result<Vec<(TupPathDescriptor, String)>> {
+    check_cancel()?;
     {
         let db = DbPathSearcher::new(connection, root.as_ref());
         let mut parser = TupParser::try_new_from(root.as_ref(), db)?;
@@ -942,6 +929,7 @@ pub(crate) fn parse_tupfiles_in_db_for_dump<P: AsRef<Path>>(
                 .filter(|x| !x.get_name().ends_with(".lua"))
                 .cloned()
             {
+                check_cancel()?;
                 let res = parser.parse_tupfile_immediate(tupfile.get_name(), None);
                 let statements_to_resolve = match res {
                     Ok(s) => s,
@@ -963,6 +951,7 @@ pub(crate) fn parse_tupfiles_in_db_for_dump<P: AsRef<Path>>(
                 term_progress.update_main();
             }
         }
+        check_cancel()?;
         term_progress.finish_main("Done parsing Tupfiles");
         Ok(states_after_parse)
     }
@@ -975,6 +964,7 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     root: P,
     keep_going: bool,
 ) -> Result<()> {
+    check_cancel()?;
     {
         let mut conn = connection.get()?;
         let tx = conn.transaction()?;
@@ -992,7 +982,7 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     }
     if tupfiles.is_empty() {
         log::warn!("No Tupfiles to parse");
-        return Ok(());
+        return check_cancel();
     }
     {
         let mut conn = connection.get()?;
@@ -1012,7 +1002,8 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
         .map_err(Report::from)
         .and_then(|parser| {
             parse_and_add_rules_to_db(parser, &tupfiles, &term_progress, keep_going)
-        });
+        })
+        .and_then(|()| check_cancel());
     term_progress.finish_main("Done parsing Tupfiles");
     if result.is_err() {
         let now = SystemTime::now()
@@ -1333,8 +1324,7 @@ fn parse_and_add_rules_to_db(
     term_progress: &TermProgress,
     keep_going: bool,
 ) -> Result<()> {
-    let cancel_flag = cancel_flag();
-    cancel_flag.store(false, Ordering::SeqCst);
+    check_cancel()?;
     //let mut del_stmt = conn.delete_tup_rule_links_prepare()?;
     let (sender, receiver) = crossbeam::channel::unbounded();
     let mut crossref = CrossRefMaps::default();
@@ -1392,8 +1382,8 @@ fn parse_and_add_rules_to_db(
             .unwrap_or("unknown panic");
         Err(eyre!("Tupfile parser panicked: {message}"))
     });
-    let parsed_tupfiles = result?;
     check_cancel()?;
+    let parsed_tupfiles = result?;
     let parse_error = take_errors(&errors, keep_going);
     if !keep_going {
         if let Some(error) = parse_error {
@@ -1425,6 +1415,7 @@ fn parse_and_add_rules_to_db(
         "success"
     };
     tx.set_run_status("parse", status, now)?;
+    check_cancel()?;
     // Keep the database entries available for retry if removing an output fails.
     remove_generated_files(&parser.get_searcher().root, &outputs)?;
     tx.commit()?;
@@ -1483,16 +1474,6 @@ fn remove_generated_files(root: &Path, outputs: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn check_cancel() -> Result<()> {
-    let cancel = cancel_flag();
-    if cancel.load(Ordering::SeqCst) {
-        return Err(eyre!("Insertion interrupted by user (Ctrl-C)"));
-    }
-    Ok(())
-}
-fn is_cancelled() -> bool {
-    cancel_flag().load(Ordering::SeqCst)
-}
 enum ParseBatch {
     Ready(TupBuildGraphSnapshot),
     Deferred(ParsedTupfile),
@@ -1508,6 +1489,8 @@ struct TupBuildGraphSnapshot {
     nodes_to_insert: Vec<NodeToInsert>,
     link_collector: LinkCollector,
     parse_env: String,
+    max_parallel: Option<std::num::NonZeroU32>,
+    job_memory_mib: Option<std::num::NonZeroU32>,
 }
 impl TupBuildGraphSnapshot {
     fn new(
@@ -1518,6 +1501,8 @@ impl TupBuildGraphSnapshot {
         nodes_to_insert: Vec<NodeToInsert>,
         link_collector: LinkCollector,
         parse_env: String,
+        max_parallel: Option<std::num::NonZeroU32>,
+        job_memory_mib: Option<std::num::NonZeroU32>,
     ) -> Self {
         TupBuildGraphSnapshot {
             install_tasks,
@@ -1527,6 +1512,8 @@ impl TupBuildGraphSnapshot {
             nodes_to_insert,
             link_collector,
             parse_env,
+            max_parallel,
+            job_memory_mib,
         }
     }
     fn get_tup_id(&self) -> &TupPathDescriptor {
@@ -1551,6 +1538,7 @@ fn collect_db_insertions(
     poisoned: &Arc<AtomicBool>,
     send_error_reported: &Arc<AtomicBool>,
 ) -> Result<()> {
+    check_cancel()?;
     let batch = if parsed.has_pending_installs() {
         ParseBatch::Deferred(parsed)
     } else {
@@ -1559,9 +1547,11 @@ fn collect_db_insertions(
     if poisoned.load(Ordering::Relaxed) {
         return Ok(());
     }
+    check_cancel()?;
     match insert_sender.send(batch) {
         Ok(_) => {}
         Err(_) => {
+            check_cancel()?;
             poisoned.store(true, Ordering::SeqCst);
             if !send_error_reported.swap(true, Ordering::SeqCst) {
                 return Err(eyre!(
@@ -1605,6 +1595,8 @@ fn graph_snapshot(
         nodes,
         link_collector,
         serde_json::to_string(&parsed.env_inputs)?,
+        parsed.max_parallel,
+        parsed.job_memory_mib,
     ))
 }
 
@@ -1679,7 +1671,7 @@ where
             let first_err = first_err.clone();
             let term_progress = term_progress.clone();
             s.spawn(move |_| {
-                if poisoned.load(Ordering::SeqCst) {
+                if is_cancelled() || poisoned.load(Ordering::SeqCst) {
                     return;
                 }
                 let result = parse_one_tupfile(&tupfile, parser_clone, sender);
@@ -1782,6 +1774,7 @@ where
         let mut declared = Vec::new();
         let mut insert =
             |tup_link_info: TupBuildGraphSnapshot, tx: &mut TupTransaction| -> Result<()> {
+                check_cancel()?;
                 let tup_id = tup_link_info.get_tup_id().clone();
                 insert_nodes_wrapper(
                     tx,
@@ -1811,6 +1804,8 @@ where
                     }));
                 }
                 tupdb::db::replace_rule_parallelism(tx, dbid, &rule_limits)?;
+                tupdb::db::set_tupfile_parallelism(tx, dbid, tup_link_info.max_parallel)?;
+                tupdb::db::set_tupfile_job_memory(tx, dbid, tup_link_info.job_memory_mib)?;
                 tx.save_tupfile_parse_env(dbid, &tup_link_info.parse_env)?;
                 crate::install::reconcile(tx, dbid, generation, &tup_link_info.install_tasks)?;
                 insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
@@ -2556,7 +2551,8 @@ fn collect_nodes_to_insert(
                 collector.add_env(&env);
             }
         }
-        if is_cancelled() || poisoned.load(Ordering::SeqCst) {
+        check_cancel()?;
+        if poisoned.load(Ordering::SeqCst) {
             log::error!("Collecting nodes to insert cancelled");
             return Ok((HashSet::new(), Vec::new()));
         }

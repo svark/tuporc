@@ -10,15 +10,16 @@ use std::ops::Deref;
 //use std::io::Error as IOError;
 use rayon::ThreadPoolBuilder;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::yield_now;
 use std::time::{Duration, SystemTime};
 
 use crate::eyre::WrapErr;
-use crate::parse::{cancel_flag, compute_path_hash};
+use crate::cancellation;
+use crate::parse::compute_path_hash;
 use crate::{is_tupfile, TermProgress};
-use crossbeam::channel::{never, tick, Receiver, Sender};
+use crossbeam::channel::{never, tick, Receiver, RecvTimeoutError, Sender};
 use crossbeam::select;
 use crossbeam::sync::WaitGroup;
 use eyre::eyre;
@@ -44,12 +45,14 @@ pub(crate) fn scan_root(
     conn: TupConnectionPool,
     term_progress: &TermProgress,
 ) -> eyre::Result<()> {
+    cancellation::check()?;
     // Detect a fresh database with no rules/tasks/globs so we can avoid marking every file modified.
     let is_fresh_db = {
         let c = conn.get().expect("unable to get connection from pool");
         c.has_no_rules_task_or_globs()?
     };
-    insert_direntries(root, conn, term_progress, is_fresh_db)
+    insert_direntries(root, conn, term_progress, is_fresh_db)?;
+    cancellation::check()
 }
 
 pub(crate) fn file_mtime(metadata: &Metadata) -> i64 {
@@ -274,34 +277,47 @@ impl Borrow<HashedPath> for DirChildren {
     }
 }
 
+fn receive<T>(receiver: &Receiver<T>, stopped: &impl Fn() -> bool) -> Option<T> {
+    while !stopped() {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(value) => return Some(value),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    None
+}
+
 fn walkdir_from(
     root: HashedPath,
     dir_sender: &Sender<DirSender>,
     dir_entry_sender: Sender<DirChildren>,
     ign: &Gitignore,
     follow_links: bool,
+    stopped: &impl Fn() -> bool,
 ) -> Result<(), eyre::Error> {
     let mut children = Vec::new();
-    WalkDir::new(root.as_ref())
+    for entry in WalkDir::new(root.as_ref())
         .follow_links(follow_links)
         .min_depth(1)
         .max_depth(1)
         .into_iter()
         .filter_map(Result::ok)
-        .for_each(|e| {
-            let dir_entry = DirE::from(e);
-            if dir_entry.is_dir() {
-                let pp = dir_entry.get_hashed_path();
-                if !ign.matched(pp.get_path().as_path(), true).is_ignore() {
-                    let pdir = DirSender::new(pp, dir_sender.clone());
-                    dir_sender.send(pdir).unwrap(); // unwrap is safe here as we are not expecting the receiver to be closed within scope
-                } else {
-                    log::debug!("ignoring path:{}", pp.get_path().as_path().display());
-                    return;
-                }
+    {
+        if stopped() {
+            return Ok(());
+        }
+        let dir_entry = DirE::from(entry);
+        if dir_entry.is_dir() {
+            let path = dir_entry.get_hashed_path();
+            if ign.matched(path.get_path().as_path(), true).is_ignore() {
+                log::debug!("ignoring path:{}", path.get_path().display());
+                continue;
             }
-            children.push(dir_entry);
-        });
+            dir_sender.send(DirSender::new(path, dir_sender.clone()))?;
+        }
+        children.push(dir_entry);
+    }
 
     dir_entry_sender
         .send(DirChildren::new(root.clone(), children))?;
@@ -377,6 +393,8 @@ fn insert_direntries(
     let thread_pool_builder =
         ThreadPoolBuilder::new().thread_name(|i| format!("tup-scan-thread-{}", i));
     let thread_pool = thread_pool_builder.build()?;
+    let aborted = AtomicBool::new(false);
+    let stopped = || aborted.load(Ordering::Relaxed) || cancellation::requested();
     thread_pool.scope(|s| -> eyre::Result<()> {
         let error = Arc::new(Mutex::from(eyre::Ok(())));
         let wg = WaitGroup::new();
@@ -395,13 +413,11 @@ fn insert_direntries(
             let root_hp = HashedPath::from(root.to_path_buf());
 
             let root_hash_path = root_hp.clone();
-            let cancelled = cancel_flag();
             dir_id_by_path.insert(root_hp, 1);
             let ign = build_ignore(root)?;
 
             //println!("root:{:?}", root.to_path_buf());
             {
-                let cancelled = cancelled.clone();
                 let ign = ign.clone();
                 s.spawn(move |_| {
                     let ticker = tick(Duration::from_millis(500));
@@ -411,14 +427,12 @@ fn insert_direntries(
                     let n2 = never();
                     let mut receiver_cnt = 2;
 
-                    let  c = cancelled.clone();
                     let send_children = move |dir_children: DirChildren, id| {
                         let (pp, children) = dir_children.get();
                         for p in children {
                             if let Err(crossbeam::channel::SendError(_)) = dire_sender.send(ProtoNode::new(p, id))
                             {
-                                c.store(true, Ordering::SeqCst);
-                                log::error!(
+                                log::debug!(
                                     "unable to send directory entry under:{:?}",
                                     pp.get_path().as_path().display()
                                 );
@@ -429,7 +443,7 @@ fn insert_direntries(
                     while receiver_cnt != 0 {
                         select! {
                             recv(ticker) -> _ =>  {
-                                if cancelled.load(Ordering::SeqCst) {
+                                if stopped() {
                                     log::debug!("recvd user interrupt");
                                     break;
                                 }
@@ -486,7 +500,7 @@ fn insert_direntries(
                    // let dirid_sender = dirid_sender.clone();
                     //let pool = pool.clone();
                     s.spawn(move |_| {
-                        for mut p in dire_receiver.iter() {
+                        while let Some(mut p) = receive(&dire_receiver, &stopped) {
                             let dirid = p.get_dir_id();
                             let hashed_path = p.take_path();
                             let metadata = p.take_metadata();
@@ -498,10 +512,9 @@ fn insert_direntries(
                             };
                             let node_at_path =
                                 prepare_node_at_path(dirid, file_name, hashed_path, metadata, &rtype, -1);
-                            if cancelled.load(Ordering::SeqCst) {
+                            if stopped() || ns.send(node_at_path).is_err() {
                                 break;
                             }
-                            ns.send(node_at_path).expect("Failed to send prepared node");
                         }
                         drop(ns);
                         log::debug!("finished processing dire entries");
@@ -519,8 +532,8 @@ fn insert_direntries(
                 let pool = pool.clone();
                 let dirid_sender = dirid_sender.clone();
                 let term_progress = term_progress.clone();
-                let cancelled = cancelled.clone();
                 let err = error.clone();
+                let aborted = &aborted;
                 s.spawn(move |_| {
                     let mut conn = pool.get().expect("unable to get connection from pool");
                     let res = add_modify_nodes(
@@ -529,18 +542,20 @@ fn insert_direntries(
                         dirid_sender,
                         &pb,
                         is_fresh_db,
+                        &stopped,
                     )
                         .wrap_err("adding/modifying nodes");
                     log::debug!("finished adding nodes");
-                    if res.is_err() {
-                        log::error!("Error:{:?}", res);
-                        term_progress.abandon(&pb, " Errors encountered during scanning inserting nodes.");
-                        cancelled.store(true, Ordering::SeqCst);
-                    } else {
+                    if let Err(error) = res {
+                        term_progress.abandon(&pb, "Errors encountered while inserting scanned nodes");
+                        let mut first_error = err.lock();
+                        if first_error.is_ok() {
+                            *first_error = Err(error);
+                        }
+                        aborted.store(true, Ordering::Relaxed);
+                    } else if !stopped() {
                         term_progress.finish(&pb, "✔ Finished scanning");
                     }
-                    let mut e = err.lock();
-                    *e= res;
                     drop(wg);
                 });
             }
@@ -557,31 +572,31 @@ fn insert_direntries(
                 let dir_child_sender = dir_child_sender.clone();
                 let wg = wg.clone();
                 let ign = ign.clone();
-                let cancelled = cancelled.clone();
                 let error = error.clone();
+                let aborted = &aborted;
                 s.spawn(move |_| {
                     // walkdir over the children and send the children for insertion into db using the sender for DirChildren.
                     // This is a sort of recursive, but instead of calling itself, it creates and sends a new DirSender for subdirectories within it.
                     // Eventually, each such  `DirSender` will be received by some sister thread which calls `walk_recvd_dirs` again on them
                     // to send the children of the subdirectory.
 
-                    for dir_sender in dir_receiver.iter() {
+                    while let Some(dir_sender) = receive(&dir_receiver, &stopped) {
                         let follow_links = dir_sender.parent_path.get_hash().eq(&root_hash_path_hash);
-                        if cancelled.load(Ordering::SeqCst) {
-                            log::debug!("recvd user interrupt");
-                            break;
-                        }
                         if let Err(e) = walkdir_from(
                             dir_sender.parent_path(),
                             dir_sender.sender(),
                             dir_child_sender.clone(),
                             &ign,
-                            follow_links
+                            follow_links,
+                            &stopped,
                         ) {
-                            let mut e_ = error.lock();
-                            log::error!("Error walking directory: {:?}", e);
-                            cancelled.store(true, Ordering::SeqCst);
-                            *e_ = Err(e);
+                            if !stopped() {
+                                let mut first_error = error.lock();
+                                if first_error.is_ok() {
+                                    *first_error = Err(e);
+                                }
+                                aborted.store(true, Ordering::Relaxed);
+                            }
                             break;
                         }
                     }
@@ -599,6 +614,7 @@ fn insert_direntries(
         }
         Ok(())
     })?;
+    cancellation::check()?;
     // PresentList is fully populated after scan; now mark missing filesystem nodes.
     {
         let conn = pool.get().expect("unable to get connection from pool");
@@ -695,12 +711,13 @@ fn add_modify_nodes(
     dirid_sender: Sender<(HashedPath, i64)>,
     progressbar: &ProgressBar,
     is_fresh_db: bool,
+    stopped: &impl Fn() -> bool,
 ) -> eyre::Result<()> {
     let tx = conn.transaction()?;
     {
         let mut cnt = 0;
         let now = SystemTime::now();
-        for node_at_path in node_at_path_receiver.iter() {
+        while let Some(node_at_path) = receive(&node_at_path_receiver, stopped) {
             let node = node_at_path.get_prepared_node();
             let pbuf = node_at_path.get_hashed_path();
             let node_state = fetch_node_update_state(tx.connection(), node);
@@ -732,6 +749,9 @@ fn add_modify_nodes(
     }
     drop(node_at_path_receiver);
     drop(dirid_sender);
+    if stopped() {
+        return Ok(());
+    }
     tx.prune_delete_of_present_list()
         .wrap_err("Building deleted list")?; // remove nodes marked as present from delete list (maybe from previous scans)
     tx.mark_absent_nodes_to_delete()
@@ -743,8 +763,9 @@ fn add_modify_nodes(
         .wrap_err("Marking nodes of deleted dirs as deleted")?;
     tx.mark_orphan_dirgen_nodes()
         .wrap_err("Marking orphaned generated dirs")?;
-    //tx.delete_nodes()?;
-    tx.commit()?;
+    if !stopped() {
+        tx.commit()?;
+    }
 
     Ok(())
 }

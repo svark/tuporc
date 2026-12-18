@@ -596,6 +596,8 @@ fn max_parallel_groups_expanded_rules_and_refreshes_on_reparse() {
         fs::write(root.path().join(input), "input").unwrap();
     }
     let rules = concat!(
+        "TUP_MAX_PARALLEL := 4\n",
+        "TUP_JOB_MEMORY_MIB := 6144\n",
         "!copy = |> cp %f %o |>\n",
         ".MAXPARALLEL 1 # serial expansion\n",
         ": foreach *.in |> !copy |> %B.one\n",
@@ -614,7 +616,11 @@ fn max_parallel_groups_expanded_rules_and_refreshes_on_reparse() {
 
     let conn = rusqlite::Connection::open(root.path().join(".tup/db")).unwrap();
     // Exercise startup against a database written before scheduling limits existed.
-    conn.execute_batch("DROP TRIGGER RemoveRuleParallelism; DROP TABLE RuleParallelism;").unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER RemoveRuleParallelism; DROP TABLE RuleParallelism;
+         DROP TRIGGER RemoveTupfileParallelism; DROP TABLE TupfileParallelism;
+         DROP TRIGGER RemoveTupfileJobMemory; DROP TABLE TupfileJobMemory;",
+    ).unwrap();
     assert_success(tuporc(root.path(), &["parse"]));
     let groups = || {
         let mut query = conn.prepare(
@@ -625,11 +631,27 @@ fn max_parallel_groups_expanded_rules_and_refreshes_on_reparse() {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap()
     };
+    let tupfile_limit = || {
+        conn.query_row("SELECT max(max_jobs) FROM TupfileParallelism", [], |row| {
+            row.get::<_, Option<u32>>(0)
+        }).unwrap()
+    };
     assert_eq!(groups(), [(1, 2), (1, 2), (2, 2)]);
+    assert_eq!(tupfile_limit(), Some(4));
+    let job_memory = || {
+        conn.query_row("SELECT max(memory_mib) FROM TupfileJobMemory", [], |row| {
+            row.get::<_, Option<u32>>(0)
+        }).unwrap()
+    };
+    assert_eq!(job_memory(), Some(6144));
 
-    fs::write(&tupfile, rules.replace(".MAXPARALLEL 2\n", "")).unwrap();
+    fs::write(&tupfile, rules.replace(".MAXPARALLEL 2\n", "")
+        .replace("TUP_MAX_PARALLEL := 4\n", "")
+        .replace("TUP_JOB_MEMORY_MIB := 6144\n", "")).unwrap();
     assert_success(tuporc(root.path(), &["parse"]));
     assert_eq!(groups(), [(1, 2), (1, 2)]);
+    assert_eq!(tupfile_limit(), None);
+    assert_eq!(job_memory(), None);
 
     fs::write(&tupfile, rules.replace(".MAXPARALLEL 2", ".MAXPARALLEL 0")).unwrap();
     let failed = tuporc(root.path(), &["parse"]);

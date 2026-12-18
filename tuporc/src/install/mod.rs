@@ -336,7 +336,7 @@ impl Plan {
         let mut errors = Vec::new();
         let mut install_started = false;
         while !work.is_empty() {
-            if crate::parse::cancel_flag().load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::cancellation::requested() {
                 bail!("Install cancelled");
             }
             let id = work

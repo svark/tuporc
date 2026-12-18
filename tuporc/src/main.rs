@@ -20,6 +20,7 @@ use std::env::{current_dir, set_current_dir};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal};
 use std::io::BufWriter;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +47,8 @@ mod elevation;
 #[cfg(target_os = "linux")]
 mod trace_daemon;
 mod build_log;
+mod build_profile;
+mod cancellation;
 mod execute;
 mod install;
 mod monitor;
@@ -351,8 +354,8 @@ struct BuildArgs {
     /// Continue independent work after an error
     #[arg(short = 'k')]
     keep_going: bool,
-    #[arg(short = 'j', long = "num-jobs", default_value_t = num_cpus::get())]
-    num_jobs: usize,
+    #[arg(short = 'j', long = "num-jobs")]
+    num_jobs: Option<NonZeroUsize>,
     /// Skip scanning the filesystem before the build
     #[arg(short = 's', long = "skip-scan")]
     skip_scan: bool,
@@ -443,13 +446,20 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
         Some(Action::Build(BuildArgs {
             target: vec![".".to_string()],
             keep_going: false,
-            num_jobs: num_cpus::get(),
+            num_jobs: None,
             skip_scan: false,
             timeout: 3600,
             log_file: None,
             timings: false,
         }))
     }) {
+        if matches!(
+            &act,
+            Action::Build(_) | Action::Install(_) | Action::Parse { .. }
+                | Action::Scan { .. } | Action::DumpVars { .. }
+        ) {
+            cancellation::check()?;
+        }
         let install = matches!(act, Action::Install(_));
         match act {
             Action::Init => {
@@ -565,6 +575,8 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                     log_file,
                     timings,
                 } = options;
+                let profile = build_profile::BuildProfile::detect();
+                let num_jobs = num_jobs.map_or_else(|| profile.default_jobs(), NonZeroUsize::get);
                 #[cfg(windows)]
                 elevation::require_unelevated()?;
                 let root = change_root_update_targets(&mut target)?;
@@ -608,6 +620,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                                 skip_scan,
                             )
                         })?;
+                        cancellation::check()?;
                         BuildTimings::measure(&mut build_timings.parse, || {
                             // Refresh producers outside the requested targets before selecting rules.
                             let tupfiles = get_modified_tupfiles(&connection_pool, &[])?;
@@ -618,17 +631,20 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                                 keep_going,
                             )
                         })?;
+                        cancellation::check()?;
                         let exec_options = execute::ExecOptions {
                             keep_going,
                             verbose: args.verbose,
                             num_jobs,
+                            profile,
                             previous_mean_rule_time,
                             term_progress: TermProgress::new("Executing "),
                             timeout: Duration::from_secs(timeout),
                         };
                         BuildTimings::measure(&mut build_timings.targets, || {
                             execute::execute_targets(&connection_pool, &target, root, &exec_options, install)
-                        })
+                        })?;
+                        cancellation::check()
                     })();
 
                     let status = if result.is_ok() { "success" } else { "failed" };
@@ -754,10 +770,12 @@ fn scan_for_modified_tupfiles(
     term_progress: &TermProgress,
     skip_scan: bool,
 ) -> Result<()> {
+    cancellation::check()?;
     if !skip_scan {
         scan::scan_root(root, connection_pool.clone(), term_progress)
             .wrap_err("Scan failed while preparing modified tupfiles list")?;
     }
+    cancellation::check()?;
     term_progress.finish_main("Finished scanning");
     Ok(())
 }
@@ -766,6 +784,7 @@ fn get_modified_tupfiles(
     connection_pool: &TupConnectionPool,
     targets: &[String],
 ) -> Result<Vec<Node>> {
+    cancellation::check()?;
     let mut conn = connection_pool
         .get()
         .wrap_err("Failed to get database connection from pool")?;
@@ -788,6 +807,7 @@ fn scan_and_get_all_tupfiles(
         scan::scan_root(root.as_path(), pool.clone(), &term_progress)
             .wrap_err("Scan failed while gathering all tupfiles")?;
     }
+    cancellation::check()?;
     term_progress.finish_main("Finished scanning");
     parse::gather_tupfiles(
         pool.get()

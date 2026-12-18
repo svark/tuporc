@@ -15,6 +15,25 @@ During a build, Tuporc shows one progress indicator and prints each completed
 rule and its output above it. Failed rules include the working directory,
 command, and failure reason. Redirected output includes the same details.
 
+### Choosing the default job count
+
+Builds and installs default to the smaller of the available logical CPU count
+and the number of 3.5 GiB jobs that fit in usable RAM. Tuporc reserves 2 GiB
+for the system and other processes and uses Linux cgroup limits when present.
+The default allows at least one job. Pass `-j` to set the global job count.
+If Tuporc cannot determine available RAM, it uses the CPU count.
+
+### Limiting concurrency for a Tupfile
+
+Set `TUP_MAX_PARALLEL := 4` in a Tupfile to allow at most four jobs from
+that Tupfile at once, including rules from its includes and Lua scripts.
+The global `-j` limit and any per-rule limits still apply. Other Tupfiles
+can use the remaining global slots.
+
+Set `TUP_JOB_MEMORY_MIB := 6144` for a memory-based limit. Tuporc divides the
+current machine's usable RAM by the estimate and allows at least one job.
+When both Tupfile settings are present, the smaller limit applies.
+
 ### Limiting concurrency for a rule
 
 Put `.MAXPARALLEL n` immediately above a rule, with `n` a positive integer.

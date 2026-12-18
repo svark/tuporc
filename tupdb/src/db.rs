@@ -34,6 +34,28 @@ const RULE_PARALLELISM_SCHEMA: &str = "
         DELETE FROM RuleParallelism WHERE rule_id = OLD.id OR tupfile_id = OLD.id;
     END;";
 
+const TUPFILE_PARALLELISM_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS TupfileParallelism (
+        tupfile_id INTEGER PRIMARY KEY REFERENCES Node(id) ON DELETE CASCADE,
+        max_jobs INTEGER NOT NULL CHECK (max_jobs BETWEEN 1 AND 4294967295)
+    );
+    CREATE TRIGGER IF NOT EXISTS RemoveTupfileParallelism AFTER DELETE ON Node
+    WHEN OLD.type = 5
+    BEGIN
+        DELETE FROM TupfileParallelism WHERE tupfile_id = OLD.id;
+    END;";
+
+const TUPFILE_JOB_MEMORY_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS TupfileJobMemory (
+        tupfile_id INTEGER PRIMARY KEY REFERENCES Node(id) ON DELETE CASCADE,
+        memory_mib INTEGER NOT NULL CHECK (memory_mib BETWEEN 1 AND 4294967295)
+    );
+    CREATE TRIGGER IF NOT EXISTS RemoveTupfileJobMemory AFTER DELETE ON Node
+    WHEN OLD.type = 5
+    BEGIN
+        DELETE FROM TupfileJobMemory WHERE tupfile_id = OLD.id;
+    END;";
+
 #[derive(Clone, Copy)]
 pub struct RuleParallelism {
     pub group_id: i64,
@@ -534,6 +556,8 @@ pub fn init_db() -> DbResult<()> {
         })?;
     conn.execute_batch(include_str!("sql/install.sql"))?;
     conn.execute_batch(RULE_PARALLELISM_SCHEMA)?;
+    conn.execute_batch(TUPFILE_PARALLELISM_SCHEMA)?;
+    conn.execute_batch(TUPFILE_JOB_MEMORY_SCHEMA)?;
     conn.execute_batch(include_str!("sql/parse_env.sql"))?;
     io_conn.execute_batch(include_str!("sql/dynio.sql"))
         .map_err(|e| {
@@ -799,10 +823,62 @@ pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     if !is_initialized(&conn, "RuleParallelism") {
         conn.execute_batch(RULE_PARALLELISM_SCHEMA)?;
     }
+    if !is_initialized(&conn, "TupfileParallelism") {
+        conn.execute_batch(TUPFILE_PARALLELISM_SCHEMA)?;
+    }
+    if !is_initialized(&conn, "TupfileJobMemory") {
+        conn.execute_batch(TUPFILE_JOB_MEMORY_SCHEMA)?;
+    }
     if !is_initialized(&conn, "TupfileParseEnv") {
         conn.execute_batch(include_str!("sql/parse_env.sql"))?;
     }
     Ok(pool)
+}
+
+pub fn set_tupfile_parallelism(
+    tx: &TupTransaction<'_>,
+    tupfile_id: i64,
+    max_jobs: Option<NonZeroU32>,
+) -> DbResult<()> {
+    if let Some(max_jobs) = max_jobs {
+        tx.prepare_cached(
+            "INSERT INTO TupfileParallelism (tupfile_id, max_jobs) VALUES (?1, ?2)
+             ON CONFLICT(tupfile_id) DO UPDATE SET max_jobs = excluded.max_jobs",
+        )?.execute((tupfile_id, max_jobs.get()))?;
+    } else {
+        tx.prepare_cached("DELETE FROM TupfileParallelism WHERE tupfile_id = ?1")?
+            .execute([tupfile_id])?;
+    }
+    Ok(())
+}
+
+pub fn load_tupfile_parallelism(conn: &Connection) -> DbResult<HashMap<i64, NonZeroU32>> {
+    let mut select = conn.prepare("SELECT tupfile_id, max_jobs FROM TupfileParallelism")?;
+    let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn set_tupfile_job_memory(
+    tx: &TupTransaction<'_>,
+    tupfile_id: i64,
+    memory_mib: Option<NonZeroU32>,
+) -> DbResult<()> {
+    if let Some(memory_mib) = memory_mib {
+        tx.prepare_cached(
+            "INSERT INTO TupfileJobMemory (tupfile_id, memory_mib) VALUES (?1, ?2)
+             ON CONFLICT(tupfile_id) DO UPDATE SET memory_mib = excluded.memory_mib",
+        )?.execute((tupfile_id, memory_mib.get()))?;
+    } else {
+        tx.prepare_cached("DELETE FROM TupfileJobMemory WHERE tupfile_id = ?1")?
+            .execute([tupfile_id])?;
+    }
+    Ok(())
+}
+
+pub fn load_tupfile_job_memory(conn: &Connection) -> DbResult<HashMap<i64, NonZeroU32>> {
+    let mut select = conn.prepare("SELECT tupfile_id, memory_mib FROM TupfileJobMemory")?;
+    let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn replace_rule_parallelism(
