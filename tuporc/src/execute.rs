@@ -1200,6 +1200,9 @@ fn exec_nodes_to_run(
     #[cfg(not(windows))]
     let tracker = {
         let mut tracker = TraceSession::build(std::process::id(), trace_sender);
+        #[cfg(target_os = "linux")]
+        tracker.start_build_trace()?;
+        #[cfg(not(target_os = "linux"))]
         tracker.start_and_process()?;
         tracker
     };

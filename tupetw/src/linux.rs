@@ -54,6 +54,15 @@ impl DynDepTracker {
 
     /// Load and attach the embedded CO-RE programs before any children spawn.
     pub fn start_and_process(&mut self) -> Result<(), TraceError> {
+        self.start(false)
+    }
+
+    /// Require the tracing daemon for unprivileged build processes.
+    pub fn start_build_trace(&mut self) -> Result<(), TraceError> {
+        self.start(true)
+    }
+
+    fn start(&mut self, require_daemon: bool) -> Result<(), TraceError> {
         if self.session.is_some() || self.tracer.is_none() {
             return Err(TraceError::AlreadyRunning);
         }
@@ -65,6 +74,11 @@ impl DynDepTracker {
                 self.session = Some(Session::Remote(remote));
                 return Ok(());
             }
+        }
+        if require_daemon && daemon::effective_uid() != 0 {
+            return Err(TraceError::backend(
+                "Linux tracing daemon is not running. Start it with './build_tup.sh trace-daemon start' or ask an administrator to start it for your user.",
+            ));
         }
         self.start_local()
     }

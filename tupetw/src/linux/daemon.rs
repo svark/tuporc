@@ -28,7 +28,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_SESSIONS: usize = 16;
 
-fn effective_uid() -> u32 {
+pub(super) fn effective_uid() -> u32 {
     // SAFETY: geteuid has no arguments or memory effects in the caller.
     unsafe { libc::geteuid() }
 }
@@ -121,7 +121,11 @@ pub(super) fn connect() -> Result<Option<UnixStream>, TraceError> {
             stream.set_write_timeout(Some(IO_TIMEOUT))?;
             Ok(Some(stream))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(TraceError::backend(format!(
             "cannot connect to the Tuporc tracing daemon: {error}"
         ))),

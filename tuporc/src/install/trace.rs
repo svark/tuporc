@@ -171,6 +171,9 @@ pub(crate) fn run(
     #[cfg(not(windows))]
     let mut tracker = {
         let mut tracker = TraceSession::build(std::process::id(), tx);
+        #[cfg(target_os = "linux")]
+        tracker.start_build_trace()?;
+        #[cfg(not(target_os = "linux"))]
         tracker.start_and_process()?;
         tracker
     };
