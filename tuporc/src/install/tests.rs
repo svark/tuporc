@@ -26,6 +26,7 @@ fn project() -> Result<(Project, Connection)> {
         "../../../tupdb/src/sql/dirpathbuf_temptable.sql"
     ))?;
     db.execute_batch(include_str!("../../../tupdb/src/sql/install.sql"))?;
+    db.execute_batch(include_str!("../../../tupdb/src/sql/parse_env.sql"))?;
     db.execute_batch(crate::execute::VERIFIED_OUTPUT_SCHEMA)?;
     tupdb::db::reset_build_timings(&db, 2)?;
     db.execute_batch("INSERT INTO DirPathBuf VALUES(1,0,'.');
@@ -105,6 +106,27 @@ fn command<'a>(plan: &'a Plan, name: &str) -> &'a Command {
         .values()
         .find(|c| c.label.starts_with(name))
         .unwrap()
+}
+
+#[test]
+fn plan_uses_the_owners_saved_exports() -> Result<()> {
+    use tupdb::inserts::LibSqlInserts;
+    let (_root, db) = project()?;
+    let mut def = task("a");
+    def.env
+        .insert("TUP_INSTALL_TEST".into(), Some("configured".into()));
+    def.env.insert("REMOVED".into(), None);
+    let bindings = serde_json::to_string(&(&def.env, BTreeMap::<String, u64>::new()))?;
+    db.save_tupfile_parse_env(2, "{}", &bindings)?;
+    reconcile(&db, 2, 2, std::slice::from_ref(&def))?;
+    let plan = Plan::load(&db)?;
+    let cmd = command(&plan, "a");
+    assert_eq!(cmd.env, def.env);
+    assert_eq!(
+        cmd.fingerprint,
+        fingerprint(&cmd.dir, "script", true, false, &def.env)
+    );
+    Ok(())
 }
 
 #[test]
@@ -240,8 +262,25 @@ fn replay_failed_repair_conflicts_and_retirement() -> Result<()> {
 }
 
 #[test]
+fn cyclic_install_definitions_report_the_predecessor() -> Result<()> {
+    let (_root, db) = project()?;
+    let mut a = task("a");
+    let mut b = task("b");
+    a.predecessors.push("b".into());
+    b.predecessors.push("a".into());
+    reconcile(&db, 2, 2, &[a, b])?;
+    let message = protect_manifests(&db).unwrap_err().to_string();
+    assert!(message.contains("Cyclic install dependency"), "{message}");
+    assert!(
+        message.ends_with("requires ::a") || message.ends_with("requires ::b"),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[test]
 fn scheduler_waits_for_build_and_runs_named_predecessors_once() -> Result<()> {
-    use crate::execute::{prepare_for_execution, rule_is_requested};
+    use crate::execute::prepare_for_execution;
     let (root, db) = project()?;
     let mut alias = task("alias");
     alias.predecessors.push("runtime".into());
@@ -254,9 +293,9 @@ fn scheduler_waits_for_build_and_runs_named_predecessors_once() -> Result<()> {
     };
     let update = |fail: bool| -> Result<Vec<String>> {
         let plan = Plan::load(&db)?;
-        let (dag, nodes) = prepare_for_execution(pool.clone(), &options.term_progress, &plan)?;
-        let targets = HashSet::from([command(&plan, "alias").task]);
-        let selected = |id| rule_is_requested(id, &targets, &nodes, &dag);
+        let dag = prepare_for_execution(pool.clone(), &options.term_progress, &plan)?;
+        let requested = dag.prerequisites(HashSet::from([command(&plan, "alias").task]));
+        let selected = |id| requested.contains(&id);
         let mut executed = Vec::new();
         let rules = if fail {
             vec![Node::new_rule(
@@ -276,7 +315,6 @@ fn scheduler_waits_for_build_and_runs_named_predecessors_once() -> Result<()> {
             &[],
             &options,
             &dag,
-            &nodes,
             selected,
             rules,
             |_| bail!("regular build failed"),

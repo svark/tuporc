@@ -31,9 +31,11 @@ use tupparser::buffers::{GlobPath, InputResolvedType, MatchingPath, NormalPath, 
 use tupparser::buffers::{OutputHolder, PathBuffers};
 use tupparser::decode::{DirSearcher, OutputHandler, PathDiscovery, PathSearcher};
 use tupparser::errors::Error;
-use tupparser::transform::{compute_dir_hash, compute_hash, parse_env_signature, StatementsToResolve};
+use tupparser::transform::{
+    compute_dir_hash, compute_hash, parse_env_signature, ExportedEnv, StatementsToResolve,
+};
 use tupparser::{
-    EnvDescriptor, GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RuleDescriptor,
+    GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RuleDescriptor,
     RuleRefDescriptor, TaskDescriptor, TupPathDescriptor,
 };
 use tupparser::{ParsedTupfile, ReadWriteBufferObjects, ResolvedRules, TupParser};
@@ -51,7 +53,6 @@ pub struct CrossRefMaps {
     // rule id and the corresponding db id, parent id
     tup_id: BiMap<TupPathDescriptor, (i64, i64)>,
     // tup id and the corresponding db id, parent id
-    env_id: BiMap<EnvDescriptor, i64>, // env id and the corresponding db id
     // task id and the corresponding db id, parent id
     task_id: BiMap<TaskDescriptor, (i64, i64)>,
 }
@@ -67,7 +68,6 @@ pub(crate) enum NodeToInsert {
     Tup(TupPathDescriptor),
     Group(GroupPathDescriptor),
     GeneratedFile(PathDescriptor, SrcId, Option<String>),
-    Env(EnvDescriptor),
     Task(TaskDescriptor),
     InputFile(PathDescriptor, Option<String>),
     Glob(GlobPathDescriptor, TupPathDescriptor, Option<String>),
@@ -104,7 +104,6 @@ impl NodeToInsert {
                 .get_path(p)
                 .file_name()
                 .to_string(),
-            NodeToInsert::Env(e) => read_write_buffer_objects.get_env_name(e),
             NodeToInsert::Task(t) => read_write_buffer_objects.get_task(t).to_string(),
             NodeToInsert::InputFile(p, _) => read_write_buffer_objects
                 .get_path(p)
@@ -132,7 +131,6 @@ impl NodeToInsert {
             NodeToInsert::Tup(t) => t.to_u64() as i64,
             NodeToInsert::Group(g) => g.to_u64() as i64,
             NodeToInsert::GeneratedFile(p, _, _) => p.to_u64() as i64,
-            NodeToInsert::Env(e) => e.to_u64() as i64,
             NodeToInsert::Task(t) => t.to_u64() as i64,
             NodeToInsert::InputFile(p, _) => p.to_u64() as i64,
             NodeToInsert::Glob(g, _, _) => g.to_u64() as i64,
@@ -148,7 +146,6 @@ impl NodeToInsert {
             NodeToInsert::Tup(_) => TupF,
             NodeToInsert::Group(_) => Group,
             NodeToInsert::GeneratedFile(_, _, _) => GenF,
-            NodeToInsert::Env(_) => Env,
             NodeToInsert::Task(_) => Task,
             NodeToInsert::InputFile(path, _)
                 if path.get_path_ref().as_path().file_name()
@@ -220,7 +217,6 @@ impl NodeToInsert {
                 }
                 display
             }
-            NodeToInsert::Env(e) => read_write_buffer_objects.get_env_value(e),
             _ => "".to_string(),
         }
     }
@@ -242,7 +238,6 @@ impl NodeToInsert {
             NodeToInsert::Tup(t) => read_write_buffer_objects.get_tup_parent_id(t),
             NodeToInsert::Group(g) => read_write_buffer_objects.get_group_parent_id(g),
             NodeToInsert::GeneratedFile(p, _, _) => read_write_buffer_objects.get_parent_id(p),
-            NodeToInsert::Env(_) => PathDescriptor::default(),
             NodeToInsert::Task(t) => read_write_buffer_objects.get_task(t).get_parent_id(),
             NodeToInsert::InputFile(p, _) => read_write_buffer_objects.get_parent_id(p),
             NodeToInsert::Glob(g, _, _) => read_write_buffer_objects.get_glob_prefix(g),
@@ -347,6 +342,7 @@ impl NodeToInsert {
             _ => 0,
         };
         Ok(match self.get_row_type() {
+            Env => unreachable!("exports belong to the Tupfile"),
             DirGen | Dir | Excluded => Node::new(
                 self.get_id(),
                 parent_id,
@@ -372,12 +368,6 @@ impl NodeToInsert {
                     self.get_srcid(crossref, read_write_buffer_objects)?, // at this point we know that rules have been inserted it is generated
                 )
             }
-            Env => Node::new_env(
-                self.get_id(),
-                parent_id,
-                self.get_name(read_write_buffer_objects),
-                self.get_display_str(read_write_buffer_objects),
-            ),
             Group => Node::new_grp(
                 self.get_id(),
                 parent_id,
@@ -407,9 +397,6 @@ impl NodeToInsert {
             }
             NodeToInsert::GeneratedFile(p, _, _) => {
                 crossref.add_path_xref(p.clone(), id, parid);
-            }
-            NodeToInsert::Env(e) => {
-                crossref.add_env_xref(e.clone(), id);
             }
             NodeToInsert::Task(t) => {
                 crossref.add_task_xref(t.clone(), id, parid);
@@ -476,14 +463,6 @@ impl CrossRefMaps {
         self.get_tup_db_id(r)
             .ok_or_else(|| eyre!("tup {} not found in crossref", r))
     }
-    fn get_env_db_id(&self, e: &EnvDescriptor) -> Option<i64> {
-        self.env_id.get_by_left(e).copied()
-    }
-
-    pub fn get_env_db_id_ok(&self, e: &EnvDescriptor) -> Result<i64> {
-        self.get_env_db_id(e)
-            .ok_or_else(|| eyre!("env {} not found in crossref", e))
-    }
     fn get_glob_db_id(&self, s: &GlobPathDescriptor) -> Option<(i64, i64)> {
         self.path_id.get_by_left(&s).copied()
     }
@@ -499,10 +478,6 @@ impl CrossRefMaps {
     pub fn add_group_xref(&mut self, g: GroupPathDescriptor, db_id: i64, par_db_id: i64) {
         self.group_id.insert(g, (db_id, par_db_id));
     }
-    pub fn add_env_xref(&mut self, e: EnvDescriptor, db_id: i64) {
-        self.env_id.insert(e, db_id);
-    }
-
     pub fn add_path_xref(&mut self, p: PathDescriptor, db_id: i64, par_db_id: i64) {
         self.path_id.insert(p, (db_id, par_db_id));
     }
@@ -1074,12 +1049,6 @@ fn insert_link(
             let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
             insert(group_id.0, rule_id.0, false.into(), tup_id, Rule)?;
         }
-        Link::EnvToRule(env, rd, td) => {
-            let env_id = crossref.get_env_db_id_ok(&env)?;
-            let rule_id = crossref.get_rule_db_id_ok(&rd)?;
-            let tup_id = crossref.get_tup_db_id_ok(&td)?.0;
-            insert(env_id, rule_id.0, true.into(), tup_id, Rule)?;
-        }
         Link::TupfileToTupfile(pd, tup_desc) => {
             let tupfile_id = crossref.get_tup_db_id_ok(&tup_desc)?;
             let tupfile_read_id = crossref.get_path_db_id_ok(&pd)?;
@@ -1167,9 +1136,6 @@ fn add_links_from_to_rules_and_groups(
         for s in rl.get_sources() {
             link_collector.add_input_to_rule_link(s, rd, &tup_desc);
             link_collector.add_group_to_rule_link(s, rd, &tup_desc);
-        }
-        for env in rl.get_env_list().iter() {
-            link_collector.add_env_to_rule_link(&env, rd, &tup_desc);
         }
     }
 }
@@ -1485,7 +1451,7 @@ struct TupBuildGraphSnapshot {
     install_tasks: Vec<tupparser::transform::InstallTask>,
     rule_limits: Vec<(RuleDescriptor, RuleRefDescriptor, std::num::NonZeroU32)>,
     tup_id: TupPathDescriptor,
-    envs_to_insert: HashSet<EnvDescriptor>,
+    exports: String,
     nodes_to_insert: Vec<NodeToInsert>,
     link_collector: LinkCollector,
     parse_env: String,
@@ -1497,7 +1463,7 @@ impl TupBuildGraphSnapshot {
         install_tasks: Vec<tupparser::transform::InstallTask>,
         rule_limits: Vec<(RuleDescriptor, RuleRefDescriptor, std::num::NonZeroU32)>,
         tup_id: TupPathDescriptor,
-        envs_to_insert: HashSet<EnvDescriptor>,
+        exports: String,
         nodes_to_insert: Vec<NodeToInsert>,
         link_collector: LinkCollector,
         parse_env: String,
@@ -1508,7 +1474,7 @@ impl TupBuildGraphSnapshot {
             install_tasks,
             rule_limits,
             tup_id,
-            envs_to_insert,
+            exports,
             nodes_to_insert,
             link_collector,
             parse_env,
@@ -1518,9 +1484,6 @@ impl TupBuildGraphSnapshot {
     }
     fn get_tup_id(&self) -> &TupPathDescriptor {
         &self.tup_id
-    }
-    fn get_envs_to_insert(&self) -> &HashSet<EnvDescriptor> {
-        &self.envs_to_insert
     }
     fn get_nodes_to_insert(&self) -> &Vec<NodeToInsert> {
         &self.nodes_to_insert
@@ -1563,6 +1526,38 @@ fn collect_db_insertions(
     Ok(())
 }
 
+fn encode_exports(parsed: &ParsedTupfile) -> Result<String> {
+    if parsed.exports.is_empty() {
+        return Ok(String::new());
+    }
+    // Keep only fingerprints for values inherited unchanged from the launcher.
+    let mut inherited = BTreeMap::new();
+    let mut overrides = parsed.exports.clone();
+    overrides.retain(|name, value| {
+        if let (Some(value), Some(Some(signature))) = (value, parsed.env_inputs.get(name)) {
+            if std::env::var(name).as_ref() == Ok(value) {
+                inherited.insert(name.clone(), *signature);
+                return false;
+            }
+        }
+        true
+    });
+    Ok(serde_json::to_string(&(overrides, inherited))?)
+}
+
+pub(crate) fn load_exports(db: &rusqlite::Connection, owner: i64) -> Result<ExportedEnv> {
+    let Some(bindings) = db.fetch_tupfile_exports(owner)?.filter(|v| !v.is_empty()) else {
+        return Ok(ExportedEnv::new());
+    };
+    let (mut exports, inherited): (ExportedEnv, BTreeMap<String, u64>) =
+        serde_json::from_str(&bindings)?;
+    for name in inherited.into_keys() {
+        let value = std::env::var(&name).unwrap_or_default();
+        exports.insert(name, Some(value));
+    }
+    Ok(exports)
+}
+
 fn graph_snapshot(
     conn_ref: &TupConnectionRef,
     parsed: ParsedTupfile,
@@ -1570,7 +1565,8 @@ fn graph_snapshot(
     poisoned: &Arc<AtomicBool>,
 ) -> Result<TupBuildGraphSnapshot> {
     let resolved_rules = &parsed.rules;
-    let (envs_to_insert, mut nodes) = collect_nodes_to_insert(&rwbufs, &parsed, poisoned)?;
+    let mut nodes = collect_nodes_to_insert(&rwbufs, &parsed, poisoned)?;
+    let exports = encode_exports(&parsed)?;
 
     for node in nodes.iter_mut() {
         node.force_save_hash(conn_ref, rwbufs.get());
@@ -1591,7 +1587,7 @@ fn graph_snapshot(
             ))
         }).collect(),
         resolved_rules.get_tupid().clone(),
-        envs_to_insert,
+        exports,
         nodes,
         link_collector,
         serde_json::to_string(&parsed.env_inputs)?,
@@ -1781,7 +1777,6 @@ where
                     crossref,
                     &rwbufs,
                     &tup_id,
-                    tup_link_info.get_envs_to_insert(),
                     &tup_link_info.get_nodes_to_insert(),
                 )?;
                 let (dbid, _) = crossref
@@ -1806,7 +1801,7 @@ where
                 tupdb::db::replace_rule_parallelism(tx, dbid, &rule_limits)?;
                 tupdb::db::set_tupfile_parallelism(tx, dbid, tup_link_info.max_parallel)?;
                 tupdb::db::set_tupfile_job_memory(tx, dbid, tup_link_info.job_memory_mib)?;
-                tx.save_tupfile_parse_env(dbid, &tup_link_info.parse_env)?;
+                tx.save_tupfile_parse_env(dbid, &tup_link_info.parse_env, &tup_link_info.exports)?;
                 crate::install::reconcile(tx, dbid, generation, &tup_link_info.install_tasks)?;
                 insert_links(tx, generation, &tup_id, crossref, tup_link_info.get_links())
                     .wrap_err_with(|| format!("Inserting links for {}", tup_id))?;
@@ -1887,13 +1882,12 @@ fn insert_nodes_wrapper(
     crossref: &mut CrossRefMaps,
     rwbufs: &ReadWriteBufferObjects,
     tup_id: &TupPathDescriptor,
-    envs_to_insert: &HashSet<EnvDescriptor>,
     nodes: &Vec<NodeToInsert>,
 ) -> Result<(), Report> {
     if nodes.is_empty() {
         return Ok(());
     }
-    insert_nodes(tx, rwbufs, crossref, nodes, envs_to_insert).wrap_err_with(|| {
+    insert_nodes(tx, rwbufs, crossref, nodes).wrap_err_with(|| {
         format!(
             "Inserting nodes for {}",
             rwbufs.get_tup_path(tup_id).as_path().display()
@@ -2113,7 +2107,6 @@ struct Collector {
     nodes_to_insert: Vec<NodeToInsert>,
     unique_rule_check: HashMap<String, RuleRefDescriptor>,
     read_write_buffer_objects: ReadWriteBufferObjects,
-    processed_envs: HashSet<EnvDescriptor>,
 }
 // Various types of links that are inserted into db
 
@@ -2124,7 +2117,6 @@ enum Link {
     RuleToOutput(RuleDescriptor, PathDescriptor, TupPathDescriptor),
     OutputToGroup(PathDescriptor, GroupPathDescriptor, TupPathDescriptor),
     GroupToRule(GroupPathDescriptor, RuleDescriptor, TupPathDescriptor),
-    EnvToRule(EnvDescriptor, RuleDescriptor, TupPathDescriptor),
     TupfileToTupfile(PathDescriptor, TupPathDescriptor),
     GlobToTupfile(GlobPathDescriptor, TupPathDescriptor),
     TupfileToRule(TupPathDescriptor, RuleDescriptor),
@@ -2147,9 +2139,6 @@ impl Display for Link {
             }
             Link::GroupToRule(g, r, _) => {
                 write!(f, "GroupToRule({}->{})", g, r)
-            }
-            Link::EnvToRule(e, r, _) => {
-                write!(f, "EnvToRule({}->{})", e, r)
             }
             Link::TupfileToTupfile(t0, t2) => {
                 write!(f, "TupfileToTupfile({}->{})", t0, t2)
@@ -2232,15 +2221,6 @@ impl LinkCollector {
             tup_desc.clone(),
         ));
     }
-    pub(crate) fn add_env_to_rule_link(
-        &mut self,
-        e: &EnvDescriptor,
-        rd: &RuleDescriptor,
-        tup_desc: &TupPathDescriptor,
-    ) {
-        self.links
-            .insert(Link::EnvToRule(e.clone(), rd.clone(), tup_desc.clone()));
-    }
     pub(crate) fn add_tupfile_to_tupfile_link(
         &mut self,
         t: &PathDescriptor,
@@ -2290,7 +2270,6 @@ impl Collector {
             processed_groups: Default::default(),
             processed_outputs: Default::default(),
             nodes_to_insert: Vec::new(),
-            processed_envs: HashSet::new(),
             //existing_nodeids: BTreeSet::new(),
             unique_rule_check: HashMap::new(),
             read_write_buffer_objects,
@@ -2345,11 +2324,6 @@ impl Collector {
     }
     fn collect_task(&mut self, p: &TaskDescriptor, _hash: Option<String>) {
         self.nodes_to_insert.push(NodeToInsert::Task(p.clone()));
-    }
-    fn add_env(&mut self, p: &EnvDescriptor) {
-        if self.processed_envs.insert(p.clone()) {
-            self.nodes_to_insert.push(NodeToInsert::Env(p.clone()));
-        }
     }
 
     fn add_input_for_insert(&mut self, resolved_input: &InputResolvedType, id: TupPathDescriptor) {
@@ -2435,7 +2409,6 @@ fn insert_nodes(
     read_write_buf: &ReadWriteBufferObjects,
     crossref: &mut CrossRefMaps,
     nodes: &[NodeToInsert],
-    envs_to_insert: &HashSet<EnvDescriptor>,
 ) -> Result<()> {
     let parent_descriptors = nodes
         .iter()
@@ -2476,23 +2449,6 @@ fn insert_nodes(
         }
     }
 
-    for env_var in envs_to_insert.iter() {
-        let env_val = env_var.get_val_str();
-        let key = env_var.get_key_str();
-        match tx.upsert_env_var(key, env_val) {
-            Ok(ups) => {
-                let env_id = ups.get_id();
-                crossref.add_env_xref(env_var.clone(), env_id);
-                if !ups.is_unchanged() {
-                    tx.mark_modified(env_id, &Env)?;
-                }
-                tx.mark_present(env_id, &Env)?;
-            }
-            Err(e) => {
-                log::warn!("Error while inserting env var: {:?}", e);
-            }
-        }
-    }
     check_cancel()
 }
 
@@ -2500,9 +2456,8 @@ fn collect_nodes_to_insert(
     read_write_buf: &ReadWriteBufferObjects,
     parsed: &ParsedTupfile,
     poisoned: &Arc<AtomicBool>,
-) -> Result<(HashSet<EnvDescriptor>, Vec<NodeToInsert>)> {
+) -> Result<Vec<NodeToInsert>> {
     let resolved_rules = &parsed.rules;
-    let mut envs_to_insert = HashSet::new();
 
     // collect all unadded groups and add them in a single transaction.
     let mut nodes: Vec<_> = {
@@ -2516,8 +2471,6 @@ fn collect_nodes_to_insert(
                     collector.add_input_for_insert(s, tupid.clone());
                 }
                 collector.add_task_node(rd, None);
-                let env_desc = resolvedtask.get_env_list();
-                envs_to_insert.extend(env_desc.iter());
             }
         }
 
@@ -2547,14 +2500,11 @@ fn collect_nodes_to_insert(
             for p in rl.get_excluded_targets() {
                 collector.add_excluded(p.clone())
             }
-            for env in rl.get_env_list().iter() {
-                collector.add_env(&env);
-            }
         }
         check_cancel()?;
         if poisoned.load(Ordering::SeqCst) {
             log::error!("Collecting nodes to insert cancelled");
-            return Ok((HashSet::new(), Vec::new()));
+            return Ok(Vec::new());
         }
         collector.nodes()
     };
@@ -2574,7 +2524,7 @@ fn collect_nodes_to_insert(
             a.get_type().cmp(&b.get_type())
         }
     });
-    Ok((envs_to_insert, nodes))
+    Ok(nodes)
 }
 
 fn insert_node(

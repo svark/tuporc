@@ -2,6 +2,7 @@ use crate::db::RowType::{DirGen, GenF};
 use crate::deletes::LibSqlDeletes;
 use crate::error::{AnyError, DbResult, WrapError};
 use crate::inserts::LibSqlInserts;
+use crate::install_definitions::Tupinstall_definitionsSql;
 use crate::queries::LibSqlQueries;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::TransactionBehavior::Deferred;
@@ -819,6 +820,8 @@ pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     let conn = pool.get()?;
     if !is_initialized(&conn, "InstallTask") {
         conn.execute_batch(include_str!("sql/install.sql"))?;
+    } else if conn.has_legacy_install_owner_id(|row| row.get(0))? {
+        conn.rename_install_task_srcid()?;
     }
     if !is_initialized(&conn, "RuleParallelism") {
         conn.execute_batch(RULE_PARALLELISM_SCHEMA)?;
@@ -829,7 +832,7 @@ pub fn start_tup_connection(pool_size: u32) -> DbResult<TupConnectionPool> {
     if !is_initialized(&conn, "TupfileJobMemory") {
         conn.execute_batch(TUPFILE_JOB_MEMORY_SCHEMA)?;
     }
-    if !is_initialized(&conn, "TupfileParseEnv") {
+    if !is_initialized(&conn, "TupfileExports") {
         conn.execute_batch(include_str!("sql/parse_env.sql"))?;
     }
     Ok(pool)

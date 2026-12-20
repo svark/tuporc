@@ -20,7 +20,7 @@ Format for sql statements:
 
 generate_prepared_statements!("sql/inserts.sql");
 pub trait LibSqlInserts {
-    fn save_tupfile_parse_env(&self, tupfile: i64, inputs: &str) -> DbResult<()>;
+    fn save_tupfile_parse_env(&self, tupfile: i64, inputs: &str, exports: &str) -> DbResult<()>;
     fn insert_node(&self, n: &Node) -> DbResult<i64>;
     fn insert_node_compact(&self, n: &Node) -> DbResult<i64>;
     fn upsert_env_var(&self, name: &str, value: &str) -> DbResult<UpsertStatus>;
@@ -119,8 +119,15 @@ impl UpsertStatus {
 }
 
 impl LibSqlInserts for Connection {
-    fn save_tupfile_parse_env(&self, tupfile: i64, inputs: &str) -> DbResult<()> {
+    fn save_tupfile_parse_env(&self, tupfile: i64, inputs: &str, exports: &str) -> DbResult<()> {
         self.save_parse_env(tupfile, inputs)?;
+        let previous = self.fetch_tupfile_exports(tupfile)?;
+        if previous.as_deref() != Some(exports) {
+            if previous.is_some() || !exports.is_empty() {
+                self.mark_export_dependents(tupfile)?;
+            }
+            self.save_export_bindings(tupfile, exports)?;
+        }
         Ok(())
     }
 

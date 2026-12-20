@@ -321,7 +321,6 @@ DELETE FROM Node WHERE id=:id AND type=10;
 -- name: cleanup_unused_install_records!
 DELETE FROM InstallRoot WHERE id NOT IN (SELECT root FROM InstallWatch);
 DELETE FROM InstallTask WHERE active=0 AND id NOT IN (SELECT task FROM InstallCommand);
-DELETE FROM InstallEnv WHERE task NOT IN (SELECT id FROM InstallTask);
 DELETE FROM InstallPredecessor WHERE task NOT IN (SELECT id FROM InstallTask);
 DELETE FROM Node WHERE type=10 AND name LIKE '&install/%' AND id NOT IN (SELECT id FROM InstallTask UNION SELECT id FROM InstallCommand);
 -- <eos>

@@ -28,6 +28,7 @@ pub struct OutputProducerConflict {
 }
 
 pub trait LibSqlQueries {
+    fn fetch_tupfile_exports(&self, tupfile: i64) -> DbResult<Option<String>>;
     fn fetch_output_producer_conflict(
         &self,
         tup_id: i64,
@@ -175,6 +176,10 @@ pub trait LibSqlQueries {
     fn for_each_link_with_origin<F>(&self, f: F) -> DbResult<()>
     where
         F: FnMut(i32, i32, bool) -> DbResult<()>;
+
+    fn for_each_build_graph_link<F>(&self, install_destinations: &str, f: F) -> DbResult<()>
+    where
+        F: FnMut(i32, i32) -> DbResult<()>;
 
     fn fetch_flags(&self, rule_id: i64) -> DbResult<String>;
 
@@ -478,6 +483,10 @@ impl LibSqlQueries for rusqlite::Connection {
         Ok(dirpath.into())
     }
 
+    fn fetch_tupfile_exports(&self, tupfile: i64) -> DbResult<Option<String>> {
+        Ok(self.fetch_export_bindings(tupfile, |row| row.get(0)).optional()?)
+    }
+
     fn fetch_env(&self, env: &str) -> DbResult<(i64, String)> {
         let (env_id, env_value) = self.fetch_env_value(env, |row| {
             let env_id: i64 = row.get(0)?;
@@ -707,6 +716,16 @@ impl LibSqlQueries for rusqlite::Connection {
             let observed: bool = row.get(2)?;
             f(from, to, observed).map_err(internal_sqlite_error)?;
             Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn for_each_build_graph_link<F>(&self, install_destinations: &str, mut f: F) -> DbResult<()>
+    where
+        F: FnMut(i32, i32) -> DbResult<()>,
+    {
+        self.for_each_build_graph_link_inner(install_destinations, |row| {
+            f(row.get(0)?, row.get(1)?).map_err(internal_sqlite_error)
         })?;
         Ok(())
     }

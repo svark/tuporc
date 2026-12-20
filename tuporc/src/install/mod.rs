@@ -7,10 +7,9 @@ pub(crate) use trace::run as trace_command;
 #[cfg(test)]
 mod tests;
 
+use crate::build_graph::BuildGraph;
 use crate::execute::ExecOptions;
-use bimap::BiHashMap;
 use eyre::{bail, eyre, Result, WrapErr};
-use incremental_topo::{IncrementalTopo, Node as Vertex};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,6 +18,7 @@ use tupdb::install_definitions::Tupinstall_definitionsSql;
 use tupdb::install_manifest::Tupinstall_manifestSql;
 use tupdb::install_plan::Tupinstall_planSql;
 use tupdb::queries::LibSqlQueries;
+use tupparser::transform::ExportedEnv;
 use xxhash_rust::xxh3::Xxh3;
 
 fn collect_rows<T>(
@@ -57,7 +57,7 @@ fn fingerprint(
     text: &str,
     quiet: bool,
     ignore: bool,
-    env: &BTreeMap<String, String>,
+    env: &ExportedEnv,
 ) -> String {
     let mut hash = Xxh3::new();
     let shell = tupcompat::shell(text);
@@ -70,7 +70,10 @@ fn fingerprint(
     }
     for (key, value) in env {
         field(&mut hash, key.as_bytes());
-        field(&mut hash, value.as_bytes());
+        match value {
+            Some(value) => field(&mut hash, value.as_bytes()),
+            None => field(&mut hash, &[0xff]),
+        }
     }
     format!("{:016x}", hash.digest())
 }
@@ -83,7 +86,7 @@ pub(crate) struct Command {
     text: String,
     quiet: bool,
     ignore: bool,
-    env: BTreeMap<String, String>,
+    env: ExportedEnv,
     fingerprint: String,
     copy: Option<copy::Copy>,
 }
@@ -94,7 +97,7 @@ pub(crate) struct Plan {
     // A task node represents completion, including for empty ordering points.
     anchors: HashMap<i64, String>,
     predecessors: HashMap<i64, Vec<i64>>,
-    pub edges: Vec<(i32, i32)>,
+    pub edges: Vec<(i64, i64)>,
     order: HashMap<i64, (String, String, i64)>,
     install_nodes: BTreeSet<i64>,
     retired: bool,
@@ -127,24 +130,16 @@ impl Plan {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             },
         )?;
-        for (task, dir, name, source) in tasks {
+        for (task, dir, name, source, srcid) in tasks {
             let deps = collect_rows(
                 |f| db.for_each_bound_install_predecessor(task, f),
                 |r| r.get::<_, i64>(0),
             )?;
-            let env: BTreeMap<String, String> = collect_rows(
-                |f| db.for_each_install_env_key(task, f),
-                |r| {
-                    let key: String = r.get(0)?;
-                    let value = std::env::var(&key).unwrap_or_default();
-                    Ok((key, value))
-                },
-            )?
-            .into_iter()
-            .collect();
+            let env = crate::parse::load_exports(db, srcid)?;
             let commands = collect_rows(
                 |f| db.for_each_planned_install_command(task, f),
                 |r| {
@@ -180,12 +175,12 @@ impl Plan {
                     },
                 );
                 for prev in before {
-                    plan.edges.push((prev as i32, id as i32));
+                    plan.edges.push((prev, id));
                 }
                 before = vec![id];
             }
             for prev in before {
-                plan.edges.push((prev as i32, task as i32));
+                plan.edges.push((prev, task));
             }
             plan.anchors.insert(task, format!("{dir}::{name}"));
             plan.order.insert(task, (dir, name, i64::MAX));
@@ -203,21 +198,24 @@ impl Plan {
         if !plan.commands.is_empty() {
             let products = collect_rows(
                 |f| db.for_each_generated_product(f),
-                |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?)),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )?;
             let watches = collect_rows(
                 |f| db.for_each_install_consumed_path(f),
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )?;
-            let mut consumers = HashMap::<PathBuf, Vec<i32>>::new();
+            let mut consumers = HashMap::<PathBuf, Vec<i64>>::new();
             for (cmd, path) in watches {
                 if plan.commands.contains_key(&cmd) {
-                    consumers.entry(path.into()).or_default().push(cmd as i32);
+                    consumers.entry(path.into()).or_default().push(cmd);
                 }
             }
             for (id, command) in &plan.commands {
                 if let Some(copy) = &command.copy {
-                    consumers.entry(copy.input_root().to_owned()).or_default().push(*id as i32);
+                    consumers
+                        .entry(copy.input_root().to_owned())
+                        .or_default()
+                        .push(*id);
                 }
             }
             for (producer, output) in products {
@@ -225,8 +223,10 @@ impl Plan {
                 for ancestor in path.strip_prefix(".").unwrap_or(path).ancestors() {
                     if let Some(commands) = consumers.get(ancestor) {
                         for &cmd in commands {
-                            if producer != cmd && plan.commands[&(cmd as i64)].copy.as_ref()
-                                .is_none_or(|copy| copy.consumes(path.strip_prefix(".").unwrap_or(path)))
+                            if producer != cmd
+                                && plan.commands[&cmd].copy.as_ref().is_none_or(|copy| {
+                                    copy.consumes(path.strip_prefix(".").unwrap_or(path))
+                                })
                             {
                                 plan.edges.push((producer, cmd));
                             }
@@ -244,15 +244,10 @@ impl Plan {
         self.order.contains_key(&id) || self.install_nodes.contains(&id)
     }
 
-    pub fn validate_build(
-        &self,
-        rules: &[Node],
-        dag: &IncrementalTopo,
-        nodes: &BiHashMap<i32, Vertex>,
-    ) -> Result<()> {
+    pub fn validate_build(&self, rules: &[Node], dag: &BuildGraph) -> Result<()> {
         if !self.install_nodes.is_empty() {
             let builds = rules.iter().map(Node::get_id).collect();
-            Self::dependencies(&self.install_nodes, &builds, dag, nodes)?;
+            Self::dependencies(&self.install_nodes, &builds, dag)?;
         }
         Ok(())
     }
@@ -260,16 +255,11 @@ impl Plan {
     fn dependencies(
         work: &BTreeSet<i64>,
         builds: &HashSet<i64>,
-        dag: &IncrementalTopo,
-        nodes: &BiHashMap<i32, Vertex>,
+        dag: &BuildGraph,
     ) -> Result<HashMap<i64, HashSet<i64>>> {
         let mut deps: HashMap<i64, HashSet<i64>> = HashMap::new();
         for &id in work {
-            let Some(n) = nodes.get_by_left(&(id as i32)) else {
-                continue;
-            };
-            for (_, v) in dag.descendants_unsorted(n)? {
-                let child = *nodes.get_by_right(&v).unwrap() as i64;
+            for child in dag.descendants(id) {
                 if builds.contains(&child) {
                     bail!("Regular rule {child} depends on install command {id}");
                 }
@@ -287,8 +277,7 @@ impl Plan {
         root: &Path,
         targets: &[String],
         opts: &ExecOptions,
-        dag: &IncrementalTopo,
-        nodes: &BiHashMap<i32, Vertex>,
+        dag: &BuildGraph,
         selected: impl Fn(i64) -> bool,
         rules: Vec<Node>,
         mut run_static: impl FnMut(Vec<Node>) -> Result<()>,
@@ -324,7 +313,7 @@ impl Plan {
         .into_iter()
         .collect();
         drop(db);
-        let deps = Self::dependencies(&work, &builds, dag, nodes)?;
+        let deps = Self::dependencies(&work, &builds, dag)?;
         if !regular.is_empty() {
             run_static(regular)?;
         }

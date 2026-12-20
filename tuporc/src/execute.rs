@@ -1,8 +1,8 @@
+use crate::build_graph::BuildGraph;
 use crate::eyre::WrapErr;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,12 +11,9 @@ use std::thread;
 use std::thread::yield_now;
 use std::time::{Duration, Instant};
 
-use bimap::hash::BiHashMap;
-use bimap::BiMap;
 use crossbeam::channel::{Receiver, Select, SelectedOperation};
 //use ex::shell;
 use eyre::{eyre, Report, Result};
-use incremental_topo::IncrementalTopo;
 use log::debug;
 use parking_lot::Mutex;
 use regex::Regex;
@@ -29,14 +26,15 @@ use tupetw::{EventHeader, EventType};
 use tupparser::buffers::{BufferObjects, PathBuffers};
 use tupparser::decode::decode_group_captures;
 use tupparser::statements::{Loc, TupLoc};
+use tupparser::transform::{apply_exports, ExportedEnv};
 use tupparser::TupPathDescriptor;
-use incremental_topo::Node as N;
 
 use crate::cancellation;
 use crate::parse::ConnWrapper;
 use crate::{TermProgress};
 use tupdb::db::RowType;
 use tupdb::db::RowType::Excluded;
+use tupdb::deletes::LibSqlDeletes;
 use tupdb::error::{AnyError, DbResult};
 use tupdb::inserts::LibSqlInserts;
 use tupdb::queries::{LibSqlQueries, TraceEvent};
@@ -116,207 +114,78 @@ impl PoisonedState {
         cancellation::requested() || self.poisoned.load(Ordering::SeqCst)
     }
 }
-use std::collections::{HashSet, VecDeque};
-/// Find one path `start -> ... -> goal` using only IncrementalTopo queries.
-///
-/// This is *debug-only* and can be expensive on big graphs because we don't have adjacency lists.
-/// Strategy:
-///  1) Candidate set = descendants(start) plus start
-///  2) Prune candidates to only those that can still reach `goal` (via contains_transitive_dependency)
-///  3) BFS where "neighbors(u)" are found by scanning `candidates` and testing contains_dependency(u,v)
-fn find_path_via_queries(
-    dag: &IncrementalTopo,
-    start: &N,
-    goal: &N,
-    max_candidates: usize,
-    max_bfs_visits: usize,
-) -> Option<Vec<N>> {
-    if start == goal {
-        return Some(vec![start.clone()]);
-    }
-
-    // Quick sanity: If there's no transitive path, there's nothing to reconstruct.
-    if !dag.contains_transitive_dependency(start, goal) {
-        return None;
-    }
-
-    // 1) Collect descendants(start)
-    let mut candidates: Vec<N> = Vec::new();
-    candidates.push(start.clone());
-
-    // descendants_unsorted yields (topo_rank, Node) pairs
-    if let Ok(it) = dag.descendants_unsorted(start) {
-        for (_rank, n) in it {
-            candidates.push(n);
-            if candidates.len() >= max_candidates {
-                break; // safety cap
-            }
-        }
-    }
-
-    // 2) Prune: keep only nodes that can still reach goal (or are goal)
-    //    This shrinks the scan space massively in many real graphs.
-    let mut pruned: Vec<N> = Vec::with_capacity(candidates.len());
-    for n in &candidates {
-        if n == goal || dag.contains_transitive_dependency(n, goal) {
-            pruned.push(n.clone());
-        }
-    }
-
-    let pruned_set: HashSet<N> = pruned.iter().copied().collect();
-
-    // 3) BFS with "neighbor discovery" by probing contains_dependency(u,v)
-    let mut q = VecDeque::new();
-    let mut parent: HashMap<N, N> = HashMap::new();
-
-    q.push_back(start);
-    parent.insert(*start, *start);
-
-    let mut visits = 0usize;
-
-    while let Some(u) = q.pop_front() {
-        visits += 1;
-        if visits > max_bfs_visits {
-            break;
-        }
-
-        // neighbors(u) = { v in pruned_set | direct edge u->v exists }
-        // contains_dependency checks direct edge existence
-        for v in &pruned {
-            if v == u || parent.contains_key(&v) {
-                continue;
-            }
-            if !pruned_set.contains(&v) {
-                continue;
-            }
-            if dag.contains_dependency(u, v) {
-                parent.insert(*v, *u);
-
-                if v == goal {
-                    // reconstruct path
-                    let mut path = vec![goal.clone()];
-                    let mut cur = goal;
-                    while cur != start {
-                        cur = &parent[cur];
-                        path.push(cur.clone());
-                    }
-                    path.reverse();
-                    return Some(path);
-                }
-
-                q.push_back(v);
-            }
-        }
-    }
-
-    None
-}
-
-/// Helper: call this when add_dependency(prec, succ) fails with CycleDetected.
-/// It prints the discovered cycle: succ -> ... -> prec -> succ
-fn print_cycle_on_failure(
-    dag: &IncrementalTopo,
-    prec: N,
-    succ: N,
-    bimap: BiHashMap<i32, incremental_topo::Node>,
-) -> String {
-    // If add_dependency(prec, succ) fails with CycleDetected, then succ reaches prec already.
-    // So we search succ -> ... -> prec.
-    let path = find_path_via_queries(dag, &succ, &prec, 200_000, 5_000_000);
-
-    let prec_db_id = bimap.get_by_right(&prec).cloned();
-    let succ_db_id = bimap.get_by_right(&succ).cloned();
-    match path {
-        Some(p) => {
-            let e1 = format!(" Adding edge prec -> succ would form a cycle:\n attempted edge: {:?} -> {:?}",
-                             prec_db_id, succ_db_id);
-            let e2 =
-            format!(
-                "  existing path:  {}",
-                p.iter().map(|n| format!("{}", bimap.get_by_right(n).unwrap_or(&0))).collect::<Vec<_>>().join(" -> ")
-            );
-            let e3 = format!(
-                "  full cycle:     {} -> {:?}",
-                p.iter().map(|n| format!("{}", bimap.get_by_right(n).unwrap_or(&0))).collect::<Vec<_>>().join(" -> "),
-                succ_db_id
-            );
-            e1 + &e2 + &e3
-        }
-        None => {
-            "CycleDetected reported, but failed to reconstruct a path (caps too small?).".to_string()
-        }
-    }
+fn cycle_error(term_progress: &TermProgress, cycle: Vec<i64>) -> Report {
+    term_progress.abandon(&term_progress.get_main(), "Cyclic dependency detected!");
+    let path = cycle
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    eyre!("Dependency links would form a cycle:\n  full cycle: {path}")
 }
 
 pub(crate) fn prepare_for_execution(
     connection_pool: TupConnectionPool,
     term_progress: &TermProgress,
     plan: &crate::install::Plan,
-) -> Result<(IncrementalTopo, BiHashMap<i32, incremental_topo::Node>)> {
-    let mut dag = IncrementalTopo::new();
-    let mut unique_node_ids = HashMap::new();
+) -> Result<BuildGraph> {
     term_progress.clear();
     term_progress.set_message("Preparing for execution");
     let mut conn = connection_pool.get()?;
-    let pbar = term_progress.get_main();
-    let mut observed_edges = Vec::new();
-    let mut cyclic_edges = Vec::new();
-    {
-        let mut add_edge = |x, y, observed| -> std::result::Result<(), AnyError> {
-            let from = *unique_node_ids.entry(x).or_insert_with(|| dag.add_node());
-            let to = *unique_node_ids.entry(y).or_insert_with(|| dag.add_node());
-            if dag.add_dependency(from, to).is_err() {
-                if observed {
-                    cyclic_edges.push((x, y));
-                    return Ok(());
-                }
-                term_progress.abandon(&pbar, "Cyclic dependency detected!");
-                let bimap = BiHashMap::from_iter(unique_node_ids.iter().map(|(&id, &node)| (id, node)));
-                return Err(AnyError::from(print_cycle_on_failure(&dag, from, to, bimap)));
-            }
-            term_progress.progress(&pbar);
-            Ok(())
-        };
+    let mut graph = BuildGraph::default();
+    let install_destinations: Vec<_> = plan.edges.iter().map(|&(_, to)| to).collect();
+    let install_destinations = serde_json::to_string(&install_destinations)?;
+    conn.for_each_build_graph_link(&install_destinations, |from, to| {
+        graph.add_edge(i64::from(from), i64::from(to));
+        Ok(())
+    })?;
+    for &(from, to) in &plan.edges {
+        graph.add_edge(from, to);
+    }
+    if graph.sort().is_ok() {
+        return Ok(graph);
+    }
 
-        conn.for_each_link_with_origin(|from, to, observed| {
-            if observed {
-                observed_edges.push((from, to));
-                Ok(())
-            } else {
-                add_edge(from, to, false)
-            }
-        })?;
-        for &(from, to) in &plan.edges {
-            add_edge(from, to, false)?;
+    // Replay competing observations in their original order using one database snapshot.
+    drop(graph);
+    let tx = conn.deferred_transaction()?;
+    let mut graph = BuildGraph::default();
+    tx.for_each_link_with_origin(|from, to, observed| {
+        if !observed {
+            graph.add_edge(i64::from(from), i64::from(to));
         }
-        for (from, to) in observed_edges {
-            if plan.contains(to as i64) || plan.contains(from as i64) {
-                add_edge(from, to, false)?;
-                continue;
-            }
-            add_edge(from, to, true)?;
-        }
+        Ok(())
+    })?;
+    for &(from, to) in &plan.edges {
+        graph.add_edge(from, to);
     }
-    if !cyclic_edges.is_empty() {
-        let tx = conn.transaction()?;
-        for (from, to) in &cyclic_edges {
-            tx.execute(
-                "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2
-                 AND srcid IS NULL AND is_sticky = 0 AND to_type IN (1, 10)",
-                (from, to),
-            )?;
+    graph
+        .sort()
+        .map_err(|cycle| cycle_error(term_progress, cycle))?;
+    let mut cyclic_edges = Vec::new();
+    tx.for_each_link_with_origin(|from, to, observed| {
+        if observed {
+            let (from, to) = (i64::from(from), i64::from(to));
+            if let Err(cycle) = graph.try_add_edge(from, to) {
+                if plan.contains(from) || plan.contains(to) {
+                    return Err(AnyError::from(cycle_error(term_progress, cycle).to_string()));
+                }
+                cyclic_edges.push((from, to));
+            }
         }
-        tx.commit()?;
-        for (from, to) in cyclic_edges {
-            log::warn!("Discarded observed input {from} -> {to} because it would create a dependency cycle");
-        }
+        Ok(())
+    })?;
+    graph
+        .sort()
+        .map_err(|cycle| cycle_error(term_progress, cycle))?;
+    for (from, to) in &cyclic_edges {
+        tx.delete_observed_input(*from, *to)?;
     }
-    Ok((
-        dag,
-        BiHashMap::<i32, incremental_topo::Node>::from_iter(
-            unique_node_ids.iter().map(|(x, y)| (*x, y.clone())),
-        ),
-    ))
+    tx.commit()?;
+    for (from, to) in cyclic_edges {
+        log::warn!("Discarded observed input {from} -> {to} because it would create a dependency cycle");
+    }
+    Ok(graph)
 }
 
 #[derive(Debug, Clone)]
@@ -365,8 +234,7 @@ pub(crate) fn execute_targets(
     } else {
         crate::install::Plan::build_only(&*connection_pool.get()?)?
     };
-    let (dag, node_bimap) =
-        prepare_for_execution(connection_pool.clone(), &exec_options.term_progress, &plan)?;
+    let dag = prepare_for_execution(connection_pool.clone(), &exec_options.term_progress, &plan)?;
 
     let tup_connection = connection_pool.get()?;
     let mut target_ids = get_target_ids(&tup_connection, &root, target)?;
@@ -375,11 +243,13 @@ pub(crate) fn execute_targets(
         // An install-only target must not pull sibling producers into a scoped build.
         target_ids.retain(|&id| !plan.contains(id));
     }
-    let selected = |id| {
-        (target.is_empty() || !target_ids.is_empty())
-            && (install || !plan.contains(id))
-            && rule_is_requested(id, &target_ids, &node_bimap, &dag)
+    let requested = if target_ids.is_empty() {
+        target_ids
+    } else {
+        dag.prerequisites(target_ids)
     };
+    let selected =
+        |id| (target.is_empty() || requested.contains(&id)) && (install || !plan.contains(id));
     reschedule_stale_presence_outputs(&tup_connection, &root, selected)?;
     let tup_connection_ref = tup_connection.as_ref();
     let conn_wrapper = ConnWrapper::new(&tup_connection_ref);
@@ -428,17 +298,26 @@ pub(crate) fn execute_targets(
     }
     drop(tup_connection);
     if !install {
-        plan.validate_build(&rule_nodes, &dag, &node_bimap)?;
+        plan.validate_build(&rule_nodes, &dag)?;
     }
     if plan.present() {
-        return plan.run(connection_pool, &root, target, exec_options, &dag, &node_bimap, selected,
-            rule_nodes, |batch| {
+        return plan.run(
+            connection_pool,
+            &root,
+            target,
+            exec_options,
+            &dag,
+            selected,
+            rule_nodes,
+            |batch| {
                 let io_conn = io_pool.get()?;
                 io_conn.reset_dynamic_io()?;
-                exec_nodes_to_run(connection_pool.clone(), batch, &node_bimap, &dag, &root, exec_options, io_conn)
-            }, crate::install::trace_command);
+                exec_nodes_to_run(connection_pool.clone(), batch, &dag, &root, exec_options, io_conn)
+            },
+            crate::install::trace_command,
+        );
     }
-    execute_rule_phases(rule_nodes, &node_bimap, &dag, |phase, rules| {
+    execute_rule_phases(rule_nodes, &dag, |phase, rules| {
         let io_conn = io_pool.get()?;
         if phase == RulePhase::Install {
             // Each trace session can reuse process IDs and generation numbers.
@@ -448,7 +327,6 @@ pub(crate) fn execute_targets(
         exec_nodes_to_run(
             connection_pool.clone(),
             rules,
-            &node_bimap,
             &dag,
             &root,
             exec_options,
@@ -465,8 +343,7 @@ enum RulePhase {
 
 fn execute_rule_phases(
     rules: Vec<Node>,
-    nodes: &BiHashMap<i32, N>,
-    dag: &IncrementalTopo,
+    dag: &BuildGraph,
     mut execute: impl FnMut(RulePhase, Vec<Node>) -> Result<()>,
 ) -> Result<()> {
     let (install, build): (Vec<_>, Vec<_>) = rules
@@ -475,16 +352,10 @@ fn execute_rule_phases(
 
     // A phase boundary must never reverse a dependency through a file or group.
     if !install.is_empty() && !build.is_empty() {
-        let consumers: HashMap<_, _> = build.iter().map(|r| (r.get_id() as i32, r)).collect();
+        let consumers: HashMap<_, _> = build.iter().map(|r| (r.get_id(), r)).collect();
         for producer in &install {
-            let Some(node) = nodes.get_by_left(&(producer.get_id() as i32)) else {
-                continue;
-            };
-            for (_, descendant) in dag.descendants_unsorted(node)? {
-                if let Some(consumer) = nodes
-                    .get_by_right(&descendant)
-                    .and_then(|id| consumers.get(id))
-                {
+            for descendant in dag.descendants(producer.get_id()) {
+                if let Some(consumer) = consumers.get(&descendant) {
                     return Err(eyre!(
                         "Regular rule '{}' depends on install rule '{}'",
                         rule_label(consumer),
@@ -502,24 +373,6 @@ fn execute_rule_phases(
         execute(RulePhase::Install, install)?;
     }
     Ok(())
-}
-
-pub(crate) fn rule_is_requested(
-    rule_id: i64,
-    targets: &HashSet<i64>,
-    rule_nodes: &BiHashMap<i32, N>,
-    dag: &IncrementalTopo,
-) -> bool {
-    if targets.is_empty() || targets.contains(&rule_id) {
-        return true;
-    }
-    rule_nodes.get_by_left(&(rule_id as i32)).is_some_and(|rule| {
-        targets.iter().any(|&target_id| {
-            rule_nodes
-                .get_by_left(&(target_id as i32))
-                .is_some_and(|target| dag.contains_transitive_dependency(rule, target))
-        })
-    })
 }
 
 // An observed write records a producer without granting ownership for cleanup.
@@ -967,6 +820,7 @@ fn stop_after_setup_error(child: &mut Child, error: &str) -> Report {
 
 fn execute_rule(
     rule_node: &Node,
+    exports: &ExportedEnv,
     dirpath: &Path,
     spawned_child_id_sender: &crossbeam::channel::Sender<u32>,
     declared_outputs: Vec<String>,
@@ -987,6 +841,7 @@ fn execute_rule(
     };
     let command_line = rule_node.get_name();
     let mut cmd = tupcompat::shell(command_line);
+    apply_exports(&mut cmd, exports);
     cmd.current_dir(dirpath);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -1074,8 +929,7 @@ struct TupfileJobSlots {
 fn exec_nodes_to_run(
     connection_pool: TupConnectionPool,
     mut valid_rules: Vec<Node>,
-    fwd_refs: &BiMap<i32, incremental_topo::Node>,
-    dag: &IncrementalTopo,
+    dag: &BuildGraph,
     root: &Path,
     exec_options: &ExecOptions,
     io_conn: TupConnection,
@@ -1101,42 +955,11 @@ fn exec_nodes_to_run(
     let (trace_sender, trace_receiver) = crossbeam::channel::unbounded();
     let (completed_child_id_sender, completed_child_id_receiver) = crossbeam::channel::unbounded();
     let (spawned_child_id_sender, spawned_child_id_receiver) = crossbeam::channel::unbounded();
-    let mut topo_order = HashMap::new();
-    let rule_ids = valid_rules
-        .iter()
-        .map(|r| r.get_id() as i32)
-        .collect::<std::collections::BTreeSet<i32>>();
-    for r in valid_rules.iter() {
-        let id = r.get_id() as i32;
-        // Rules without file links can still run in the first batch of their phase.
-        topo_order.entry(id).or_insert(0);
-        debug!("checking rule {} descendants in dag", id);
-        fwd_refs
-            .get_by_left(&id)
-            .map(|rule_node_in_dag| -> Result<()> {
-                dag.descendants_unsorted(rule_node_in_dag)
-                    .map(|x| {
-                        x.for_each(|(order, ref dag_node)| {
-                            let id = fwd_refs.get_by_right(dag_node).unwrap();
-                            if rule_ids.contains(id) {
-                                let o = topo_order.entry(*id).or_insert(order);
-                                if order.cmp(o) == std::cmp::Ordering::Greater {
-                                    *o = order;
-                                }
-                            }
-                        });
-                    })
-                    .expect(&*format!(
-                        "unable to sort rules to run from {}",
-                        rule_label(r)
-                    ));
-                Ok(())
-            });
-    }
+    let topo_order = dag.rule_batches(valid_rules.iter().map(Node::get_id));
     let mut batch_sizes = BTreeMap::new();
     for v in valid_rules.iter() {
         *batch_sizes
-            .entry(topo_order[&(v.get_id() as i32)])
+            .entry(topo_order[&v.get_id()])
             .or_insert(0usize) += 1;
     }
     let poisoned = PoisonedState::new(keep_going);
@@ -1162,17 +985,15 @@ fn exec_nodes_to_run(
             .eta(eta_jobs, state.pos() as usize)
             .unwrap_or_else(|| state.eta())
     });
-    valid_rules.sort_by(|x, y| {
-        let xid = x.get_id() as i32;
-        let yid = y.get_id() as i32;
-        topo_order
-            .get(&xid)
-            .unwrap()
-            .cmp(topo_order.get(&yid).unwrap())
-    });
+    valid_rules.sort_by_key(|rule| topo_order[&rule.get_id()]);
     let mut rule_paths = Vec::with_capacity(valid_rules.len());
+    let mut exports = HashMap::new();
     {
         for r in valid_rules.iter() {
+            let owner = r.get_srcid();
+            if let std::collections::hash_map::Entry::Vacant(entry) = exports.entry(owner) {
+                entry.insert(crate::parse::load_exports(&conn, owner)?);
+            }
             let path = conn.fetch_dirpath(r.get_dir()).map_err(|_| {
                 AnyError::from(format!(
                     "unable to fetch dirpath {} for rule: {}",
@@ -1331,6 +1152,7 @@ fn exec_nodes_to_run(
                 let (directory, declared_outputs) = &mut rule_paths[j];
                 match execute_rule(
                     rule_node,
+                    &exports[&tupfile],
                     directory,
                     &spawned_child_id_sender,
                     std::mem::take(declared_outputs),
@@ -2613,21 +2435,17 @@ mod execution_progress_tests {
 
     #[test]
     fn install_waits_for_all_build_rules_and_skips_failed_builds() {
-        let mut dag = IncrementalTopo::new();
-        let mut nodes = BiHashMap::new();
-        for id in 1..=4 {
-            nodes.insert(id, dag.add_node());
-        }
+        let mut dag = BuildGraph::default();
         // Build 1 produces file 2 for install 3. Build 4 is independent.
-        let node = |id| nodes.get_by_left(&id).unwrap();
-        dag.add_dependency(node(1), node(2)).unwrap();
-        dag.add_dependency(node(2), node(3)).unwrap();
+        dag.add_edge(1, 2);
+        dag.add_edge(2, 3);
+        dag.sort().unwrap();
         let rule = |id, flags: &str| {
             Node::new_rule(id, 1, format!("rule {id}"), String::new(), flags.into(), 1)
         };
         let rules = || vec![rule(3, "pi"), rule(1, ""), rule(4, "p")];
         let mut calls = Vec::new();
-        execute_rule_phases(rules(), &nodes, &dag, |phase, batch| {
+        execute_rule_phases(rules(), &dag, |phase, batch| {
             calls.push((phase, batch.iter().map(Node::get_id).collect::<Vec<_>>()));
             Ok(())
         })
@@ -2640,21 +2458,21 @@ mod execution_progress_tests {
             ]
         );
 
-        let error = execute_rule_phases(rules(), &nodes, &dag, |phase, _| {
+        let error = execute_rule_phases(rules(), &dag, |phase, _| {
             assert_eq!(phase, RulePhase::Build);
             Err(eyre!("verification failed"))
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "verification failed");
 
-        let error = execute_rule_phases(vec![rule(3, "i")], &nodes, &dag, |phase, _| {
+        let error = execute_rule_phases(vec![rule(3, "i")], &dag, |phase, _| {
             assert_eq!(phase, RulePhase::Install);
             Err(eyre!("install failed"))
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "install failed");
 
-        let error = execute_rule_phases(vec![rule(1, "i"), rule(3, "")], &nodes, &dag, |_, _| {
+        let error = execute_rule_phases(vec![rule(1, "i"), rule(3, "")], &dag, |_, _| {
             panic!("invalid dependency should fail before any rules run")
         })
         .unwrap_err();
@@ -2714,7 +2532,8 @@ mod execution_progress_tests {
         progress.set_rule_execution_len(1, indicatif::ProgressState::eta);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
-        let child = execute_rule(&rule, Path::new("."), &sender, Vec::new(), verbose).unwrap();
+        let env = ExportedEnv::new();
+        let child = execute_rule(&rule, &env, Path::new("."), &sender, Vec::new(), verbose).unwrap();
         let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
@@ -2728,6 +2547,21 @@ mod execution_progress_tests {
             usize::from(completed.succeeded)
         );
         (poisoned, progress, completed)
+    }
+
+    #[test]
+    fn rule_process_receives_exported_values() -> Result<()> {
+        let command = if uses_powershell() {
+            "if ($env:TUP_RULE_TEST -ne 'two words') { exit 1 }"
+        } else {
+            "test \"$TUP_RULE_TEST\" = 'two words'"
+        };
+        let rule = Node::new_rule(1, 1, command.into(), String::new(), String::new(), 1);
+        let env = ExportedEnv::from([("TUP_RULE_TEST".into(), Some("two words".into()))]);
+        let (sender, _receiver) = crossbeam::channel::unbounded();
+        let child = execute_rule(&rule, &env, Path::new("."), &sender, Vec::new(), false)?;
+        assert!(child.lock().child.wait()?.success());
+        Ok(())
     }
 
     #[test]
@@ -2880,7 +2714,8 @@ mod execution_progress_tests {
         progress.set_rule_execution_len(1, indicatif::ProgressState::eta);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
-        let child = execute_rule(&rule, Path::new("."), &sender, Vec::new(), false).unwrap();
+        let env = ExportedEnv::new();
+        let child = execute_rule(&rule, &env, Path::new("."), &sender, Vec::new(), false).unwrap();
         let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
@@ -2903,22 +2738,41 @@ mod execution_progress_tests {
     fn cyclic_observations_are_discarded_but_declared_cycles_fail() {
         let pool = TupConnectionPool::new(":memory:", 1);
         pool.get().unwrap().execute_batch(
-            "CREATE TABLE NormalLink (
+            "CREATE TABLE Node (id INTEGER PRIMARY KEY, type INTEGER NOT NULL);
+             INSERT INTO Node VALUES (1, 1), (2, 4), (3, 6), (4, 10), (5, 0), (8, 0);
+             CREATE TABLE NormalLink (
                 from_id INTEGER, to_id INTEGER, is_sticky INTEGER, to_type INTEGER, srcid INTEGER
              );
-             CREATE VIEW LiveNormalLink AS SELECT * FROM NormalLink;
+             CREATE INDEX NormalLinkDstIdx ON NormalLink(to_id);
+             CREATE VIEW LiveNormalLink AS SELECT * FROM NormalLink ORDER BY rowid;
              INSERT INTO NormalLink VALUES (1, 2, 1, 4, 99), (3, 4, 1, 4, 99),
-                                           (2, 3, 0, 1, 99), (4, 1, 0, 1, NULL),
-                                           (5, 3, 0, 1, NULL);",
+                                           (2, 3, 0, 1, 99), (5, 3, 0, 1, NULL),
+                                           (8, 3, 0, 1, NULL);",
         ).unwrap();
 
         let progress = TermProgress::new("test");
-        let (graph, ids) = prepare_for_execution(pool.clone(), &progress, &Default::default()).unwrap();
-        assert!(graph.contains_transitive_dependency(ids.get_by_left(&1).unwrap(), ids.get_by_left(&4).unwrap()));
-        assert!(graph.contains_dependency(ids.get_by_left(&5).unwrap(), ids.get_by_left(&3).unwrap()));
+        let graph = prepare_for_execution(pool.clone(), &progress, &Default::default()).unwrap();
+        assert!(graph.descendants(1).any(|id| id == 4));
+        assert_eq!(graph.descendants(5).count(), 0);
+
+        let mut plan = crate::install::Plan::default();
+        plan.edges.push((1, 5));
+        let graph = prepare_for_execution(pool.clone(), &progress, &plan).unwrap();
+        assert!(graph.descendants(5).any(|id| id == 3));
+        assert_eq!(graph.descendants(8).count(), 0);
+
+        pool.get().unwrap().execute_batch(
+            "INSERT INTO NormalLink VALUES (4, 1, 0, 1, NULL),
+                                           (6, 7, 0, 1, NULL), (7, 6, 0, 1, NULL);",
+        ).unwrap();
+        let graph = prepare_for_execution(pool.clone(), &progress, &Default::default()).unwrap();
+        assert!(graph.descendants(1).any(|id| id == 4));
+        assert!(graph.descendants(5).any(|id| id == 3));
+        assert_eq!(graph.descendants(6).collect::<Vec<_>>(), [7]);
+        assert_eq!(graph.descendants(7).count(), 0);
         let conn = pool.get().unwrap();
         let stale_exists: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=4 AND to_id=1)",
+            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE (from_id, to_id) IN ((4, 1), (7, 6)))",
             [],
             |row| row.get(0),
         ).unwrap();
@@ -2928,6 +2782,7 @@ mod execution_progress_tests {
 
         let error = prepare_for_execution(pool, &progress, &Default::default()).unwrap_err();
         assert!(error.to_string().contains("would form a cycle"));
+        assert!(error.to_string().contains("1 -> 2 -> 3 -> 4 -> 1"));
     }
 
     #[test]

@@ -2,16 +2,13 @@
 -- Their lifetime (including pending retirement) is longer than a parse generation.
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS InstallTask (
-    id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, owner TEXT NOT NULL,
+    id INTEGER PRIMARY KEY, srcid INTEGER NOT NULL, owner TEXT NOT NULL,
     dir TEXT NOT NULL, name TEXT NOT NULL, source TEXT NOT NULL, line INTEGER NOT NULL,
     generation INTEGER NOT NULL, active INTEGER NOT NULL, UNIQUE(owner, name)
 );
 CREATE TABLE IF NOT EXISTS InstallPredecessor (
     task INTEGER NOT NULL, dir TEXT NOT NULL, name TEXT NOT NULL,
     predecessor INTEGER, PRIMARY KEY(task, dir, name)
-);
-CREATE TABLE IF NOT EXISTS InstallEnv (
-    task INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY(task, key)
 );
 CREATE TABLE IF NOT EXISTS InstallCommand (
     id INTEGER PRIMARY KEY, task INTEGER NOT NULL, ordinal INTEGER NOT NULL, line INTEGER NOT NULL,

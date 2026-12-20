@@ -180,7 +180,8 @@ pub(crate) fn run(
     let mut started = None;
     let result = (|| -> Result<_> {
         let mut cmd = tupcompat::shell(&c.text);
-        cmd.envs(&c.env).current_dir(root.join(&c.dir));
+        tupparser::transform::apply_exports(&mut cmd, &c.env);
+        cmd.current_dir(root.join(&c.dir));
         if !c.quiet {
             crate::build_log::stdout(format_args!("{}", c.text));
         }

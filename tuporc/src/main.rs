@@ -46,6 +46,7 @@ use tupparser::locate_file;
 mod elevation;
 #[cfg(target_os = "linux")]
 mod trace_daemon;
+mod build_graph;
 mod build_log;
 mod build_profile;
 mod cancellation;
@@ -147,21 +148,6 @@ impl TermProgress {
         self.pb_main.set_message(msg);
         self.start_ticker();
         self
-    }
-
-    pub fn progress(&self, pb: &ProgressBar) {
-        self.update_pb(pb);
-        // self.update_main(); // Removed to avoid jumping bars if called frequently
-    }
-
-    pub(crate) fn update_pb(&self, pb: &ProgressBar) {
-        if let Some(l) = pb.length() {
-            if pb.position() < l {
-                pb.inc(1);
-            }
-        } else {
-            pb.tick();
-        }
     }
 
     fn update_main(&self) {

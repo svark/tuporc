@@ -74,14 +74,14 @@ fn retire_tasks(db: &Connection) -> Result<()> {
 
 pub(crate) fn reconcile(
     db: &Connection,
-    owner_id: i64,
+    srcid: i64,
     generation: i64,
     defs: &[InstallTask],
 ) -> Result<()> {
-    if defs.is_empty() && !db.has_active_install_tasks(owner_id, |r| r.get(0))? {
+    if defs.is_empty() && !db.has_active_install_tasks(srcid, |r| r.get(0))? {
         return Ok(());
     }
-    let (parent, filename) = db.fetch_install_owner(owner_id, |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (parent, filename) = db.fetch_install_owner(srcid, |r| Ok((r.get(0)?, r.get(1)?)))?;
     let dir = slash(&db.fetch_dirpath(parent)?)?;
     let owner = slash(&Path::new(&dir).join(filename))?;
     for def in defs {
@@ -94,7 +94,7 @@ pub(crate) fn reconcile(
         };
         db.upsert_install_task(
             task,
-            owner_id,
+            srcid,
             &owner,
             &dir,
             &def.name,
@@ -102,10 +102,6 @@ pub(crate) fn reconcile(
             def.line.into(),
             generation,
         )?;
-        db.delete_install_env(task)?;
-        for key in def.env.keys() {
-            db.insert_install_env(task, key)?;
-        }
         let refs = def
             .predecessors
             .iter()
@@ -178,8 +174,7 @@ pub(super) fn invalidate(db: &Connection, task: i64, why: &str) -> Result<()> {
 pub(crate) fn validate_definitions(db: &Connection) -> Result<()> {
     db.deactivate_deleted_install_tasks()?;
     retire_tasks(db)?;
-    let mut dag = incremental_topo::IncrementalTopo::new();
-    let mut nodes = HashMap::new();
+    let mut dag = BuildGraph::default();
     let mut deps = Vec::new();
     db.for_each_active_install_dependency(|r| {
         deps.push((
@@ -193,6 +188,7 @@ pub(crate) fn validate_definitions(db: &Connection) -> Result<()> {
         ));
         Ok(())
     })?;
+    let mut resolved = Vec::new();
     for (task, dir, name, old, owner, label, base) in deps {
         let mut ids = Vec::new();
         db.for_each_matching_install_task(&dir, &name, &base, &owner, |r| {
@@ -209,13 +205,19 @@ pub(crate) fn validate_definitions(db: &Connection) -> Result<()> {
                 }
             );
         };
-        let from = *nodes.entry(*pred).or_insert_with(|| dag.add_node());
-        let to = *nodes.entry(task).or_insert_with(|| dag.add_node());
-        dag.add_dependency(from, to).wrap_err_with(|| {
-            format!("Cyclic install dependency: {owner} {label} requires {dir}::{name}")
-        })?;
-        if old != Some(*pred) {
-            db.bind_install_predecessor(task, &dir, &name, *pred)?;
+        dag.add_edge(*pred, task);
+        resolved.push((*pred, task, dir, name, old, owner, label));
+    }
+    if let Err(cycle) = dag.sort() {
+        let (_, _, dir, name, _, owner, label) = resolved
+            .iter()
+            .find(|(pred, task, ..)| [*pred, *task] == cycle[..2])
+            .expect("cycle contains a resolved predecessor");
+        bail!("Cyclic install dependency: {owner} {label} requires {dir}::{name}");
+    }
+    for (pred, task, dir, name, old, ..) in resolved {
+        if old != Some(pred) {
+            db.bind_install_predecessor(task, &dir, &name, pred)?;
             invalidate(db, task, "predecessor binding changed")?;
         }
     }

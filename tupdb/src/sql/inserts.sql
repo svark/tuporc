@@ -328,6 +328,21 @@ INSERT INTO TupfileParseEnv (tupfile, inputs) VALUES (:tupfile, :inputs)
 ON CONFLICT(tupfile) DO UPDATE SET inputs=excluded.inputs;
 -- <eos>
 
+-- name: mark_export_dependents!
+-- # Parameters
+-- param: tupfile : i64
+INSERT OR IGNORE INTO ChangeList (id, type, change)
+SELECT id, type, [:ModifyListChangeType:] FROM Node WHERE srcid = :tupfile AND type IN (1, 10);
+-- <eos>
+
+-- name: save_export_bindings!
+-- # Parameters
+-- param: tupfile : i64
+-- param: bindings : &str
+INSERT INTO TupfileExports (tupfile, bindings) VALUES (:tupfile, :bindings)
+ON CONFLICT(tupfile) DO UPDATE SET bindings=excluded.bindings;
+-- <eos>
+
 -- name: mark_dependent_tupfiles_inner!
 -- Enrich the modify list with tupfiles that use modified globs
 INSERT OR IGNORE INTO ChangeList (id, type, change)

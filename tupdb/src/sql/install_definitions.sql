@@ -1,3 +1,13 @@
+-- name: has_legacy_install_owner_id?
+-- # Parameters
+-- returns: bool
+SELECT EXISTS(SELECT 1 FROM pragma_table_info('InstallTask') WHERE name='owner_id');
+-- <eos>
+
+-- name: rename_install_task_srcid!
+ALTER TABLE InstallTask RENAME COLUMN owner_id TO srcid;
+-- <eos>
+
 -- name: insert_install_graph_node ->
 -- # Parameters
 -- param: parent: i64
@@ -30,16 +40,16 @@ WHERE t.active=0 AND c.state!='retired';
 
 -- name: has_active_install_tasks?
 -- # Parameters
--- param: owner_id: i64
+-- param: srcid: i64
 -- returns: bool
-SELECT EXISTS(SELECT 1 FROM InstallTask WHERE owner_id=:owner_id AND active);
+SELECT EXISTS(SELECT 1 FROM InstallTask WHERE srcid=:srcid AND active);
 -- <eos>
 
 -- name: fetch_install_owner?
 -- # Parameters
--- param: owner_id: i64
+-- param: srcid: i64
 -- returns: (i64, String)
-SELECT dir,name FROM Node WHERE id=:owner_id;
+SELECT dir,name FROM Node WHERE id=:srcid;
 -- <eos>
 
 -- name: fetch_install_task_id?
@@ -53,29 +63,16 @@ SELECT id FROM InstallTask WHERE owner=:owner AND name=:name;
 -- name: upsert_install_task!
 -- # Parameters
 -- param: task: i64
--- param: owner_id: i64
+-- param: srcid: i64
 -- param: owner: &str
 -- param: dir: &str
 -- param: name: &str
 -- param: source: &str
 -- param: line: i64
 -- param: generation: i64
-INSERT INTO InstallTask VALUES(:task,:owner_id,:owner,:dir,:name,:source,:line,:generation,1)
-ON CONFLICT(id) DO UPDATE SET owner_id=excluded.owner_id, source=excluded.source,
+INSERT INTO InstallTask VALUES(:task,:srcid,:owner,:dir,:name,:source,:line,:generation,1)
+ON CONFLICT(id) DO UPDATE SET srcid=excluded.srcid, source=excluded.source,
 line=excluded.line,generation=excluded.generation,active=1;
--- <eos>
-
--- name: delete_install_env!
--- # Parameters
--- param: task: i64
-DELETE FROM InstallEnv WHERE task=:task;
--- <eos>
-
--- name: insert_install_env!
--- # Parameters
--- param: task: i64
--- param: key: &str
-INSERT INTO InstallEnv VALUES(:task,:key);
 -- <eos>
 
 -- name: for_each_install_predecessor&
@@ -137,7 +134,7 @@ UPDATE InstallCommand SET state='dirty',reason=:why WHERE task=:task AND state!=
 -- <eos>
 
 -- name: deactivate_deleted_install_tasks!
-UPDATE InstallTask SET active=0 WHERE owner_id IN (SELECT id FROM DeleteList WHERE type=5);
+UPDATE InstallTask SET active=0 WHERE srcid IN (SELECT id FROM DeleteList WHERE type=5);
 -- <eos>
 
 -- name: for_each_active_install_dependency&

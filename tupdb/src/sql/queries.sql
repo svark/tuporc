@@ -167,10 +167,18 @@ from TupPathBuf tpb
 
 -- name: for_each_tupfile_parse_state_inner&
 -- Fetch Tupfiles with their graph state and last successful parse environment.
-SELECT tpb.id, tpb.dir, tpb.name, ModifyList.id IS NOT NULL, env.inputs
+SELECT tpb.id, tpb.dir, tpb.name, ModifyList.id IS NOT NULL OR exports.tupfile IS NULL, env.inputs
 from TupPathBuf tpb
          left join ModifyList on tpb.id = ModifyList.id
-         left join TupfileParseEnv env on tpb.id = env.tupfile;
+         left join TupfileParseEnv env on tpb.id = env.tupfile
+         left join TupfileExports exports on tpb.id = exports.tupfile;
+-- <eos>
+
+-- name: fetch_export_bindings?
+-- # Parameters
+-- param: tupfile : i64
+-- returns: String
+SELECT bindings FROM TupfileExports WHERE tupfile = :tupfile;
 -- <eos>
 
 -- name: for_each_tupnode_inner&
@@ -491,6 +499,21 @@ LIMIT 1;
 -- Fetch links and distinguish inputs observed during execution from declared edges.
 SELECT from_id, to_id, CASE WHEN srcid IS NULL AND is_sticky = 0 AND to_type IN (1, 10) THEN 1 ELSE 0 END AS observed
 FROM LiveNormalLink;
+-- <eos>
+
+-- name: for_each_build_graph_link_inner&
+-- Keep runnable sources and sources with an incoming database or install plan edge.
+-- # Parameters
+-- param: install_destinations : &str - JSON array of install plan edge destinations
+SELECT from_id, to_id
+FROM LiveNormalLink
+WHERE from_id IN (
+    SELECT id FROM Node WHERE type IN (1, 10)
+    UNION ALL
+    SELECT DISTINCT to_id FROM NormalLink
+    UNION ALL
+    SELECT value FROM json_each(:install_destinations)
+);
 -- <eos>
 
 -- name: fetch_maybe_changed_globs_inner&

@@ -9,19 +9,13 @@ SELECT EXISTS(SELECT 1 FROM InstallCommand WHERE state='retired') OR EXISTS(SELE
 -- <eos>
 
 -- name: for_each_active_install_task&
-SELECT id,dir,name,source FROM InstallTask WHERE active ORDER BY dir,name;
+SELECT id,dir,name,source,srcid FROM InstallTask WHERE active ORDER BY dir,name;
 -- <eos>
 
 -- name: for_each_bound_install_predecessor&
 -- # Parameters
 -- param: task: i64
 SELECT predecessor FROM InstallPredecessor WHERE task=:task;
--- <eos>
-
--- name: for_each_install_env_key&
--- # Parameters
--- param: task: i64
-SELECT key FROM InstallEnv WHERE task=:task;
 -- <eos>
 
 -- name: for_each_planned_install_command&

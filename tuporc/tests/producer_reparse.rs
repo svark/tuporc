@@ -364,7 +364,64 @@ fn import_changes_reconcile_the_expanded_graph() {
 }
 
 #[test]
-fn parse_shell_and_substitution_only_see_explicit_imports() {
+fn changed_exports_requeue_only_their_owners_rules() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["first", "second"] {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("input"), "source").unwrap();
+        fs::write(dir.join("out"), "existing").unwrap();
+        let value = if name == "first" { "" } else { " := local" };
+        fs::write(
+            dir.join("Tupfile"),
+            format!(": input |> echo {name} > %o |> out\nexport TUP_TEST_RUNTIME{value}\n"),
+        )
+        .unwrap();
+    }
+    assert_success(tuporc(root.path(), &["init"]));
+    let parse = |value: &str| {
+        assert_success(
+            Command::new(env!("CARGO_BIN_EXE_tuporc"))
+                .arg("parse")
+                .current_dir(root.path())
+                .env("TUP_TEST_RUNTIME", value)
+                .output()
+                .unwrap(),
+        );
+    };
+    parse("inherited_value");
+    let db = root.path().join(".tup/db");
+    let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
+    let conn = pool.get().unwrap();
+    let rules = conn.fetch_rules_to_run().unwrap();
+    assert_eq!(rules.len(), 2);
+    for rule in rules {
+        let saved = conn.fetch_tupfile_exports(rule.get_srcid()).unwrap().unwrap();
+        assert!(!saved.contains("inherited_value"));
+        assert_eq!(saved.contains("local"), rule.get_name().contains("second"));
+        conn.unmark_modified(rule.get_id()).unwrap();
+    }
+    parse("inherited_value");
+    assert!(conn.fetch_rules_to_run().unwrap().is_empty());
+    parse("changed");
+    let rules = conn.fetch_rules_to_run().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(rules[0].get_name().contains("first"));
+    conn.unmark_modified(rules[0].get_id()).unwrap();
+
+    fs::write(
+        root.path().join("second/Tupfile"),
+        ": input |> echo second > %o |> out\n",
+    )
+    .unwrap();
+    parse("changed");
+    let rules = conn.fetch_rules_to_run().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(rules[0].get_name().contains("second"));
+}
+
+#[test]
+fn parse_commands_see_exports_while_substitution_requires_an_import() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("Tupfile.ini"), "").unwrap();
     fs::write(
@@ -382,8 +439,12 @@ fn parse_shell_and_substitution_only_see_explicit_imports() {
             "import TUP_TEST_PARSE_ENV\n",
             "SHELL_AFTER := [$(shell-noio printenv TUP_TEST_PARSE_ENV || true)]\n",
             "run sh ./emit.sh RUN_AFTER\n",
+            "export TUP_TEST_PARSE_ENV := local\n",
+            "run sh ./emit.sh RUN_LOCAL\n",
+            "unexport TUP_TEST_PARSE_ENV\n",
+            "run sh ./emit.sh RUN_REMOVED\n",
             "definetask inspect :\n",
-            "  echo $(BEFORE) $(SHELL_BEFORE) $(RUN_BEFORE) [$(TUP_TEST_PARSE_ENV)] $(SHELL_AFTER) $(RUN_AFTER) [$(PATH)]\n",
+            "  echo $(BEFORE) $(SHELL_BEFORE) $(RUN_BEFORE) [$(TUP_TEST_PARSE_ENV)] $(SHELL_AFTER) $(RUN_AFTER) $(RUN_LOCAL) $(RUN_REMOVED) [$(PATH)]\n",
             "endtask\n",
         ),
     )
@@ -397,7 +458,7 @@ fn parse_shell_and_substitution_only_see_explicit_imports() {
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n").trim(),
-        "echo [] [] [] [explicit] [explicit\n] [explicit] []",
+        "echo [] [explicit\n] [explicit] [local] [explicit\n] [explicit] [local] [] []",
     );
     assert_success(output);
 }
@@ -1501,6 +1562,27 @@ fn install_fixture() -> Fixture {
     fs::create_dir(&root.0).unwrap();
     assert_success(tuporc(&root.0, &["init"]));
     root
+}
+
+#[test]
+fn defineinstall_migrates_owner_id_without_replacing_tasks() {
+    let root = install_fixture();
+    fs::write(root.0.join("Tupfile"), "defineinstall pkg\nendinstall\n").unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    let db = rusqlite::Connection::open(root.0.join(".tup/db")).unwrap();
+    let task = || {
+        db.query_row(
+            "SELECT id, srcid FROM InstallTask WHERE name='pkg'",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let original = task();
+    db.execute_batch("ALTER TABLE InstallTask RENAME COLUMN srcid TO owner_id;")
+        .unwrap();
+    assert_success(tuporc(&root.0, &["parse"]));
+    assert_eq!(task(), original);
 }
 
 #[test]

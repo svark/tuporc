@@ -27,6 +27,16 @@ where from_id = :from_id
    or to_id = :to_id;
 -- <eos>
 
+-- name: delete_observed_input_inner!
+-- Delete one observed input while preserving declared and sticky links.
+-- # Parameters
+-- param: from_id : i64 - input node id
+-- param: to_id : i64 - consumer node id
+DELETE FROM NormalLink
+WHERE from_id = :from_id AND to_id = :to_id
+  AND srcid IS NULL AND is_sticky = 0 AND to_type IN (1, 10);
+-- <eos>
+
 -- name: delete_monitored_files_by_generation_id_inner!
 -- Delete all monitored files with generation id less than the given generation id
 -- # Parameters

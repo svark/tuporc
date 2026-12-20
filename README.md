@@ -54,18 +54,38 @@ the same line in one Tupfile's Lua evaluation share the limit.
 
 Use `import NAME` to make an environment value available to `$(NAME)`.
 `import NAME=default` supplies a fallback if the variable is absent.
-`export NAME` alone leaves `$(NAME)` unset. Build commands still inherit
-the environment supplied by the launcher.
+
+Use `export` to pass Tupfile values to build and install commands.
+
+```make
+export MODE := release
+export FLAGS = $(BASE_FLAGS)
+export FLAGS += -Wall
+export CC CXX
+unexport DEBUG
+```
+
+An export assignment uses the usual Tupfile operators (`=`, `:=`, `+=`, `?=`).
+You can also export a list of names, including `export $(NAMES)`. A bare
+`export` selects all variables with alphanumeric or underscore names.
+A bare `unexport` cancels that default. Explicit choices still apply.
+
+Build and install commands inherit the launcher's environment with the
+owning Tupfile's final exports applied, including changes from includes.
+`export NAME` uses the Tupfile value, then the launcher value, then an
+empty string. It doesn't import the launcher value for `$(NAME)`.
+`unexport NAME` removes the name from child environments.
 
 Tup's `$(shell-io ...)`, `$(shell-noio ...)`, and `run` start with a small
 process environment for locating and starting tools. They also receive
-values from explicit imports in scope. Lua's own process and environment
+imports and exports in scope at that point. Lua's own process and environment
 APIs use the environment supplied to Tuporc by its launcher.
 
 Changes to recorded parse-time environment values cause the affected
-Tupfiles to be parsed again. Tuporc schedules work using the resulting graph.
-To make a runtime-only variable affect incremental builds, import it and use
-its value in the rule, or represent the value in a declared input file.
+Tupfiles to be parsed again. Changing exports also schedules the owning
+Tupfile's rules even when the command text is unchanged. Tuporc stores
+expanded Tupfile overrides in the local build database. For launcher values
+passed through unchanged, it stores fingerprints.
 
 ### Dependencies within a phase
 

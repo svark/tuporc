@@ -6,6 +6,7 @@ generate_prepared_statements!("sql/deletes.sql");
 
 pub trait LibSqlDeletes {
     fn delete_link(&self, id: i64) -> Result<usize>;
+    fn delete_observed_input(&self, from_id: i64, to_id: i64) -> Result<usize>;
     fn delete_node_sha(&self, id: i64) -> Result<usize>;
     fn delete_messages(&self) -> Result<usize>;
     fn delete_monitored_by_generation_id(&self, id: i64) -> Result<usize>;
@@ -41,6 +42,10 @@ impl LibSqlDeletes for Connection {
         let sz = self.delete_link_inner(id, id)?;
         log::debug!("Deleted {} row(s) from link", sz);
         Ok(sz)
+    }
+
+    fn delete_observed_input(&self, from_id: i64, to_id: i64) -> Result<usize> {
+        self.delete_observed_input_inner(from_id, to_id)
     }
 
     fn delete_node_sha(&self, id: i64) -> Result<usize> {
