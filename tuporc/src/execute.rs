@@ -29,7 +29,7 @@ use tupparser::statements::{Loc, TupLoc};
 use tupparser::transform::{apply_exports, ExportedEnv};
 use tupparser::TupPathDescriptor;
 
-use crate::cancellation;
+use crate::{cancellation, scan};
 use crate::parse::ConnWrapper;
 use crate::{TermProgress};
 use tupdb::db::RowType;
@@ -1501,13 +1501,13 @@ impl<'a> ProcessIOChecker<'a> {
         let tx = conn.deferred_transaction()?;
         for output in outputs.iter().filter(|output| output.is_file()) {
             let path = root.join(output.get_name());
-            let metadata = match std::fs::metadata(&path) {
+            let metadata = match scan::metadata(&path) {
                 Ok(metadata) if metadata.is_file() => metadata,
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error).wrap_err_with(|| format!("Could not stat {}", path.display())),
             };
-            let mtime = crate::scan::file_mtime(&metadata);
+            let mtime = metadata.file_mtime();
             if verify_content
                 || mtime != output.get_mtime()
                 || tx.fetch_saved_nodesha256(output.get_id()).is_err()
@@ -3347,7 +3347,7 @@ mod execution_progress_tests {
         assert_eq!(timed, 2);
         let mtime = rule_db.query_row("SELECT mtime_ns FROM Node WHERE id = 43", [], |row| row.get::<_, i64>(0)).unwrap();
         let path = root.join("Cargo.toml");
-        assert_eq!(mtime, crate::scan::file_mtime(&std::fs::metadata(&path).unwrap()));
+        assert_eq!(mtime, scan::metadata(&path).unwrap().file_mtime());
         assert_eq!(
             rule_db.fetch_saved_nodesha256(43).unwrap(),
             tupparser::transform::compute_hash(path).unwrap()

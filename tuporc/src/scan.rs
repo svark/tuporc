@@ -4,7 +4,7 @@ use std::cmp::PartialEq;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::Metadata;
+use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
 //use std::io::Error as IOError;
@@ -38,6 +38,82 @@ use walkdir::{DirEntry, WalkDir};
 const MAX_THRS_NODES: u8 = 4;
 pub const MAX_THRS_DIRS: usize = 24;
 
+enum FileType {
+    DIR,FILE,LINK,OTHER
+}
+impl FileType {
+    fn from_fs(metadata: &fs::Metadata) -> FileType {
+        if metadata.is_dir() {
+            FileType::DIR
+        } else if metadata.is_file() {
+            FileType::FILE
+        } else if metadata.is_symlink() {
+            FileType::LINK
+        } else {
+            FileType::OTHER
+        }
+    }
+
+    fn from_walkdir(metadata: &walkdir::Metadata) -> FileType {
+        if metadata.is_dir() {
+            FileType::DIR
+        } else if metadata.is_file() {
+            FileType::FILE
+        } else if metadata.file_type().is_symlink() {
+            FileType::LINK
+        } else {
+            FileType::OTHER
+        }
+    }
+}
+pub struct Metadata {
+    file_type: FileType,
+    modified: Option<SystemTime>,
+}
+impl From <&walkdir::Metadata> for Metadata {
+    fn from(m: &walkdir::Metadata) -> Self {
+        Metadata {
+            file_type: FileType::from_walkdir(m),
+            modified: m.modified().ok(),
+        }
+    }
+}
+
+impl From <&std::fs::Metadata> for Metadata {
+    fn from(m: &std::fs::Metadata) -> Self {
+        Metadata {
+            file_type: FileType::from_fs(m),
+            modified: m.modified().ok(),
+        }
+    }
+}
+
+impl Metadata {
+    pub(crate) fn from_path(
+        path: &Path
+    ) -> std::io::Result<Metadata> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(Metadata {
+            file_type: FileType::from_fs(&metadata),
+            modified: metadata.modified().ok(),
+        })
+    }
+    fn modified(&self) -> Option<SystemTime> {
+        self.modified
+    }
+    pub(crate) fn is_dir(&self) -> bool {
+        matches!(self.file_type, FileType::DIR)
+    }
+    pub(crate) fn is_file(&self) -> bool {
+        matches!(self.file_type, FileType::FILE)
+    }
+    pub(crate) fn file_mtime(&self) -> i64 {
+        self.modified()
+            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .unwrap_or_default()
+            .subsec_nanos() as i64
+    }
+}
 pub static TUP_CONFIG: &str = "tup.config";
 /// handle the tup scan command by walking the directory tree and adding dirs and files into node table.
 pub(crate) fn scan_root(
@@ -55,20 +131,16 @@ pub(crate) fn scan_root(
     cancellation::check()
 }
 
-pub(crate) fn file_mtime(metadata: &Metadata) -> i64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .unwrap_or_default()
-        .subsec_nanos() as i64
-}
 
+
+pub(crate) fn metadata(path: &Path) -> std::io::Result<Metadata> {
+    Metadata::from_path(path)
+}
 /// `DirE` is our version of Walkdir's DirEntry. Keeping only the information we are interested in
 #[derive(Clone, Debug)]
 struct DirE {
     file_name: OsString,
-    metadata: Option<Metadata>,
+    metadata: Option<walkdir::Metadata>,
     hashed_path: Option<HashedPath>, // this is an option to enable taking ownership of the path
 }
 
@@ -81,11 +153,6 @@ impl DirE {
             metadata: de.metadata().ok(),
             hashed_path: Some(HashedPath::from(de.into_path())),
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn is_symlink(&self) -> bool {
-        self.metadata.as_ref().map_or(false, |m| m.is_symlink())
     }
 
     #[allow(dead_code)]
@@ -105,7 +172,7 @@ impl DirE {
         self.metadata.as_ref().map_or(false, |m| m.is_dir())
     }
 
-    fn take_metadata(&mut self) -> Option<Metadata> {
+    fn take_metadata(&mut self) -> Option<walkdir::Metadata> {
         self.metadata.take()
     }
 }
@@ -224,7 +291,7 @@ impl ProtoNode {
     fn take_path(&mut self) -> HashedPath {
         self.p.take_path()
     }
-    pub(crate) fn take_metadata(&mut self) -> Option<Metadata> {
+    pub(crate) fn take_metadata(&mut self) -> Option<walkdir::Metadata> {
         self.p.take_metadata()
     }
 }
@@ -333,7 +400,7 @@ pub(crate) fn prepare_node_at_path<S: AsRef<str>>(
     rtype: &RowType,
     srcid: i64,
 ) -> NodeAtPath {
-    let mtime = metadata.as_ref().map_or(0, file_mtime);
+    let mtime = metadata.as_ref().map_or(0, Metadata::file_mtime);
     let node = Node::new_withsrc(
         0,
         dirid,
@@ -355,7 +422,7 @@ fn insert_direntries(
     {
         let conn = pool.get().expect("unable to get connection from pool");
         tupdb::db::create_temptables(&conn)?;
-        let mt = std::fs::metadata(root).ok();
+        let mt = metadata(root).ok() ;
         let root_node = prepare_node_at_path(
             0,
             ".",
@@ -371,7 +438,7 @@ fn insert_direntries(
             compute_root_sha().unwrap_or_default()
         })?;
 
-        let mt = std::fs::metadata(root.join(TUP_CONFIG)).ok();
+        let mt = metadata(root.join(TUP_CONFIG).as_path()).ok();
         if mt.is_some() {
             let tup_config_node = prepare_node_at_path(
                 inserted.get_id(),
@@ -503,7 +570,7 @@ fn insert_direntries(
                         while let Some(mut p) = receive(&dire_receiver, &stopped) {
                             let dirid = p.get_dir_id();
                             let hashed_path = p.take_path();
-                            let metadata = p.take_metadata();
+                            let mut metadata = p.take_metadata().as_ref().map(Metadata::from);
                             let file_name = p.get_file_name().to_string_lossy();
                             let rtype = if metadata.as_ref().map_or(false, |m| m.is_dir()) {
                                 RowType::Dir
@@ -511,7 +578,7 @@ fn insert_direntries(
                                 if is_tupfile(file_name.as_ref()) { RowType::TupF } else { File }
                             };
                             let node_at_path =
-                                prepare_node_at_path(dirid, file_name, hashed_path, metadata, &rtype, -1);
+                                prepare_node_at_path(dirid, file_name, hashed_path, metadata.take().map(|m| m.into()), &rtype, -1);
                             if stopped() || ns.send(node_at_path).is_err() {
                                 break;
                             }

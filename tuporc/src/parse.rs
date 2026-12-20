@@ -1,6 +1,6 @@
 //! This module contains functions to parse Tupfiles and add rules to the database
 use crate::scan::{HashedPath, MAX_THRS_DIRS};
-use crate::TermProgress;
+use crate::{scan, TermProgress};
 use bimap::BiMap;
 use crossbeam::channel::{Receiver, Sender};
 use eyre::{bail, eyre, Context, OptionExt, Report, Result};
@@ -335,9 +335,9 @@ impl NodeToInsert {
             | NodeToInsert::Dir(path, _)
             | NodeToInsert::DirGen(path, _) => {
                 let path = read_write_buffer_objects.get_abs_path(path);
-                std::fs::metadata(path.as_path())
+                scan::metadata(path.as_path())
                     .as_ref()
-                    .map_or(0, crate::scan::file_mtime)
+                    .map_or(0, scan::Metadata::file_mtime)
             }
             _ => 0,
         };
@@ -2041,7 +2041,7 @@ fn insert_node_in_dir(
         dir,
         name.clone(),
         hashed_path.clone(),
-        metadata,
+        metadata.as_ref().map(scan::Metadata::from),
         &rtype,
         srcid,
     );

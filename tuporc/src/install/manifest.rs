@@ -208,7 +208,7 @@ fn materialize(
     let mut prefix = PathBuf::new();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         prefix.push(part);
-        let meta = root.join(&prefix).metadata()?;
+        let meta = crate::scan::Metadata::from_path(root.join(&prefix).as_path())?;
         let dir = meta.is_dir();
         let kind = match (dir, output.is_some()) {
             (true, true) => 7,
@@ -223,7 +223,7 @@ fn materialize(
                 parent,
                 part,
                 kind,
-                crate::scan::file_mtime(&meta),
+                meta.file_mtime(),
                 output.map(|(owner, _)| owner).filter(|_| !dir),
             )?;
             (id, kind)
@@ -234,7 +234,7 @@ fn materialize(
             }
             db.insert_into_dirpathuf(id, parent, &format!("./{}", slash(&prefix)?))?;
         } else if let Some((command, signature)) = output {
-            db.claim_install_path_node(id, command, crate::scan::file_mtime(&meta))?;
+            db.claim_install_path_node(id, command, meta.file_mtime())?;
             db.upsert_node_sha(id, signature)?;
             db.delete_install_change(id)?;
         } else if !matches!(ty, 0 | 4 | 5) {
@@ -303,7 +303,7 @@ impl<'a> Checks<'a> {
         for item in walk {
             let entry = item?;
             let meta = entry.metadata()?;
-            if linked(&meta) {
+            if meta.is_symlink() {
                 continue;
             }
             let child = entry.path().strip_prefix(&base)?;
@@ -445,9 +445,9 @@ impl<'a> Checks<'a> {
                 for path in copy.observations.reads.keys() {
                     check_input_order(db, c, path)?;
                 }
-                let files = trace::Observations {
+                let files = Observations {
                     writes: declared.iter().cloned().collect(),
-                    ..trace::Observations::default()
+                    ..Observations::default()
                 };
                 self.validate_writes(db, c, &files, &before, &partial, &declared)?;
                 let start = Instant::now();
