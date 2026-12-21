@@ -69,6 +69,10 @@ fn update_reports_phase_timings_when_requested() {
         assert!((0.0..=total).contains(&elapsed), "{summary}");
     }
     let log = fs::read_to_string(fixture.0.join("build.log")).unwrap();
+    assert_eq!(
+        log.lines().next(),
+        Some("Command: tuporc install --timings --log-file build.log")
+    );
     assert_eq!(log.lines().last(), Some(summary));
     assert_success(output);
 

@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::thread::yield_now;
 use std::time::{Duration, SystemTime};
 
-use crate::eyre::WrapErr;
 use crate::cancellation;
+use crate::eyre::WrapErr;
 use crate::parse::compute_path_hash;
 use crate::{is_tupfile, TermProgress};
 use crossbeam::channel::{never, tick, Receiver, RecvTimeoutError, Sender};
@@ -26,9 +26,7 @@ use eyre::eyre;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use indicatif::ProgressBar;
 use parking_lot::Mutex;
-use tupdb::db::{
-     Node, RowType, TupConnection, TupConnectionPool, TupConnectionRef,
-};
+use tupdb::db::{Node, RowType, TupConnection, TupConnectionPool, TupConnectionRef};
 use tupdb::deletes::LibSqlDeletes;
 use tupdb::inserts::LibSqlInserts;
 use tupdb::queries::LibSqlQueries;
@@ -39,7 +37,10 @@ const MAX_THRS_NODES: u8 = 4;
 pub const MAX_THRS_DIRS: usize = 24;
 
 enum FileType {
-    DIR,FILE,LINK,OTHER
+    DIR,
+    FILE,
+    LINK,
+    OTHER,
 }
 impl FileType {
     fn from_fs(metadata: &fs::Metadata) -> FileType {
@@ -70,7 +71,7 @@ pub struct Metadata {
     file_type: FileType,
     modified: Option<SystemTime>,
 }
-impl From <&walkdir::Metadata> for Metadata {
+impl From<&walkdir::Metadata> for Metadata {
     fn from(m: &walkdir::Metadata) -> Self {
         Metadata {
             file_type: FileType::from_walkdir(m),
@@ -79,7 +80,7 @@ impl From <&walkdir::Metadata> for Metadata {
     }
 }
 
-impl From <&std::fs::Metadata> for Metadata {
+impl From<&std::fs::Metadata> for Metadata {
     fn from(m: &std::fs::Metadata) -> Self {
         Metadata {
             file_type: FileType::from_fs(m),
@@ -89,9 +90,7 @@ impl From <&std::fs::Metadata> for Metadata {
 }
 
 impl Metadata {
-    pub(crate) fn from_path(
-        path: &Path
-    ) -> std::io::Result<Metadata> {
+    pub(crate) fn from_path(path: &Path) -> std::io::Result<Metadata> {
         let metadata = std::fs::metadata(path)?;
         Ok(Metadata {
             file_type: FileType::from_fs(&metadata),
@@ -130,8 +129,6 @@ pub(crate) fn scan_root(
     insert_direntries(root, conn, term_progress, is_fresh_db)?;
     cancellation::check()
 }
-
-
 
 pub(crate) fn metadata(path: &Path) -> std::io::Result<Metadata> {
     Metadata::from_path(path)
@@ -386,8 +383,7 @@ fn walkdir_from(
         children.push(dir_entry);
     }
 
-    dir_entry_sender
-        .send(DirChildren::new(root.clone(), children))?;
+    dir_entry_sender.send(DirChildren::new(root.clone(), children))?;
     Ok(())
 }
 
@@ -422,7 +418,7 @@ fn insert_direntries(
     {
         let conn = pool.get().expect("unable to get connection from pool");
         tupdb::db::create_temptables(&conn)?;
-        let mt = metadata(root).ok() ;
+        let mt = metadata(root).ok();
         let root_node = prepare_node_at_path(
             0,
             ".",

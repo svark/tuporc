@@ -13,13 +13,15 @@ use std::time::{Duration, Instant};
 
 use crossbeam::channel::{Receiver, Select, SelectedOperation};
 //use ex::shell;
+#[cfg(windows)]
+use crate::elevation::TraceSession;
 use eyre::{eyre, Report, Result};
 use log::debug;
 use parking_lot::Mutex;
 use regex::Regex;
-use tupdb::db::{start_io_connection, Node, TupConnection, TupConnectionPool, TupConnectionRef, TupTransaction};
-#[cfg(windows)]
-use crate::elevation::TraceSession;
+use tupdb::db::{
+    start_io_connection, Node, TupConnection, TupConnectionPool, TupConnectionRef, TupTransaction,
+};
 #[cfg(not(windows))]
 use tupetw::DynDepTracker as TraceSession;
 use tupetw::{EventHeader, EventType};
@@ -29,9 +31,9 @@ use tupparser::statements::{Loc, TupLoc};
 use tupparser::transform::{apply_exports, ExportedEnv};
 use tupparser::TupPathDescriptor;
 
-use crate::{cancellation, scan};
 use crate::parse::ConnWrapper;
-use crate::{TermProgress};
+use crate::TermProgress;
+use crate::{cancellation, scan};
 use tupdb::db::RowType;
 use tupdb::db::RowType::Excluded;
 use tupdb::deletes::LibSqlDeletes;
@@ -108,7 +110,10 @@ impl PoisonedState {
             .map(|err| format!("{err:#}"))
             .collect::<Vec<_>>()
             .join("\n\n");
-        Some(eyre!("Build failed ({} errors).\n\n{details}", errors.len()))
+        Some(eyre!(
+            "Build failed ({} errors).\n\n{details}",
+            errors.len()
+        ))
     }
     fn should_stop(&self) -> bool {
         cancellation::requested() || self.poisoned.load(Ordering::SeqCst)
@@ -168,7 +173,9 @@ pub(crate) fn prepare_for_execution(
             let (from, to) = (i64::from(from), i64::from(to));
             if let Err(cycle) = graph.try_add_edge(from, to) {
                 if plan.contains(from) || plan.contains(to) {
-                    return Err(AnyError::from(cycle_error(term_progress, cycle).to_string()));
+                    return Err(AnyError::from(
+                        cycle_error(term_progress, cycle).to_string(),
+                    ));
                 }
                 cyclic_edges.push((from, to));
             }
@@ -183,7 +190,9 @@ pub(crate) fn prepare_for_execution(
     }
     tx.commit()?;
     for (from, to) in cyclic_edges {
-        log::warn!("Discarded observed input {from} -> {to} because it would create a dependency cycle");
+        log::warn!(
+            "Discarded observed input {from} -> {to} because it would create a dependency cycle"
+        );
     }
     Ok(graph)
 }
@@ -312,7 +321,14 @@ pub(crate) fn execute_targets(
             |batch| {
                 let io_conn = io_pool.get()?;
                 io_conn.reset_dynamic_io()?;
-                exec_nodes_to_run(connection_pool.clone(), batch, &dag, &root, exec_options, io_conn)
+                exec_nodes_to_run(
+                    connection_pool.clone(),
+                    batch,
+                    &dag,
+                    &root,
+                    exec_options,
+                    io_conn,
+                )
             },
             crate::install::trace_command,
         );
@@ -524,7 +540,10 @@ fn reschedule_stale_presence_outputs(
             if saved_hash.is_none_or(|saved| {
                 !tupparser::transform::compute_hash(&path).is_ok_and(|current| current == saved)
             }) {
-                debug!("Scheduling owner {owner}: output {} is stale", path.display());
+                debug!(
+                    "Scheduling owner {owner}: output {} is stale",
+                    path.display()
+                );
                 stale_owners.insert(owner);
             }
         }
@@ -629,7 +648,9 @@ impl ProcReceivers {
             io_conn.sampled_peak = io_conn.sampled_peak.max(1 + r.len());
             let mut raw_events = 0;
             let batch = std::iter::once(evt_header).chain(r.try_iter().take(511));
-            let tx = io_conn.conn.unchecked_transaction()
+            let tx = io_conn
+                .conn
+                .unchecked_transaction()
                 .wrap_err("Could not start an I/O trace batch")?;
             let mut file_events = HashSet::new();
             for event in batch {
@@ -640,10 +661,12 @@ impl ProcReceivers {
                 {
                     rule_generations.insert(event.get_process_id(), event.get_process_gen());
                 }
-                io_conn.insert_trace(root, &event, &mut file_events)
+                io_conn
+                    .insert_trace(root, &event, &mut file_events)
                     .wrap_err("Could not record file I/O")?;
             }
-            tx.commit().wrap_err("Could not commit the I/O trace batch")?;
+            tx.commit()
+                .wrap_err("Could not commit the I/O trace batch")?;
             io_conn.raw_events += raw_events;
             io_conn.file_rows += file_events.len() as u64;
         }
@@ -745,9 +768,14 @@ fn get_target_ids(conn: &TupConnection, root: &Path, targets: &[String]) -> Resu
         match conn.fetch_dirid_by_path(path.as_path()) {
             Ok(id) => dir_ids.push(id),
             Err(error) => {
-                let owner = conn.query_row("SELECT c.task FROM InstallOutput o JOIN InstallCommand c ON c.id=o.command
+                let owner = conn.query_row(
+                    "SELECT c.task FROM InstallOutput o JOIN InstallCommand c ON c.id=o.command
                     WHERE o.kind='file' AND o.path=?1 AND c.state!='retired'",
-                    [workspace_path(&path.to_string()).to_string_lossy().replace('\\', "/")], |r| r.get::<_,i64>(0));
+                    [workspace_path(&path.to_string())
+                        .to_string_lossy()
+                        .replace('\\', "/")],
+                    |r| r.get::<_, i64>(0),
+                );
                 if let Ok(id) = owner {
                     rule_ids.insert(id);
                 } else {
@@ -829,12 +857,16 @@ fn execute_rule(
     for path in &declared_outputs {
         if let Some(parent) = Path::new(path).parent() {
             if !parent.is_dir() {
-                std::fs::create_dir_all(parent)
-                    .wrap_err_with(|| format!("Could not create output directory {}", parent.display()))?;
+                std::fs::create_dir_all(parent).wrap_err_with(|| {
+                    format!("Could not create output directory {}", parent.display())
+                })?;
             }
         }
     }
-    let required_outputs = if rule_node.get_flags().contains(tupparser::OUTPUT_PRESENCE_FLAG) {
+    let required_outputs = if rule_node
+        .get_flags()
+        .contains(tupparser::OUTPUT_PRESENCE_FLAG)
+    {
         declared_outputs
     } else {
         Vec::new()
@@ -940,7 +972,7 @@ fn exec_nodes_to_run(
     let verbose = exec_options.verbose;
     let num_threads = exec_options.num_jobs;
     let term_progress = &exec_options.term_progress;
-    let timeout =  &exec_options.timeout;
+    let timeout = &exec_options.timeout;
     let conn = connection_pool.get()?;
     let rule_limits = tupdb::db::load_rule_parallelism(&conn)?;
     let mut tupfile_limits: HashMap<_, _> = tupdb::db::load_tupfile_parallelism(&conn)?
@@ -949,7 +981,10 @@ fn exec_nodes_to_run(
         .collect();
     for (id, memory) in tupdb::db::load_tupfile_job_memory(&conn)? {
         if let Some(jobs) = exec_options.profile.memory_jobs(memory) {
-            tupfile_limits.entry(id).and_modify(|limit| *limit = (*limit).min(jobs)).or_insert(jobs);
+            tupfile_limits
+                .entry(id)
+                .and_modify(|limit| *limit = (*limit).min(jobs))
+                .or_insert(jobs);
         }
     }
     let (trace_sender, trace_receiver) = crossbeam::channel::unbounded();
@@ -958,9 +993,7 @@ fn exec_nodes_to_run(
     let topo_order = dag.rule_batches(valid_rules.iter().map(Node::get_id));
     let mut batch_sizes = BTreeMap::new();
     for v in valid_rules.iter() {
-        *batch_sizes
-            .entry(topo_order[&v.get_id()])
-            .or_insert(0usize) += 1;
+        *batch_sizes.entry(topo_order[&v.get_id()]).or_insert(0usize) += 1;
     }
     let poisoned = PoisonedState::new(keep_going);
     let num_threads = num_threads.min(valid_rules.len());
@@ -1049,12 +1082,15 @@ fn exec_nodes_to_run(
             let term_progress = term_progress.clone();
             s.spawn(move |_| {
                 let mut conn = pool.get().expect("Failed to get connection from pool");
-                if let Err(e) =
-                    listen_to_processes(
-                        &mut conn, io_conn, root, || Ok(tracker.try_stop()?), poisoned.clone(), proc_receivers,
-                        &term_progress,
-                    )
-                {
+                if let Err(e) = listen_to_processes(
+                    &mut conn,
+                    io_conn,
+                    root,
+                    || Ok(tracker.try_stop()?),
+                    poisoned.clone(),
+                    proc_receivers,
+                    &term_progress,
+                ) {
                     poisoned.poisoned.store(true, Ordering::SeqCst);
                     poisoned.record_error(e.wrap_err("Error while listening to processes"));
                 }
@@ -1089,20 +1125,22 @@ fn exec_nodes_to_run(
                 ready.push_back(j);
             }
             let mut tupfile_slots = HashMap::<i64, TupfileJobSlots>::new();
-            let mut release_slots = |job: usize,
-                                     tupfile_slots: &mut HashMap<i64, TupfileJobSlots>,
-                                     ready: &mut VecDeque<usize>| {
-                let rule = &valid_rules[job];
-                if let Some(queue) = rule_limits.get(&rule.get_id())
-                    .and_then(|limit| deferred.get_mut(&limit.group_id))
-                {
-                    ready.extend(queue.pop_front());
-                }
-                if let Some(slots) = tupfile_slots.get_mut(&rule.get_srcid()) {
-                    slots.active -= 1;
-                    ready.extend(slots.waiting.pop_front());
-                }
-            };
+            let mut release_slots =
+                |job: usize,
+                 tupfile_slots: &mut HashMap<i64, TupfileJobSlots>,
+                 ready: &mut VecDeque<usize>| {
+                    let rule = &valid_rules[job];
+                    if let Some(queue) = rule_limits
+                        .get(&rule.get_id())
+                        .and_then(|limit| deferred.get_mut(&limit.group_id))
+                    {
+                        ready.extend(queue.pop_front());
+                    }
+                    if let Some(slots) = tupfile_slots.get_mut(&rule.get_srcid()) {
+                        slots.active -= 1;
+                        ready.extend(slots.waiting.pop_front());
+                    }
+                };
 
             let wg = crossbeam::sync::WaitGroup::new();
             for _ in 0..num_threads {
@@ -1214,11 +1252,13 @@ fn wait_for_children(
     let mut join_output = true;
     let mut outcome = loop {
         match ch.child.try_wait() {
-            Ok(Some(status)) => break if status.success() {
-                Ok(())
-            } else {
-                Err(format!("exited with {status}"))
-            },
+            Ok(Some(status)) => {
+                break if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("exited with {status}"))
+                }
+            }
             Err(e) => {
                 let _ = ch.child.kill();
                 let _ = ch.child.wait();
@@ -1341,10 +1381,8 @@ fn strip_filename_echo<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 }
 
 static RULE_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:^|:\s+)\s*(warning|(?:fatal )?error|note)(?: [a-z]+[0-9]+|\[[^\]]+\])?\s*:",
-    )
-    .unwrap()
+    Regex::new(r"(?i)(?:^|:\s+)\s*(warning|(?:fatal )?error|note)(?: [a-z]+[0-9]+|\[[^\]]+\])?\s*:")
+        .unwrap()
 });
 
 fn split_rule_stdout(stdout: &str) -> (String, String) {
@@ -1365,7 +1403,9 @@ fn color_rule_diagnostics(text: &str, style: console::Style, failed: bool) -> St
                 .and_then(|matched| matched.get(1));
             let style = match severity {
                 Some(level) if level.as_str().eq_ignore_ascii_case("warning") => &warning,
-                Some(level) if level.as_str().eq_ignore_ascii_case("note") => return line.to_owned(),
+                Some(level) if level.as_str().eq_ignore_ascii_case("note") => {
+                    return line.to_owned()
+                }
                 Some(_) => &error,
                 None if failed && !line.is_empty() => &error,
                 None => return line.to_owned(),
@@ -1432,7 +1472,9 @@ fn rule_command_output(rule: &Node, verbose: bool) -> String {
 
 fn clean_rule_output(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    console::strip_ansi_codes(&text).replace("\r\n", "\n").replace('\r', "\n")
+    console::strip_ansi_codes(&text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
 }
 
 fn format_rule_failure(directory: &Path, output: &str, reason: &str) -> String {
@@ -1496,8 +1538,13 @@ impl<'a> ProcessIOChecker<'a> {
     }
 
     fn mark_rule_succeeded(conn: &mut TupConnection, rule_id: i64, root: &Path) -> Result<()> {
-        let outputs = ProcessIOChecker { conn: conn.as_ref() }.fetch_outputs(rule_id as _)?;
-        let verify_content = conn.fetch_flags(rule_id)?.contains(tupparser::OUTPUT_PRESENCE_FLAG);
+        let outputs = ProcessIOChecker {
+            conn: conn.as_ref(),
+        }
+        .fetch_outputs(rule_id as _)?;
+        let verify_content = conn
+            .fetch_flags(rule_id)?
+            .contains(tupparser::OUTPUT_PRESENCE_FLAG);
         let tx = conn.deferred_transaction()?;
         for output in outputs.iter().filter(|output| output.is_file()) {
             let path = root.join(output.get_name());
@@ -1505,7 +1552,10 @@ impl<'a> ProcessIOChecker<'a> {
                 Ok(metadata) if metadata.is_file() => metadata,
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error).wrap_err_with(|| format!("Could not stat {}", path.display())),
+                Err(error) => {
+                    return Err(error)
+                        .wrap_err_with(|| format!("Could not stat {}", path.display()))
+                }
             };
             let mtime = metadata.file_mtime();
             if verify_content
@@ -1603,7 +1653,9 @@ impl<'a> ProcessIOChecker<'a> {
         mut timings: Option<&mut VerificationTimings>,
     ) -> Result<()> {
         let input = self.traced_file(trace, path_nodes, timings.as_deref_mut())?;
-        let Some((input_id, input_type)) = input else { return Ok(()); };
+        let Some((input_id, input_type)) = input else {
+            return Ok(());
+        };
         if input_type.is_generated() && !rule.get_flags().contains(tupparser::INSTALL_FLAG)
             && (trace.kind == EventType::Read as u8 || trace.kind == EventType::MapFile as u8)
             && self.conn.query_row(
@@ -1620,8 +1672,13 @@ impl<'a> ProcessIOChecker<'a> {
             return Ok(());
         }
         let inserted = time_verification(
-            timings.as_deref_mut().map(|timings| &mut timings.link_updates),
-            || self.conn.insert_observed_link(input_id, rule.get_id(), *rule.get_type()),
+            timings
+                .as_deref_mut()
+                .map(|timings| &mut timings.link_updates),
+            || {
+                self.conn
+                    .insert_observed_link(input_id, rule.get_id(), *rule.get_type())
+            },
         )?;
         if let Some(timings) = timings {
             timings.link_insert_attempts += 1;
@@ -1691,11 +1748,19 @@ impl<'b> IoConn<'b> {
         if generation.is_none() {
             return Ok(Vec::new());
         }
-        self.conn.fetch_io_with_path_ids(i64::from(child_id), generation)
+        self.conn
+            .fetch_io_with_path_ids(i64::from(child_id), generation)
             .wrap_err_with(|| format!("Could not read the I/O trace for process {child_id}"))
     }
 
-    fn insert_trace_row(&mut self, path: &str, pid: i64, generation: i64, kind: u8, child_count: i64) -> Result<()> {
+    fn insert_trace_row(
+        &mut self,
+        path: &str,
+        pid: i64,
+        generation: i64,
+        kind: u8,
+        child_count: i64,
+    ) -> Result<()> {
         let path_id = match self.path_ids.get(path) {
             Some(id) => *id,
             None => {
@@ -1704,7 +1769,8 @@ impl<'b> IoConn<'b> {
                 id
             }
         };
-        self.conn.insert_trace_with_path_id(path_id, pid, generation, kind, child_count)?;
+        self.conn
+            .insert_trace_with_path_id(path_id, pid, generation, kind, child_count)?;
         Ok(())
     }
 
@@ -1766,11 +1832,18 @@ impl<'b> IoConn<'b> {
                         let generation = evt_header.get_parent_process_gen();
                         let kind = event_type.clone() as u8;
                         let first = file_events.insert((
-                            parent_process_id, generation, kind, path.to_string(),
+                            parent_process_id,
+                            generation,
+                            kind,
+                            path.to_string(),
                         ));
                         if first {
                             self.insert_trace_row(
-                                &path, parent_process_id.into(), generation.into(), kind, child_cnt.into(),
+                                &path,
+                                parent_process_id.into(),
+                                generation.into(),
+                                kind,
+                                child_cnt.into(),
                             )?;
                         }
                         if let Some(path_id) = self.path_ids.get(path.as_ref()) {
@@ -1778,11 +1851,21 @@ impl<'b> IoConn<'b> {
                             match event_type {
                                 EventType::ExclusiveCreate => {
                                     // A prior write or a lossy path cannot prove an exclusive lifetime.
-                                    let prior_write = [EventType::Write, EventType::CreateOrOverwrite]
-                                        .into_iter().any(|write| file_events.contains(&(
-                                            parent_process_id, generation, write as u8, path.to_string(),
-                                        )));
-                                    if first && !prior_write && evt_header.get_path().to_str().is_some() {
+                                    let prior_write =
+                                        [EventType::Write, EventType::CreateOrOverwrite]
+                                            .into_iter()
+                                            .any(|write| {
+                                                file_events.contains(&(
+                                                    parent_process_id,
+                                                    generation,
+                                                    write as u8,
+                                                    path.to_string(),
+                                                ))
+                                            });
+                                    if first
+                                        && !prior_write
+                                        && evt_header.get_path().to_str().is_some()
+                                    {
                                         self.exclusive_files.insert(key, false);
                                     } else {
                                         self.exclusive_files.remove(&key);
@@ -1807,7 +1890,6 @@ impl<'b> IoConn<'b> {
                     }
                 }
             }
-
         }
         Ok(())
     }
@@ -1824,7 +1906,6 @@ fn listen_to_processes(
     mut proc_receivers: ProcReceivers,
     term_progress: &TermProgress,
 ) -> Result<()> {
-
     let mut rule_generations = HashMap::new();
 
     let mut rules_to_verify = RulesToVerify::default();
@@ -1862,8 +1943,11 @@ fn listen_to_processes(
             term_progress.println("Commands finished. Draining the file I/O trace...");
             term_progress.set_message("Draining file I/O");
             if profile {
-                term_progress.println(format!("I/O drain start: queued={} pending_rules={}",
-                    proc_receivers.trace_receiver.len(), rules_to_verify.to_verify.len()));
+                term_progress.println(format!(
+                    "I/O drain start: queued={} pending_rules={}",
+                    proc_receivers.trace_receiver.len(),
+                    rules_to_verify.to_verify.len()
+                ));
                 events_before_drain = io_conn.raw_events;
                 drain_start = Some(Instant::now());
             }
@@ -1904,13 +1988,19 @@ fn listen_to_processes(
             for rules in std::mem::take(&mut rules_to_verify.to_verify).chunks(LINK_BATCH_RULES) {
                 let started = profile.then(Instant::now);
                 let mut batch = time_verification(
-                    verification_timings.as_mut().map(|timings| &mut timings.link_updates),
+                    verification_timings
+                        .as_mut()
+                        .map(|timings| &mut timings.link_updates),
                     || conn.deferred_transaction(),
-                ).wrap_err("Could not start an observed-dependency batch")?;
+                )
+                .wrap_err("Could not start an observed-dependency batch")?;
                 let mut verified = Vec::with_capacity(rules.len());
                 for (child_id, rule_id, rule_name) in rules {
                     let generation = rule_generations.get(child_id).copied();
-                    let node = ProcessIOChecker { conn: batch.connection() }.fetch_node_by_id(*rule_id)?;
+                    let node = ProcessIOChecker {
+                        conn: batch.connection(),
+                    }
+                    .fetch_node_by_id(*rule_id)?;
                     match verify_node_io(
                         *child_id, generation, &node, rule_name, &io_conn, &mut batch,
                         &mut state, verification_timings.as_mut(),
@@ -1926,17 +2016,21 @@ fn listen_to_processes(
                     }
                 }
                 time_verification(
-                    verification_timings.as_mut().map(|timings| &mut timings.link_updates),
+                    verification_timings
+                        .as_mut()
+                        .map(|timings| &mut timings.link_updates),
                     || batch.commit(),
-                ).wrap_err("Could not commit an observed-dependency batch")?;
+                )
+                .wrap_err("Could not commit an observed-dependency batch")?;
                 if let Some(started) = started {
                     verification_time += started.elapsed();
                 }
 
                 for (rule_id, rule_name) in verified {
                     let started = profile.then(Instant::now);
-                    ProcessIOChecker::mark_rule_succeeded(conn, rule_id, root)
-                        .wrap_err_with(|| format!("Could not mark rule {rule_id} ({rule_name}) as succeeded"))?;
+                    ProcessIOChecker::mark_rule_succeeded(conn, rule_id, root).wrap_err_with(
+                        || format!("Could not mark rule {rule_id} ({rule_name}) as succeeded"),
+                    )?;
                     if let Some(started) = started {
                         save_time += started.elapsed();
                         saved += 1;
@@ -1955,8 +2049,8 @@ fn listen_to_processes(
             }
             if let Some(timings) = verification_timings {
                 let observed_dependency_db = timings.path_lookups + timings.link_updates;
-                let dependency_checks = verification_time
-                    .saturating_sub(timings.trace_reads + observed_dependency_db);
+                let dependency_checks =
+                    verification_time.saturating_sub(timings.trace_reads + observed_dependency_db);
                 term_progress.println(format!(
                     "I/O verification: seconds={:.3} rules={pending}",
                     verification_time.as_secs_f64(),
@@ -2021,10 +2115,15 @@ fn verify_node_io(
 ) -> Result<Result<()>> {
     // A failed rule rolls back only its own observed links.
     let links = time_verification(
-        timings.as_deref_mut().map(|timings| &mut timings.link_updates),
+        timings
+            .as_deref_mut()
+            .map(|timings| &mut timings.link_updates),
         || batch.savepoint(),
-    ).wrap_err("Could not start a rule's observed-dependency savepoint")?;
-    let mut checker = ProcessIOChecker { conn: links.connection() };
+    )
+    .wrap_err("Could not start a rule's observed-dependency savepoint")?;
+    let mut checker = ProcessIOChecker {
+        conn: links.connection(),
+    };
     let result = check_node_io(
         ch_id,
         generation,
@@ -2035,10 +2134,14 @@ fn verify_node_io(
         state,
         timings.as_deref_mut(),
     );
-    time_verification(
-        timings.map(|timings| &mut timings.link_updates),
-        || if result.is_ok() { links.commit() } else { links.rollback() },
-    ).wrap_err("Could not finish a rule's observed-dependency savepoint")?;
+    time_verification(timings.map(|timings| &mut timings.link_updates), || {
+        if result.is_ok() {
+            links.commit()
+        } else {
+            links.rollback()
+        }
+    })
+    .wrap_err("Could not finish a rule's observed-dependency savepoint")?;
     Ok(result)
 }
 
@@ -2053,7 +2156,9 @@ fn check_node_io(
     mut timings: Option<&mut VerificationTimings>,
 ) -> Result<()> {
     let mut io_vec = time_verification(
-        timings.as_deref_mut().map(|timings| &mut timings.trace_reads),
+        timings
+            .as_deref_mut()
+            .map(|timings| &mut timings.trace_reads),
         || io_conn.fetch_io(ch_id, generation),
     )?;
     let node_id = node.get_id();
@@ -2079,18 +2184,24 @@ fn check_node_io(
         let mut message = format!(
             "No workspace file I/O was recorded for process {ch_id} after the trace was drained. {coverage}"
         );
-        let mut declared_outputs = outs.iter().filter(|output| output.get_type() != &Excluded).peekable();
+        let mut declared_outputs = outs
+            .iter()
+            .filter(|output| output.get_type() != &Excluded)
+            .peekable();
         if declared_outputs.peek().is_some() {
             message.push_str("\nDeclared outputs:");
             for output in declared_outputs {
                 message.push_str("\n  ");
                 message.push_str(output.get_name());
-                let state = match std::fs::metadata(output.get_name()).map(|metadata| metadata.is_file()) {
-                    Ok(true) => " (exists on disk)",
-                    Ok(false) => " (not a file on disk)",
-                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound => " (missing on disk)",
-                    Err(_) => "",
-                };
+                let state =
+                    match std::fs::metadata(output.get_name()).map(|metadata| metadata.is_file()) {
+                        Ok(true) => " (exists on disk)",
+                        Ok(false) => " (not a file on disk)",
+                        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            " (missing on disk)"
+                        }
+                        Err(_) => "",
+                    };
                 message.push_str(state);
             }
         }
@@ -2132,7 +2243,9 @@ fn check_node_io(
         .conn
         .prepare_cached("DELETE FROM ObservedOutput WHERE rule_id = ?1")?
         .execute([node_id])?;
-    let inps = process_checker.conn.rule_inputs_with_origin(node_id)
+    let inps = process_checker
+        .conn
+        .rule_inputs_with_origin(node_id)
         .wrap_err("Could not load rule inputs")?;
     let mut linked_paths = HashSet::new();
     let mut linked_inputs = HashSet::new();
@@ -2144,8 +2257,14 @@ fn check_node_io(
                 || written.contains(workspace_path(input.get_name())))
         {
             time_verification(
-                timings.as_deref_mut().map(|timings| &mut timings.link_updates),
-                || process_checker.conn.delete_observed_link(input.get_id(), node_id),
+                timings
+                    .as_deref_mut()
+                    .map(|timings| &mut timings.link_updates),
+                || {
+                    process_checker
+                        .conn
+                        .delete_observed_link(input.get_id(), node_id)
+                },
             )?;
         } else if input.is_file() {
             if !observed {
@@ -2186,7 +2305,8 @@ fn check_node_io(
                     if let Some((id, RowType::GenF)) =
                         process_checker.traced_file(trace, path_nodes, timings.as_deref_mut())?
                     {
-                        process_checker.check_generated_input(&mut order, node_name, id, file_node)?;
+                        process_checker
+                            .check_generated_input(&mut order, node_name, id, file_node)?;
                     }
                 }
             }
@@ -2199,7 +2319,14 @@ fn check_node_io(
             {
                 continue;
             }
-            process_checker.record_observed_input(node, trace, path_nodes, &mut linked_inputs, timings.as_deref_mut())
+            process_checker
+                .record_observed_input(
+                    node,
+                    trace,
+                    path_nodes,
+                    &mut linked_inputs,
+                    timings.as_deref_mut(),
+                )
                 .wrap_err_with(|| format!("Could not record the observed input {file_node}"))?;
         } else {
             // Tasks do not declare outputs. Any observed write from a Task is ignored
@@ -2251,7 +2378,8 @@ fn check_node_io(
                 && generation.is_some_and(|gen| {
                     io_conn.exclusive_files.get(&(ch_id, gen, trace.path_id)) == Some(&true)
                 })
-                && Path::new(file_node).symlink_metadata()
+                && Path::new(file_node)
+                    .symlink_metadata()
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
                 continue;
@@ -2280,7 +2408,9 @@ fn check_node_io(
         for (inp, _) in &inps {
             let path = inp.get_name();
             if !ignore_pdb(path) && !observed_inputs.contains(workspace_path(path)) {
-                crate::build_log::stderr(format_args!("Proc:{ch_id} file {path} was not read by rule {node_name}"));
+                crate::build_log::stderr(format_args!(
+                    "Proc:{ch_id} file {path} was not read by rule {node_name}"
+                ));
             }
         }
     }
@@ -2289,9 +2419,13 @@ fn check_node_io(
         if io_vec.iter().any(|trace| {
             trace.kind == EventType::MapFile as u8 && same_workspace_path(&trace.path, path)
         }) {
-            crate::build_log::stderr(format_args!("Proc:{ch_id} Rule {node_name} mapped {path}, but no write was recorded"));
+            crate::build_log::stderr(format_args!(
+                "Proc:{ch_id} Rule {node_name} mapped {path}, but no write was recorded"
+            ));
         } else {
-            crate::build_log::stderr(format_args!("Proc:{ch_id} No write was recorded for {path} by rule {node_name}"));
+            crate::build_log::stderr(format_args!(
+                "Proc:{ch_id} No write was recorded for {path} by rule {node_name}"
+            ));
         }
     }
     Ok(())
@@ -2527,13 +2661,21 @@ mod execution_progress_tests {
         display: &str,
         verbose: bool,
     ) -> (PoisonedState, TermProgress, CompletedRule) {
-        let rule = Node::new_rule(1, 1, command.to_owned(), display.to_owned(), String::new(), 1);
+        let rule = Node::new_rule(
+            1,
+            1,
+            command.to_owned(),
+            display.to_owned(),
+            String::new(),
+            1,
+        );
         let progress = TermProgress::new("test");
         progress.set_rule_execution_len(1, indicatif::ProgressState::eta);
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let env = ExportedEnv::new();
-        let child = execute_rule(&rule, &env, Path::new("."), &sender, Vec::new(), verbose).unwrap();
+        let child =
+            execute_rule(&rule, &env, Path::new("."), &sender, Vec::new(), verbose).unwrap();
         let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
@@ -2639,7 +2781,10 @@ mod execution_progress_tests {
     #[test]
     fn recognizes_a_compiler_filename_echo_and_keeps_diagnostics() {
         let label = "hwEDIItemDataHM.cxx";
-        assert_eq!(strip_filename_echo("hwEDIItemDataHM.cxx\n", label), Some(""));
+        assert_eq!(
+            strip_filename_echo("hwEDIItemDataHM.cxx\n", label),
+            Some("")
+        );
         assert_eq!(
             strip_filename_echo("hwEDIItemDataHM.cxx\ncompiler warning\n", label),
             Some("compiler warning\n")
@@ -2737,8 +2882,10 @@ mod execution_progress_tests {
     #[test]
     fn cyclic_observations_are_discarded_but_declared_cycles_fail() {
         let pool = TupConnectionPool::new(":memory:", 1);
-        pool.get().unwrap().execute_batch(
-            "CREATE TABLE Node (id INTEGER PRIMARY KEY, type INTEGER NOT NULL);
+        pool.get()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE Node (id INTEGER PRIMARY KEY, type INTEGER NOT NULL);
              INSERT INTO Node VALUES (1, 1), (2, 4), (3, 6), (4, 10), (5, 0), (8, 0);
              CREATE TABLE NormalLink (
                 from_id INTEGER, to_id INTEGER, is_sticky INTEGER, to_type INTEGER, srcid INTEGER
@@ -2748,7 +2895,8 @@ mod execution_progress_tests {
              INSERT INTO NormalLink VALUES (1, 2, 1, 4, 99), (3, 4, 1, 4, 99),
                                            (2, 3, 0, 1, 99), (5, 3, 0, 1, NULL),
                                            (8, 3, 0, 1, NULL);",
-        ).unwrap();
+            )
+            .unwrap();
 
         let progress = TermProgress::new("test");
         let graph = prepare_for_execution(pool.clone(), &progress, &Default::default()).unwrap();
@@ -2761,10 +2909,13 @@ mod execution_progress_tests {
         assert!(graph.descendants(5).any(|id| id == 3));
         assert_eq!(graph.descendants(8).count(), 0);
 
-        pool.get().unwrap().execute_batch(
-            "INSERT INTO NormalLink VALUES (4, 1, 0, 1, NULL),
+        pool.get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO NormalLink VALUES (4, 1, 0, 1, NULL),
                                            (6, 7, 0, 1, NULL), (7, 6, 0, 1, NULL);",
-        ).unwrap();
+            )
+            .unwrap();
         let graph = prepare_for_execution(pool.clone(), &progress, &Default::default()).unwrap();
         assert!(graph.descendants(1).any(|id| id == 4));
         assert!(graph.descendants(5).any(|id| id == 3));
@@ -2777,7 +2928,8 @@ mod execution_progress_tests {
             |row| row.get(0),
         ).unwrap();
         assert!(!stale_exists);
-        conn.execute("INSERT INTO NormalLink VALUES (4, 1, 0, 1, 99)", []).unwrap();
+        conn.execute("INSERT INTO NormalLink VALUES (4, 1, 0, 1, 99)", [])
+            .unwrap();
         drop(conn);
 
         let error = prepare_for_execution(pool, &progress, &Default::default()).unwrap_err();
@@ -2792,27 +2944,54 @@ mod execution_progress_tests {
         tupdb::db::create_dyn_io_temp_tables(&trace_db).unwrap();
         let mut io = IoConn::new(&mut trace_db).unwrap();
         let (sender, receiver) = crossbeam::channel::unbounded();
-        let proc = ProcReceivers::new(crossbeam::channel::never(), receiver, crossbeam::channel::never());
+        let proc = ProcReceivers::new(
+            crossbeam::channel::never(),
+            receiver,
+            crossbeam::channel::never(),
+        );
         let root = std::env::temp_dir();
         let path = root.join("sample.h").to_string_lossy().into_owned();
         let id = 1234_i64 << 32;
         sender
-            .send(EventHeader::new(id, id, EventType::ProcessCreation, String::new(), 0))
+            .send(EventHeader::new(
+                id,
+                id,
+                EventType::ProcessCreation,
+                String::new(),
+                0,
+            ))
             .unwrap();
         for _ in 0..600 {
-            sender.send(EventHeader::new(id, id, EventType::Read, path.clone(), 0)).unwrap();
+            sender
+                .send(EventHeader::new(id, id, EventType::Read, path.clone(), 0))
+                .unwrap();
         }
         sender
-            .send(EventHeader::new(id + 1, 5678_i64 << 32, EventType::ProcessCreation, String::new(), 0))
+            .send(EventHeader::new(
+                id + 1,
+                5678_i64 << 32,
+                EventType::ProcessCreation,
+                String::new(),
+                0,
+            ))
             .unwrap();
-        sender.send(EventHeader::new(id, id, EventType::Open, path.clone(), 0)).unwrap();
-        sender.send(EventHeader::new(id + 1, id + 1, EventType::Read, path, 0)).unwrap();
+        sender
+            .send(EventHeader::new(id, id, EventType::Open, path.clone(), 0))
+            .unwrap();
+        sender
+            .send(EventHeader::new(id + 1, id + 1, EventType::Read, path, 0))
+            .unwrap();
         let mut generations = HashMap::new();
         for (stored, pending) in [(1, 92), (3, 0)] {
             let mut select = Select::new();
             select.recv(&proc.trace_receiver);
-            assert!(!proc.handle_trace(select.select(), &root, &mut generations, &mut io).unwrap());
-            assert_eq!(io.conn.fetch_io_for_generation(1234, 0).unwrap().len(), stored);
+            assert!(!proc
+                .handle_trace(select.select(), &root, &mut generations, &mut io)
+                .unwrap());
+            assert_eq!(
+                io.conn.fetch_io_for_generation(1234, 0).unwrap().len(),
+                stored
+            );
             assert_eq!(proc.trace_receiver.len(), pending);
             assert_eq!(io.raw_events, 604 - pending as u64);
             assert_eq!(io.file_rows, if pending == 0 { 4 } else { 1 });
@@ -2829,7 +3008,11 @@ mod execution_progress_tests {
 
         let root = std::env::current_dir()?;
         let scratch = tempfile::tempdir_in(&root)?;
-        let path = scratch.path().join("scratch").to_string_lossy().into_owned();
+        let path = scratch
+            .path()
+            .join("scratch")
+            .to_string_lossy()
+            .into_owned();
         let pool = TupConnectionPool::new(":memory:", 2);
         let mut trace = pool.get()?;
         tupdb::db::create_dyn_io_temp_tables(&mut trace)?;
@@ -2854,14 +3037,23 @@ mod execution_progress_tests {
             let pid = 100 + i as u32;
             let id = i64::from(pid) << 32;
             for kind in *events {
-                io.insert_trace(&root, &EventHeader::new(id, id, kind.clone(), path.clone(), 0), &mut seen)?;
+                io.insert_trace(
+                    &root,
+                    &EventHeader::new(id, id, kind.clone(), path.clone(), 0),
+                    &mut seen,
+                )?;
             }
             let result = verify_test_node_io(pid, Some(0), &rule, "archive", &io, &mut db);
             assert_eq!(result.is_ok(), *expected, "{events:?}: {result:?}");
         }
         std::fs::write(&path, "remnant")?;
         let error = verify_test_node_io(100, Some(0), &rule, "archive", &io, &mut db).unwrap_err();
-        assert!(error.to_string().contains("being written was not an output"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("being written was not an output"),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -3169,38 +3361,82 @@ mod execution_progress_tests {
                 exclusion_type = Excluded as u8,
             ))
             .unwrap();
-        let rule = Node::new_rule(42, 1, "link".into(), "Link library".into(), String::new(), 1);
+        let rule = Node::new_rule(
+            42,
+            1,
+            "link".into(),
+            "Link library".into(),
+            String::new(),
+            1,
+        );
         let io_conn = IoConn::new(&mut trace_db).unwrap();
 
-        let error = verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db)
-            .unwrap_err()
-            .to_string();
+        let error =
+            verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db)
+                .unwrap_err()
+                .to_string();
 
         assert!(error.contains("No workspace file I/O was recorded for process 1234"));
         assert!(error.contains("after the trace was drained"));
         assert!(error.contains("Declared outputs:\n  ./lib/sample.lib"));
         assert!(error.contains("generation 0"));
 
-        io_conn.conn.insert_trace("", 1234, 0, EventType::ProcessCreation as u8, 0).unwrap();
-        let error = verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db)
-            .unwrap_err().to_string();
+        io_conn
+            .conn
+            .insert_trace("", 1234, 0, EventType::ProcessCreation as u8, 0)
+            .unwrap();
+        let error =
+            verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db)
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("saw the rule process"));
 
-        io_conn.conn.insert_trace("./lib/sample.lib", 1234, 0, EventType::Write as u8, 0).unwrap();
+        io_conn
+            .conn
+            .insert_trace("./lib/sample.lib", 1234, 0, EventType::Write as u8, 0)
+            .unwrap();
         #[cfg(windows)]
         let header = r"lib\sample.h";
         #[cfg(not(windows))]
         let header = "lib/sample.h";
-        io_conn.conn.insert_trace(header, 1234, 0, EventType::MapFile as u8, 0).unwrap();
-        let outputs = ProcessIOChecker { conn: rule_db.as_ref() }.fetch_outputs(42).unwrap();
-        assert!(output_matches_declared(&outputs, &r"lib\sample.exp".to_owned()));
-        assert!(!output_matches_declared(&outputs, &"other/sample.exp".to_owned()));
-        assert!(!output_matches_declared(&outputs, &"lib/sampleXexp".to_owned()));
-        io_conn.conn.insert_trace("lib/sample.exp", 1234, 0, EventType::Open as u8, 0).unwrap();
-        io_conn.conn.insert_trace("lib/sample.exp", 1234, 0, EventType::Write as u8, 0).unwrap();
+        io_conn
+            .conn
+            .insert_trace(header, 1234, 0, EventType::MapFile as u8, 0)
+            .unwrap();
+        let outputs = ProcessIOChecker {
+            conn: rule_db.as_ref(),
+        }
+        .fetch_outputs(42)
+        .unwrap();
+        assert!(output_matches_declared(
+            &outputs,
+            &r"lib\sample.exp".to_owned()
+        ));
+        assert!(!output_matches_declared(
+            &outputs,
+            &"other/sample.exp".to_owned()
+        ));
+        assert!(!output_matches_declared(
+            &outputs,
+            &"lib/sampleXexp".to_owned()
+        ));
+        io_conn
+            .conn
+            .insert_trace("lib/sample.exp", 1234, 0, EventType::Open as u8, 0)
+            .unwrap();
+        io_conn
+            .conn
+            .insert_trace("lib/sample.exp", 1234, 0, EventType::Write as u8, 0)
+            .unwrap();
         // A later process reused the PID. Its events must stay out of this rule.
-        io_conn.conn.insert_trace("./unrelated.obj", 1234, 1, EventType::Write as u8, 0).unwrap();
-        io_conn.conn.insert_trace("", 1234, 2, EventType::ProcessCreation as u8, 0).unwrap();
+        io_conn
+            .conn
+            .insert_trace("./unrelated.obj", 1234, 1, EventType::Write as u8, 0)
+            .unwrap();
+        io_conn
+            .conn
+            .insert_trace("", 1234, 2, EventType::ProcessCreation as u8, 0)
+            .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let undeclared_file = directory.path().join("undeclared.obj");
         std::fs::write(&undeclared_file, b"object").unwrap();
@@ -3211,14 +3447,20 @@ mod execution_progress_tests {
                 .insert_trace(path, 1234, 0, EventType::Write as u8, 0)
                 .unwrap();
         }
-        let failure = verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db)
-            .unwrap_err();
-        assert!(failure.to_string().contains("undeclared.obj"), "{failure:#}");
-        let observed_edges = rule_db.query_row(
-            "SELECT group_concat(from_id) FROM NormalLink WHERE to_id=42 AND srcid IS NULL",
-            [],
-            |row| row.get::<_, String>(0),
-        ).unwrap();
+        let failure =
+            verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db)
+                .unwrap_err();
+        assert!(
+            failure.to_string().contains("undeclared.obj"),
+            "{failure:#}"
+        );
+        let observed_edges = rule_db
+            .query_row(
+                "SELECT group_concat(from_id) FROM NormalLink WHERE to_id=42 AND srcid IS NULL",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
         assert_eq!(observed_edges, "48");
 
         io_conn
@@ -3236,64 +3478,103 @@ mod execution_progress_tests {
                 .unwrap();
         }
         verify_test_node_io(1234, Some(0), &rule, "Link library", &io_conn, &mut rule_db).unwrap();
-        let still_observed: bool = rule_db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=48 AND to_id=42)",
-            [],
-            |row| row.get(0),
-        ).unwrap();
+        let still_observed: bool = rule_db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=48 AND to_id=42)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert!(!still_observed);
         #[cfg(windows)]
-        assert!(verify_test_node_io(1234, None, &rule, "Link library", &io_conn, &mut rule_db)
-            .unwrap_err().to_string().contains("no matching rule process start"));
+        assert!(
+            verify_test_node_io(1234, None, &rule, "Link library", &io_conn, &mut rule_db)
+                .unwrap_err()
+                .to_string()
+                .contains("no matching rule process start")
+        );
         let mut path_nodes = ObservedPathNodes::new();
         let mut linked_inputs = HashSet::new();
-        let mut trace = TraceEvent { path_id: 1_i64 << 32, path: "./lib/other.lib".to_owned(), kind: EventType::Open as u8 };
+        let mut trace = TraceEvent {
+            path_id: 1_i64 << 32,
+            path: "./lib/other.lib".to_owned(),
+            kind: EventType::Open as u8,
+        };
         let mut timings = VerificationTimings::default();
-        ProcessIOChecker { conn: rule_db.as_ref() }
-            .record_observed_input(&rule, &trace, &mut path_nodes, &mut linked_inputs, Some(&mut timings)).unwrap();
-        let generated_link: bool = rule_db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
-            [],
-            |row| row.get(0),
-        ).unwrap();
+        ProcessIOChecker {
+            conn: rule_db.as_ref(),
+        }
+        .record_observed_input(
+            &rule,
+            &trace,
+            &mut path_nodes,
+            &mut linked_inputs,
+            Some(&mut timings),
+        )
+        .unwrap();
+        let generated_link: bool = rule_db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert!(!generated_link);
         rule_db.delete_stale_links(1, 1).unwrap();
         let dependency = rule_db
-            .query_row(
-                "SELECT from_id, to_id, srcid FROM NormalLink",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?)),
-            )
+            .query_row("SELECT from_id, to_id, srcid FROM NormalLink", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })
             .unwrap();
         assert_eq!(dependency, (44, 42, None));
         trace.kind = EventType::Read as u8;
-        let checker = ProcessIOChecker { conn: rule_db.as_ref() };
+        let checker = ProcessIOChecker {
+            conn: rule_db.as_ref(),
+        };
         for _ in 0..2 {
-            checker.record_observed_input(&rule, &trace, &mut path_nodes, &mut linked_inputs, Some(&mut timings)).unwrap();
+            checker
+                .record_observed_input(
+                    &rule,
+                    &trace,
+                    &mut path_nodes,
+                    &mut linked_inputs,
+                    Some(&mut timings),
+                )
+                .unwrap();
         }
         assert_eq!(path_nodes.len(), 1);
         assert_eq!(timings.link_insert_attempts, 1);
         assert_eq!(timings.link_rows_inserted, 1);
-        let generated_link: bool = rule_db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
-            [],
-            |row| row.get(0),
-        ).unwrap();
+        let generated_link: bool = rule_db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM NormalLink WHERE from_id=45 AND to_id=42)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert!(generated_link);
 
-        rule_db.execute(
-            "UPDATE LiveNode SET flags = ? WHERE id = 42",
-            [tupparser::OUTPUT_PRESENCE_FLAG.to_string()],
-        ).unwrap();
+        rule_db
+            .execute(
+                "UPDATE LiveNode SET flags = ? WHERE id = 42",
+                [tupparser::OUTPUT_PRESENCE_FLAG.to_string()],
+            )
+            .unwrap();
         verify_test_node_io(4321, Some(0), &rule, "Link library", &io_conn, &mut rule_db).unwrap();
 
-        rule_db.execute_batch(
-            "CREATE TABLE NodeSha (id INTEGER PRIMARY KEY, sha TEXT);
+        rule_db
+            .execute_batch(
+                "CREATE TABLE NodeSha (id INTEGER PRIMARY KEY, sha TEXT);
              CREATE TABLE ChangeList (id INTEGER PRIMARY KEY, type INTEGER, change INTEGER);
              INSERT INTO ChangeList VALUES (42, 1, 0), (47, 1, 0);
              UPDATE DirPathBuf SET name = '.';
-             UPDATE LiveNode SET name = 'Cargo.toml' WHERE id = 43;"
-        ).unwrap();
+             UPDATE LiveNode SET name = 'Cargo.toml' WHERE id = 43;",
+            )
+            .unwrap();
         rule_db.execute_batch(VERIFIED_OUTPUT_SCHEMA).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         drop(io_conn);
@@ -3325,17 +3606,30 @@ mod execution_progress_tests {
                 move || {
                     let trace = trace.take().expect("trace stopped twice");
                     let id = 4321_i64 << 32;
-                    trace.send(EventHeader::new(id, id, EventType::ProcessCreation, String::new(), 0))?;
+                    trace.send(EventHeader::new(
+                        id,
+                        id,
+                        EventType::ProcessCreation,
+                        String::new(),
+                        0,
+                    ))?;
                     Ok(())
                 }
             },
             poisoned.clone(),
             ProcReceivers::new(completed_rx, trace_rx, spawned_rx),
             &TermProgress::new("test"),
-        ).unwrap();
-        assert!(poisoned.take_errors().unwrap().to_string().contains("Build failed (1 errors)"));
+        )
+        .unwrap();
+        assert!(poisoned
+            .take_errors()
+            .unwrap()
+            .to_string()
+            .contains("Build failed (1 errors)"));
 
-        let remaining = rule_db.query_row("SELECT id FROM ChangeList", [], |row| row.get::<_, i64>(0)).unwrap();
+        let remaining = rule_db
+            .query_row("SELECT id FROM ChangeList", [], |row| row.get::<_, i64>(0))
+            .unwrap();
         assert_eq!(remaining, 47);
         let timed: i64 = rule_db
             .query_row(
@@ -3345,7 +3639,11 @@ mod execution_progress_tests {
             )
             .unwrap();
         assert_eq!(timed, 2);
-        let mtime = rule_db.query_row("SELECT mtime_ns FROM Node WHERE id = 43", [], |row| row.get::<_, i64>(0)).unwrap();
+        let mtime = rule_db
+            .query_row("SELECT mtime_ns FROM Node WHERE id = 43", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
         let path = root.join("Cargo.toml");
         assert_eq!(mtime, scan::metadata(&path).unwrap().file_mtime());
         assert_eq!(
@@ -3358,7 +3656,8 @@ mod execution_progress_tests {
     fn changed_presence_output_reschedules_its_owner_and_consumer() {
         let pool = TupConnectionPool::new(":memory:", 1);
         let conn = pool.get().unwrap();
-        conn.execute_batch(include_str!("../../tupdb/src/sql/node_table.sql")).unwrap();
+        conn.execute_batch(include_str!("../../tupdb/src/sql/node_table.sql"))
+            .unwrap();
         conn.execute_batch(
             "CREATE TABLE DirPathBuf (id INTEGER PRIMARY KEY, name TEXT);
              INSERT INTO DirPathBuf VALUES (1, '.');
@@ -3368,22 +3667,33 @@ mod execution_progress_tests {
                 (13, 1, 1, 'consume', '', 10);
              UPDATE Node SET display_str = '' WHERE type = 1;
              INSERT INTO NormalLink (from_id, to_id, is_sticky, to_type, srcid)
-                VALUES (11, 12, 1, 4, 10), (12, 13, 0, 1, 10);"
-        ).unwrap();
+                VALUES (11, 12, 1, 4, 10), (12, 13, 0, 1, 10);",
+        )
+        .unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let hash = tupparser::transform::compute_hash(root.join("Cargo.toml")).unwrap();
         conn.execute_batch(VERIFIED_OUTPUT_SCHEMA).unwrap();
-        conn.execute("INSERT INTO VerifiedOutput VALUES (12, 11, ?1)", [&hash]).unwrap();
+        conn.execute("INSERT INTO VerifiedOutput VALUES (12, 11, ?1)", [&hash])
+            .unwrap();
         reschedule_stale_presence_outputs(&conn, root, |_| true).unwrap();
         assert!(conn.fetch_rules_to_run().unwrap().is_empty());
 
         // A reparse may record the current bytes in NodeSha without the owner running.
         conn.update_node_sha(12, &hash).unwrap();
-        conn.execute("UPDATE VerifiedOutput SET hash = 'different fingerprint'", []).unwrap();
+        conn.execute(
+            "UPDATE VerifiedOutput SET hash = 'different fingerprint'",
+            [],
+        )
+        .unwrap();
         reschedule_stale_presence_outputs(&conn, root, |_| false).unwrap();
         assert!(conn.fetch_rules_to_run().unwrap().is_empty());
         reschedule_stale_presence_outputs(&conn, root, |_| true).unwrap();
-        let mut scheduled: Vec<_> = conn.fetch_rules_to_run().unwrap().iter().map(Node::get_id).collect();
+        let mut scheduled: Vec<_> = conn
+            .fetch_rules_to_run()
+            .unwrap()
+            .iter()
+            .map(Node::get_id)
+            .collect();
         scheduled.sort_unstable();
         assert_eq!(scheduled, [11, 13]);
     }
@@ -3393,9 +3703,13 @@ mod execution_progress_tests {
         let root = env!("CARGO_MANIFEST_DIR");
         assert!(check_required_outputs(&[format!("{root}/Cargo.toml")]).is_ok());
         assert!(check_required_outputs(&[format!("{root}/src")])
-            .unwrap_err().contains("src is not a file"));
-        assert!(check_required_outputs(&[format!("{root}/src/missing-import.lib")])
-            .unwrap_err().contains("missing-import.lib is unavailable"));
+            .unwrap_err()
+            .contains("src is not a file"));
+        assert!(
+            check_required_outputs(&[format!("{root}/src/missing-import.lib")])
+                .unwrap_err()
+                .contains("missing-import.lib is unavailable")
+        );
     }
 
     #[test]
@@ -3413,9 +3727,13 @@ mod execution_progress_tests {
             (output, 1, EventType::Write),
             (output, 1, EventType::Write),
         ] {
-            trace_db.insert_trace(path, 1234, gen, kind as u8, 0).unwrap();
+            trace_db
+                .insert_trace(path, 1234, gen, kind as u8, 0)
+                .unwrap();
         }
-        let paths = trace_db.fetch_io_paths(1234, EventType::Write as u8).unwrap();
+        let paths = trace_db
+            .fetch_io_paths(1234, EventType::Write as u8)
+            .unwrap();
         assert_eq!(paths, [output]);
         assert!(same_workspace_path(&paths[0], "./lib/sample.obj"));
         let declared_paths = HashSet::from([workspace_path("./lib/sample.obj")]);
@@ -3427,14 +3745,18 @@ mod execution_progress_tests {
         for keep_going in [false, true] {
             let progress = TermProgress::new("test");
             let poisoned = PoisonedState::new(keep_going);
-            let output = clean_rule_output(b"\x1b[31mcompiler diagnostic\x1b[0m\r\nnext\r\x1b[2Klast");
+            let output =
+                clean_rule_output(b"\x1b[31mcompiler diagnostic\x1b[0m\r\nnext\r\x1b[2Klast");
             assert_eq!(output, "compiler diagnostic\nnext\nlast");
             let details = format_rule_failure(Path::new("src"), "", "exited with status 1");
             poisoned.record_rule_failure(&progress, "compile", &details);
             poisoned.record_diagnostics(&progress, "compile", &output, true);
             poisoned.record_rule_failure(&progress, "link", "\nmissing library");
             poisoned.record_diagnostics(&progress, "lint", "lint warning", false);
-            let summary = poisoned.finish_execution(&progress).unwrap_err().to_string();
+            let summary = poisoned
+                .finish_execution(&progress)
+                .unwrap_err()
+                .to_string();
             for expected in [
                 "Build failed (2 errors)",
                 "compile Fail",

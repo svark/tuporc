@@ -425,12 +425,17 @@ fn replay_unproven_files_and_partial_attempts() -> Result<()> {
 
 fn declared_task(name: &str, fields: &[&str]) -> InstallTask {
     let mut task = task(name);
-    task.commands[0].text = format!("tup-install-copy {}", serde_json::to_string(fields).unwrap());
+    task.commands[0].text = format!(
+        "tup-install-copy {}",
+        serde_json::to_string(fields).unwrap()
+    );
     task
 }
 
 fn run_declared(root: &Path, db: &Connection, command: &Command) -> Result<Outcome> {
-    Checks::new(root)?.execute(db, command, false, |_| bail!("declared copy invoked a shell"))
+    Checks::new(root)?.execute(db, command, false, |_| {
+        bail!("declared copy invoked a shell")
+    })
 }
 
 #[test]
@@ -553,14 +558,24 @@ fn declared_copies_adopt_preserve_and_refuse_regular_producers() -> Result<()> {
         assert_eq!(run_declared(root, &db, c)?, Outcome::Clean);
         assert_eq!(fs::read_to_string(root.join(name))?, "first");
     }
-    let saved = fs::read_dir(root.join(".tup/install-adoption"))?.next().unwrap()?.path();
+    let saved = fs::read_dir(root.join(".tup/install-adoption"))?
+        .next()
+        .unwrap()?
+        .path();
     assert_eq!(fs::read_to_string(saved)?, "local legacy data");
-    assert_eq!(db.query_row("SELECT SUM(created) FROM InstallOutput", [], |r| r.get::<_, i64>(0))?, 1);
+    assert_eq!(
+        db.query_row("SELECT SUM(created) FROM InstallOutput", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
     let error = run_declared(root, &db, command(&plan, "conflict")).unwrap_err();
     assert!(error.to_string().contains("already generated"), "{error}");
     assert_eq!(fs::read_to_string(root.join("generated"))?, "first");
 
-    db.execute("UPDATE InstallCommand SET state='retired' WHERE id IN (SELECT command FROM InstallOutput)", [])?;
+    db.execute(
+        "UPDATE InstallCommand SET state='retired' WHERE id IN (SELECT command FROM InstallOutput)",
+        [],
+    )?;
     Checks::new(root)?.cleanup(&db, &[])?;
     assert!(root.join("same").is_file());
     assert!(root.join("different").is_file());
@@ -580,13 +595,19 @@ fn declared_copy_reads_and_rechecks_workspace_directory_aliases() -> Result<()> 
         .arg(root.join("packages"))
         .arg(outside.path())
         .output()?
-        .status.success());
+        .status
+        .success());
     #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), root.join("packages"))?;
-    reconcile(&db, 2, 2, &[
-        declared_task("copy", &["tree", "packages", "stage"]),
-        declared_task("blocked", &["file", "generated", "packages/blocked"]),
-    ])?;
+    reconcile(
+        &db,
+        2,
+        2,
+        &[
+            declared_task("copy", &["tree", "packages", "stage"]),
+            declared_task("blocked", &["file", "generated", "packages/blocked"]),
+        ],
+    )?;
     let plan = Plan::load(&db)?;
     let c = command(&plan, "copy");
     assert_eq!(run_declared(root, &db, c)?, Outcome::Published);
@@ -609,13 +630,29 @@ fn retiring_static_install_rule_keeps_declared_adoption_candidate() -> Result<()
     let root = &project.0;
     db.execute("UPDATE Node SET flags='i' WHERE id=3", [])?;
     db.execute("INSERT INTO ChangeList(id,type,change) VALUES(4,4,1)", [])?;
-    reconcile(&db, 2, 2, &[declared_task("copy", &["file", "tree/source", "generated"])])?;
+    reconcile(
+        &db,
+        2,
+        2,
+        &[declared_task("copy", &["file", "tree/source", "generated"])],
+    )?;
     protect_manifests(&db)?;
-    assert_eq!(db.query_row("SELECT type FROM Node WHERE id=4", [], |r| r.get::<_, i64>(0))?, 0);
-    assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM ChangeList WHERE id=4 AND change=1)", [], |r| r.get::<_, bool>(0))?);
+    assert_eq!(
+        db.query_row("SELECT type FROM Node WHERE id=4", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert!(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ChangeList WHERE id=4 AND change=1)",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
     assert_eq!(fs::read_to_string(root.join("generated"))?, "first");
     let plan = Plan::load(&db)?;
-    assert_eq!(run_declared(root, &db, command(&plan, "copy"))?, Outcome::Published);
+    assert_eq!(
+        run_declared(root, &db, command(&plan, "copy"))?,
+        Outcome::Published
+    );
     assert_eq!(fs::read_to_string(root.join("generated"))?, "second");
     Ok(())
 }

@@ -415,6 +415,14 @@ fn main() -> ExitCode {
 
 fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
     let args = Args::parse();
+    let command = std::iter::once(APPNAME.to_owned())
+        .chain(
+            std::env::args_os()
+                .skip(1)
+                .map(|argument| argument.to_string_lossy().into_owned()),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
     HIDE_PROGRESS.store(args.term.as_deref() == Some("dumb"), Ordering::Relaxed);
     #[cfg(windows)]
     if let Some(bootstrap) = args.trace_helper {
@@ -570,7 +578,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                     lock_for_update(&root, skip_scan)?;
                 if let Some(path) = log_file {
                     let path = root.join(path);
-                    build_log::start(&path)
+                    build_log::start(&path, &command)
                         .wrap_err_with(|| format!("Could not open build log {}", path.display()))?;
                 }
                 build_log::stdout(format_args!("Updating db {}", target.join(" ")));

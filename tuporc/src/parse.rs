@@ -1,4 +1,5 @@
 //! This module contains functions to parse Tupfiles and add rules to the database
+use crate::cancellation::{check as check_cancel, requested as is_cancelled};
 use crate::scan::{HashedPath, MAX_THRS_DIRS};
 use crate::{scan, TermProgress};
 use bimap::BiMap;
@@ -13,7 +14,6 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use crate::cancellation::{check as check_cancel, requested as is_cancelled};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tupdb::db::RowType::{Dir, DirGen, Env, Excluded, File, GenF, Glob, Rule, Task, TupF};
 use tupdb::db::{
@@ -35,8 +35,8 @@ use tupparser::transform::{
     compute_dir_hash, compute_hash, parse_env_signature, ExportedEnv, StatementsToResolve,
 };
 use tupparser::{
-    GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RuleDescriptor,
-    RuleRefDescriptor, TaskDescriptor, TupPathDescriptor,
+    GlobPathDescriptor, GroupPathDescriptor, PathDescriptor, RuleDescriptor, RuleRefDescriptor,
+    TaskDescriptor, TupPathDescriptor,
 };
 use tupparser::{ParsedTupfile, ReadWriteBufferObjects, ResolvedRules, TupParser};
 use RowType::Group;
@@ -148,7 +148,10 @@ impl NodeToInsert {
             NodeToInsert::GeneratedFile(_, _, _) => GenF,
             NodeToInsert::Task(_) => Task,
             NodeToInsert::InputFile(path, _)
-                if path.get_path_ref().as_path().file_name()
+                if path
+                    .get_path_ref()
+                    .as_path()
+                    .file_name()
                     .is_some_and(|name| crate::is_tupfile(name.to_string_lossy())) =>
             {
                 TupF
@@ -212,7 +215,10 @@ impl NodeToInsert {
                 let display = read_write_buffer_objects.get_rule(r).get_display_str();
                 if display.trim().is_empty() {
                     if let Some(target) = primary_target {
-                        return read_write_buffer_objects.get_path(target).file_name().to_string();
+                        return read_write_buffer_objects
+                            .get_path(target)
+                            .file_name()
+                            .to_string();
                     }
                 }
                 display
@@ -877,7 +883,8 @@ pub(crate) fn task_recipes(
             "recipe": lines,
             "input_recipe": input_recipe,
             "raw_recipe": raw_recipe
-        }).to_string()]),
+        })
+        .to_string()]),
     }
 }
 
@@ -975,9 +982,7 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     term_progress.set_main_len(tupfiles.len() as u64, "Parsing Tupfiles");
     let result = TupParser::try_new_from(root.as_ref(), db)
         .map_err(Report::from)
-        .and_then(|parser| {
-            parse_and_add_rules_to_db(parser, &tupfiles, &term_progress, keep_going)
-        })
+        .and_then(|parser| parse_and_add_rules_to_db(parser, &tupfiles, &term_progress, keep_going))
         .and_then(|()| check_cancel());
     term_progress.finish_main("Done parsing Tupfiles");
     if result.is_err() {
@@ -985,11 +990,10 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        if let Err(error) = connection
-            .get()
-            .map_err(Report::from)
-            .and_then(|conn| conn.set_run_status("parse", "failed", now).map_err(Report::from))
-        {
+        if let Err(error) = connection.get().map_err(Report::from).and_then(|conn| {
+            conn.set_run_status("parse", "failed", now)
+                .map_err(Report::from)
+        }) {
             log::error!("Could not record parse failure: {error}");
         }
     }
@@ -1002,10 +1006,9 @@ fn insert_link(
     crossref: &mut CrossRefMaps,
     generation: i64,
 ) -> Result<()> {
-    let insert =
-        |from_id: i64, to_id: i64, is_sticky: u8, tup_id: i64, to_type: RowType| {
-            tx.insert_link(from_id, to_id, is_sticky, tup_id, to_type, generation)
-        };
+    let insert = |from_id: i64, to_id: i64, is_sticky: u8, tup_id: i64, to_type: RowType| {
+        tx.insert_link(from_id, to_id, is_sticky, tup_id, to_type, generation)
+    };
     match link {
         Link::InputToRule(i, rd, td) => {
             let input_id = crossref.get_path_db_id_ok(&i)?;
@@ -1114,7 +1117,7 @@ fn insert_links(
 fn add_links_from_to_rules_and_groups(
     resolved_rules: &ResolvedRules,
     link_collector: &mut LinkCollector,
-    poisoned: &Arc<AtomicBool>
+    poisoned: &Arc<AtomicBool>,
 ) {
     for rl in resolved_rules.get_resolved_links().iter() {
         if poisoned.load(Ordering::Relaxed) {
@@ -1140,7 +1143,11 @@ fn add_links_from_to_rules_and_groups(
     }
 }
 
-fn collect_links_from_to_globs(resolved_rules: &ResolvedRules, link_collector: &mut LinkCollector, poisoned: &Arc<AtomicBool>) {
+fn collect_links_from_to_globs(
+    resolved_rules: &ResolvedRules,
+    link_collector: &mut LinkCollector,
+    poisoned: &Arc<AtomicBool>,
+) {
     for glob_desc in resolved_rules.get_globs_read() {
         if poisoned.load(Ordering::Relaxed) {
             return;
@@ -1579,13 +1586,17 @@ fn graph_snapshot(
     add_links_from_to_rules_and_groups(resolved_rules, &mut link_collector, poisoned);
     Ok(TupBuildGraphSnapshot::new(
         parsed.install_tasks,
-        resolved_rules.get_rules().iter().filter_map(|rule| {
-            Some((
-                rule.get_rule_desc().clone(),
-                rule.get_rule_ref().clone(),
-                rule.max_parallel()?,
-            ))
-        }).collect(),
+        resolved_rules
+            .get_rules()
+            .iter()
+            .filter_map(|rule| {
+                Some((
+                    rule.get_rule_desc().clone(),
+                    rule.get_rule_ref().clone(),
+                    rule.max_parallel()?,
+                ))
+            })
+            .collect(),
         resolved_rules.get_tupid().clone(),
         exports,
         nodes,
@@ -1787,16 +1798,20 @@ where
                 let mut rule_limits = Vec::with_capacity(tup_link_info.rule_limits.len());
                 for (rule, declaration, max_jobs) in &tup_link_info.rule_limits {
                     let rule_id = crossref.get_rule_db_id_ok(rule)?.0;
-                    let (group_id, group_limit) = *groups
-                        .entry(declaration)
-                        .or_insert((rule_id, *max_jobs));
+                    let (group_id, group_limit) =
+                        *groups.entry(declaration).or_insert((rule_id, *max_jobs));
                     if *max_jobs != group_limit {
-                        return Err(eyre!("Conflicting .MAXPARALLEL values for rule {declaration}"));
+                        return Err(eyre!(
+                            "Conflicting .MAXPARALLEL values for rule {declaration}"
+                        ));
                     }
-                    rule_limits.push((rule_id, tupdb::db::RuleParallelism {
-                        group_id,
-                        max_jobs: *max_jobs,
-                    }));
+                    rule_limits.push((
+                        rule_id,
+                        tupdb::db::RuleParallelism {
+                            group_id,
+                            max_jobs: *max_jobs,
+                        },
+                    ));
                 }
                 tupdb::db::replace_rule_parallelism(tx, dbid, &rule_limits)?;
                 tupdb::db::set_tupfile_parallelism(tx, dbid, tup_link_info.max_parallel)?;
@@ -2014,7 +2029,11 @@ pub(crate) fn insert_path(
         srcid,
     )?;
     if rtype.is_dir() {
-        tx.insert_into_dirpathuf(nid, cur_parent_id, &db_path_str(pd.get_path_ref().as_path()))?;
+        tx.insert_into_dirpathuf(
+            nid,
+            cur_parent_id,
+            &db_path_str(pd.get_path_ref().as_path()),
+        )?;
     }
     cross_ref_maps.add_path_xref(pd.clone(), nid, cur_parent_id);
     Ok((nid, cur_parent_id))
@@ -2078,8 +2097,12 @@ fn ensure_parent_inserted(
     if pardir_type.eq(&DirGen) {
         // make sure the directory is physically present for generated files
         let parent_path_from_root = path_buffers.get_root_dir().join(parent_path);
-        fs::create_dir_all(&parent_path_from_root)
-            .wrap_err_with(|| format!("Could not create output directory {}", parent_path_from_root.display()))?;
+        fs::create_dir_all(&parent_path_from_root).wrap_err_with(|| {
+            format!(
+                "Could not create output directory {}",
+                parent_path_from_root.display()
+            )
+        })?;
     }
 
     if let Some((dir, pardir)) = cross_ref_maps.get_path_db_id(parent) {
@@ -2320,7 +2343,8 @@ impl Collector {
     }
 
     fn collect_rule(&mut self, p: &RuleDescriptor, primary_target: Option<&PathDescriptor>) {
-        self.nodes_to_insert.push(NodeToInsert::Rule(p.clone(), primary_target.cloned()));
+        self.nodes_to_insert
+            .push(NodeToInsert::Rule(p.clone(), primary_target.cloned()));
     }
     fn collect_task(&mut self, p: &TaskDescriptor, _hash: Option<String>) {
         self.nodes_to_insert.push(NodeToInsert::Task(p.clone()));
@@ -2373,7 +2397,11 @@ impl Collector {
             );
         }
     }
-    fn add_rule_node(&mut self, rule_desc: &RuleDescriptor, primary_target: Option<&PathDescriptor>) {
+    fn add_rule_node(
+        &mut self,
+        rule_desc: &RuleDescriptor,
+        primary_target: Option<&PathDescriptor>,
+    ) {
         let rule_formula = self.read_write_buffer_objects.get_rule(rule_desc);
         let name = rule_formula.get_rule_str();
         let ref ph = self.read_write_buffer_objects;
@@ -2441,7 +2469,10 @@ fn insert_nodes(
         // Growing a tree leaves its command unchanged. Newly declared outputs
         // start as unborn, so the normal deleted-output scan cannot dirty it.
         if let NodeToInsert::GeneratedFile(_, SrcId::RuleId(rule), None) = node_to_insert {
-            if read_write_buf.get_rule(rule).get_flags().contains(tupparser::INSTALL_FLAG)
+            if read_write_buf
+                .get_rule(rule)
+                .get_flags()
+                .contains(tupparser::INSTALL_FLAG)
                 && missing_installs.insert(rule)
             {
                 tx.mark_modified(crossref.get_rule_db_id_ok(rule)?.0, &Rule)?;

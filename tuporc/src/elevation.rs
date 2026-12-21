@@ -158,9 +158,14 @@ impl TraceSession {
             match unsafe { WaitForSingleObject(handle, TRACE_DRAIN_TIMEOUT_MS) } {
                 WAIT_OBJECT_0 => {}
                 WAIT_TIMEOUT => bail!("Timed out after 60 seconds draining the ETW file I/O trace"),
-                _ => return Err(WinError::from_win32()).wrap_err("Could not wait for the ETW pipe reader"),
+                _ => {
+                    return Err(WinError::from_win32())
+                        .wrap_err("Could not wait for the ETW pipe reader")
+                }
             }
-            reader.join().map_err(|_| eyre!("ETW pipe reader panicked"))??;
+            reader
+                .join()
+                .map_err(|_| eyre!("ETW pipe reader panicked"))??;
         }
         Ok(())
     }
@@ -614,7 +619,13 @@ mod tests {
 
     #[test]
     fn directory_enumerations_survive_the_helper_protocol() {
-        let event = EventHeader::new(42, 21, EventType::DirectoryEnumeration, "src/icons".into(), 0);
+        let event = EventHeader::new(
+            42,
+            21,
+            EventType::DirectoryEnumeration,
+            "src/icons".into(),
+            0,
+        );
         let mut bytes = Vec::new();
         write_message(&mut bytes, Ok(Some(event_fields(&event)))).unwrap();
         let decoded = read_message(&mut bytes.as_slice()).unwrap().unwrap();

@@ -6,8 +6,10 @@ use std::path::Path;
 
 static FILE: Mutex<Option<File>> = Mutex::new(None);
 
-pub(crate) fn start(path: &Path) -> io::Result<()> {
-    *FILE.lock() = Some(File::create(path)?);
+pub(crate) fn start(path: &Path, command: &str) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    writeln!(file, "Command: {command}")?;
+    *FILE.lock() = Some(file);
     Ok(())
 }
 

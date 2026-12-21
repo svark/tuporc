@@ -390,9 +390,10 @@ fn collect_changes(
         if path.starts_with(".tup") {
             if matches!(event.kind, EventKind::Any | EventKind::Create(_))
                 && path.parent() == Some(Path::new(".tup"))
-                && path.file_name().and_then(|name| name.to_str()).is_some_and(
-                    |name| name.starts_with(SYNC_PREFIX) && name.ends_with(".request"),
-                )
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(SYNC_PREFIX) && name.ends_with(".request"))
             {
                 changes.requests.insert(absolute);
             }
@@ -407,7 +408,9 @@ fn collect_changes(
         if path == Path::new(".tupignore") || path == Path::new(TUP_CONFIG) {
             changes.rescan = true;
         } else if !path.as_os_str().is_empty()
-            && !ignore.matched_path_or_any_parents(path, absolute.is_dir()).is_ignore()
+            && !ignore
+                .matched_path_or_any_parents(path, absolute.is_dir())
+                .is_ignore()
         {
             changes.paths.insert(Path::new(".").join(path));
         }

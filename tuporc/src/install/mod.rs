@@ -52,13 +52,7 @@ fn field(hash: &mut Xxh3, value: &[u8]) {
     hash.update(value);
 }
 
-fn fingerprint(
-    dir: &str,
-    text: &str,
-    quiet: bool,
-    ignore: bool,
-    env: &ExportedEnv,
-) -> String {
+fn fingerprint(dir: &str, text: &str, quiet: bool, ignore: bool, env: &ExportedEnv) -> String {
     let mut hash = Xxh3::new();
     let shell = tupcompat::shell(text);
     for value in ["defineinstall-v1", dir, text] {
@@ -109,10 +103,7 @@ impl Plan {
     }
     // Build-only selection needs the phase boundary, but no recipes or watches.
     pub fn build_only(db: &Connection) -> Result<Self> {
-        let install_nodes = collect_rows(
-            |f| db.for_each_install_graph_node(f),
-            |r| r.get(0),
-        )?;
+        let install_nodes = collect_rows(|f| db.for_each_install_graph_node(f), |r| r.get(0))?;
         Ok(Self {
             install_nodes: install_nodes.into_iter().collect(),
             ..Self::default()
@@ -187,12 +178,10 @@ impl Plan {
             plan.predecessors.insert(task, deps);
         }
         if plan.present() {
-            plan.install_nodes = collect_rows(
-                |f| db.for_each_static_install_rule(f),
-                |r| r.get(0),
-            )?
-            .into_iter()
-            .collect();
+            plan.install_nodes =
+                collect_rows(|f| db.for_each_static_install_rule(f), |r| r.get(0))?
+                    .into_iter()
+                    .collect();
         }
         // Include newly declared products of a watched tree before selecting build rules.
         if !plan.commands.is_empty() {
@@ -303,7 +292,12 @@ impl Plan {
             .keys()
             .copied()
             .filter(|&id| selected(id))
-            .chain(self.install_nodes.iter().copied().filter(|&id| selected(id)))
+            .chain(
+                self.install_nodes
+                    .iter()
+                    .copied()
+                    .filter(|&id| selected(id)),
+            )
             .collect();
         let db = pool.get()?;
         let builds: HashSet<_> = collect_rows(
