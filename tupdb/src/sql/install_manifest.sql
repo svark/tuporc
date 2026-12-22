@@ -141,8 +141,8 @@ SELECT EXISTS(SELECT 1 FROM InstallCommand WHERE id=:id);
 -- name: fetch_install_output_owner?
 -- # Parameters
 -- param: path: &str
--- returns: (i64, String, String, String, u32)
-SELECT o.command,x.state,t.name,t.source,x.line FROM InstallOutput o
+-- returns: (i64, String, String, String, u32, String, i64)
+SELECT o.command,x.state,t.name,t.source,x.line,x.script,o.node FROM InstallOutput o
 JOIN InstallCommand x ON x.id=o.command JOIN InstallTask t ON t.id=x.task WHERE o.path=:path AND o.kind='file';
 -- <eos>
 
@@ -229,19 +229,6 @@ INSERT OR REPLACE INTO InstallWatch SELECT :command,id,:digest,:generation FROM 
 -- param: command: i64
 -- param: path: &str
 DELETE FROM InstallOutput WHERE command=:command AND path=:path;
--- <eos>
-
--- name: delete_retired_install_output_edges!
--- # Parameters
--- param: path: &str
-DELETE FROM NormalLink WHERE to_id IN (SELECT node FROM InstallOutput WHERE path=:path)
-AND from_id IN (SELECT id FROM InstallCommand WHERE state='retired');
--- <eos>
-
--- name: delete_retired_install_outputs_at_path!
--- # Parameters
--- param: path: &str
-DELETE FROM InstallOutput WHERE path=:path AND command IN (SELECT id FROM InstallCommand WHERE state='retired');
 -- <eos>
 
 -- name: mark_install_consumers_changed!

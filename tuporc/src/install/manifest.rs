@@ -12,6 +12,11 @@ pub(super) enum Outcome {
     Incomplete,
 }
 
+struct Claims {
+    adopted: HashSet<String>,
+    transfers: HashMap<String, (i64, i64)>,
+}
+
 pub(super) struct Checks<'a> {
     pub(super) root: &'a Path,
     ignore: ignore::gitignore::Gitignore,
@@ -484,7 +489,7 @@ impl<'a> Checks<'a> {
                 }
             }
             tx.commit()?;
-            self.validate_writes(db, c, &seen, &before, &partial, &declared)?;
+            let transfers = self.validate_writes(db, c, &seen, &before, &partial, &declared)?;
             if !status.success() {
                 for (path, _, old, _) in outputs(db, c.id)? {
                     if !seen.writes.contains(&path) && signature(self.root, &path)? != old {
@@ -494,7 +499,7 @@ impl<'a> Checks<'a> {
                 ignored = c.ignore && status.code().is_some();
                 bail!("Shell exited with {status}. For missing producers run 'tuporc install' without targets or include their directory");
             }
-            self.publish(db, c, attempt, &before, seen, &adopted)
+            self.publish(db, c, attempt, &before, seen, Claims { adopted, transfers })
         })();
         match result {
             Ok(outcome) => Ok(outcome),
@@ -525,7 +530,8 @@ impl<'a> Checks<'a> {
         before: &Snapshot,
         partial: &HashSet<String>,
         declared: &HashSet<String>,
-    ) -> Result<()> {
+    ) -> Result<HashMap<String, (i64, i64)>> {
+        let mut transfers = HashMap::new();
         for path in seen.writes.union(&seen.deletes) {
             let current = safe(self.root, path)?;
             if let Some((_, 4, Some(id))) = existing(db, path)? {
@@ -535,12 +541,28 @@ impl<'a> Checks<'a> {
             }
             let owner = db
                 .fetch_install_output_owner(path, |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
                 })
                 .optional()?;
-            if let Some((id, state, name, source, line)) = owner {
-                if id != c.id && state != "retired" {
-                    bail!("Ownership conflict at {path}: {name} #{id} ({source}:{line}) already owns it");
+            if let Some((id, state, name, source, line, script, node)) = owner {
+                if id != c.id {
+                    // An explicit glob exclusion hands off a file only to a declared copy.
+                    if state != "retired"
+                        && !(declared.contains(path)
+                            && copy::Copy::parse(&script)?
+                                .is_some_and(|copy| copy.excludes_output(Path::new(path))))
+                    {
+                        bail!("Ownership conflict at {path}: {name} #{id} ({source}:{line}) already owns it");
+                    }
+                    transfers.insert(path.clone(), (id, node));
                 }
                 continue;
             }
@@ -559,7 +581,7 @@ impl<'a> Checks<'a> {
                 bail!("Refusing ownership of pre-existing source or unproven destination {path}. Use a declared mapping or a clean staging root");
             }
         }
-        Ok(())
+        Ok(transfers)
     }
 
     fn publish(
@@ -569,7 +591,7 @@ impl<'a> Checks<'a> {
         attempt: i64,
         before: &Snapshot,
         seen: Observations,
-        adopted: &HashSet<String>,
+        claims: Claims,
     ) -> Result<Outcome> {
         let previous = outputs(db, c.id)?;
         let mut retained = false;
@@ -715,8 +737,10 @@ impl<'a> Checks<'a> {
                 "file"
             };
             if kind == "file" {
-                tx.delete_retired_install_output_edges(path)?;
-                tx.delete_retired_install_outputs_at_path(path)?;
+                if let Some(&(owner, node)) = claims.transfers.get(path) {
+                    tx.delete_install_output_edge(owner, node)?;
+                    tx.delete_install_output(owner, path)?;
+                }
             }
             let node = materialize(&tx, self.root, path, Some((c.id, hash)))?;
             if kind == "file" {
@@ -734,7 +758,7 @@ impl<'a> Checks<'a> {
                 path,
                 kind,
                 hash,
-                (!adopted.contains(path)).into(),
+                (!claims.adopted.contains(path)).into(),
                 attempt,
             )?;
         }

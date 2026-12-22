@@ -539,6 +539,48 @@ fn install_accepts_build_side_outputs_but_checks_install_side_outputs() -> Resul
 }
 
 #[test]
+fn declared_copy_can_take_over_an_explicit_glob_exclusion() -> Result<()> {
+    let (project, db) = project()?;
+    let root = &project.0;
+    fs::write(root.join("tree/log4cxx.dll"), "mdi")?;
+    fs::write(root.join("tree/other.dll"), "other")?;
+    let mut tasks = [
+        declared_task("mdi", &["glob", "tree/*.dll", "bin/*.dll"]),
+        declared_task("later", &["file", "generated", "bin/log4cxx.dll"]),
+    ];
+    reconcile(&db, 2, 2, &tasks)?;
+    let plan = Plan::load(&db)?;
+    let mdi = command(&plan, "mdi");
+    run_declared(root, &db, mdi)?;
+    let error = run_declared(root, &db, command(&plan, "later")).unwrap_err();
+    assert!(error.to_string().contains("Ownership conflict"), "{error}");
+    assert_eq!(fs::read_to_string(root.join("bin/log4cxx.dll"))?, "mdi");
+
+    tasks[0] = declared_task("mdi", &["glob", "tree/*.dll", "bin/*.dll", "log4cxx.dll"]);
+    reconcile(&db, 2, 3, &tasks)?;
+    let plan = Plan::load(&db)?;
+    let later = command(&plan, "later");
+    assert_eq!(command(&plan, "mdi").id, mdi.id);
+    run_declared(root, &db, command(&plan, "mdi"))?;
+    assert_eq!(run_declared(root, &db, later)?, Outcome::Published);
+    assert_eq!(fs::read_to_string(root.join("bin/log4cxx.dll"))?, "first");
+    assert_eq!(manifest::outputs(&db, mdi.id)?[0].0, "bin/other.dll");
+    let node = manifest::outputs(&db, later.id)?[0].3;
+    let owners: Vec<i64> = db
+        .prepare("SELECT from_id FROM NormalLink WHERE to_id=?1")?
+        .query_map([node], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(owners, [later.id]);
+    for name in ["mdi", "later"] {
+        assert_eq!(
+            run_declared(root, &db, command(&plan, name))?,
+            Outcome::Clean
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn declared_copies_adopt_preserve_and_refuse_regular_producers() -> Result<()> {
     let (project, db) = project()?;
     let root = &project.0;

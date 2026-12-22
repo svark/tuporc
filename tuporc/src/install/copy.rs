@@ -78,6 +78,17 @@ impl Copy {
         }))
     }
 
+    fn excludes_name(&self, key: &Path) -> bool {
+        self.excluded
+            .iter()
+            .any(|name| path_key(Path::new(name)).file_name() == key.file_name())
+    }
+
+    pub(super) fn excludes_output(&self, path: &Path) -> bool {
+        let key = path_key(path);
+        key.parent() == path_key(&self.target).parent() && self.excludes_name(&key)
+    }
+
     fn matches_base(&self, path: &Path, spec: &Path) -> bool {
         let key = path_key(path);
         let spec_key = path_key(spec);
@@ -94,10 +105,7 @@ impl Copy {
                 && path
                     .file_name()
                     .is_some_and(|name| pattern.is_match(Path::new(name)))
-                && !self
-                    .excluded
-                    .iter()
-                    .any(|name| path_key(Path::new(name)).file_name() == key.file_name());
+                && !self.excludes_name(&key);
         }
         if self.tree {
             return key.starts_with(spec_key);
