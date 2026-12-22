@@ -41,6 +41,10 @@ pub enum TraceError {
     /// Events were lost; the access set cannot be considered complete.
     #[error("trace lost {0} events or process/path records")]
     EventsLost(u64),
+    /// Linux loss counters with per-cause samples from the eBPF probes.
+    #[cfg(target_os = "linux")]
+    #[error("trace lost {count} events or process/path records. {details}")]
+    LinuxEventsLost { count: u64, details: String },
     /// Tracing is not supported on this platform.
     #[error("process file tracing is only supported on Windows and Linux")]
     UnsupportedPlatform,

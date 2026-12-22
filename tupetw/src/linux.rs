@@ -6,7 +6,6 @@ use crossbeam_channel::{Receiver, Sender};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 pub mod daemon;
 
@@ -142,7 +141,7 @@ impl DynDepTracker {
                 .ok_or_else(|| TraceError::backend("missing events map"))?,
         )
         .map_err(TraceError::backend)?;
-        let lost = PerCpuArray::<_, u64>::try_from(
+        let lost = PerCpuArray::<_, Losses>::try_from(
             bpf.take_map("lost")
                 .ok_or_else(|| TraceError::backend("missing lost map"))?,
         )
@@ -186,37 +185,149 @@ impl Drop for DynDepTracker {
     }
 }
 
+// Matches enum loss_reason and struct loss_sample in bpf/trace.bpf.c.
+const REASONS: [(&str, &str); 9] = [
+    ("ring_file", "File events could not enter the ring"),
+    ("ring_process", "Process events could not enter the ring"),
+    (
+        "path_resolution",
+        "Check bpf_d_path and the 4096-byte path limit",
+    ),
+    (
+        "scratch_lookup",
+        "Per-CPU path scratch storage was unavailable",
+    ),
+    (
+        "owner_insert",
+        "Check process-tree map capacity and memory pressure",
+    ),
+    (
+        "owner_missing",
+        "Fork found no counter for the tracked process tree",
+    ),
+    (
+        "task_insert",
+        "Check task map capacity and memory pressure at fork",
+    ),
+    ("exec_pid", "Check PID namespace translation at exec"),
+    (
+        "exec_update",
+        "Check task map capacity and memory pressure at exec",
+    ),
+];
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct LossSample {
+    count: u64,
+    result: i64,
+    pid: u32,
+    owner_pid: u32,
+    comm: [u8; 16],
+}
+
+// SAFETY: repr(C) integers with no padding or invalid bit patterns.
+unsafe impl aya::Pod for LossSample {}
+type Losses = [LossSample; REASONS.len()];
+
+fn check_losses(
+    cpus: &[Losses],
+    drained: u64,
+    elapsed: std::time::Duration,
+) -> Result<(), TraceError> {
+    let mut count = 0;
+    let mut causes = Vec::new();
+    let mut ring_pressure = false;
+    for (index, (name, hint)) in REASONS.iter().enumerate() {
+        let total: u64 = cpus.iter().map(|cpu| cpu[index].count).sum();
+        if total == 0 {
+            continue;
+        }
+        count += total;
+        // A representative sample, not necessarily the first failure across CPUs.
+        let sample = cpus
+            .iter()
+            .map(|cpu| cpu[index])
+            .max_by_key(|s| s.count)
+            .unwrap();
+        let result = match sample.result {
+            -4095..=-1 => format!(
+                ", {}",
+                std::io::Error::from_raw_os_error(-sample.result as i32)
+            ),
+            0 => String::new(),
+            rc => format!(", result={rc}"),
+        };
+        if name.starts_with("ring_") && sample.result == -i64::from(libc::EAGAIN) {
+            ring_pressure = true;
+        }
+        // The current task can be the parent at fork. Escape untrusted task names.
+        let end = sample
+            .comm
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(sample.comm.len());
+        let comm = String::from_utf8_lossy(&sample.comm[..end]);
+        causes.push(format!(
+            "{name}={total} (sample pid={}, owner_pid={}, current_comm={comm:?}{result}). {hint}.",
+            sample.pid, sample.owner_pid
+        ));
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if ring_pressure {
+        causes.push("Likely ring buffer pressure from an I/O burst or slow consumer. Retry with fewer jobs (-j) and TUPORC_TRACE_STATS=1.".into());
+    }
+    Err(TraceError::LinuxEventsLost {
+        count,
+        details: format!(
+            "Linux eBPF drained={drained} elapsed={:.3}s. {}",
+            elapsed.as_secs_f64(),
+            causes.join(" ")
+        ),
+    })
+}
+
 fn consume(
     mut ring: RingBuf<MapData>,
-    lost: PerCpuArray<MapData, u64>,
+    lost: PerCpuArray<MapData, Losses>,
     tracer: Sender<EventHeader>,
     stopped: Receiver<()>,
 ) -> Result<(), TraceError> {
+    let started = std::time::Instant::now();
+    let mut drained = 0;
+    let mut fds = [daemon::pollfd(&ring)];
     loop {
-        // Bound each batch so a busy producer cannot starve shutdown.
-        for _ in 0..8192 {
-            let Some(record) = ring.next() else { break };
+        // Drain bursts without pausing between batches. try_stop detaches the
+        // producers before signalling, so shutdown always has a finite tail.
+        while let Some(record) = ring.next() {
             tracer.send(decode(&record)?).map_err(TraceError::backend)?;
+            drained += 1;
         }
-        match stopped.recv_timeout(Duration::from_millis(10)) {
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-            _ => break,
+        if !matches!(
+            stopped.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ) {
+            break;
+        }
+        // Wake on new events. The timeout only bounds idle shutdown latency.
+        daemon::poll_readable(&mut fds, 10)?;
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(TraceError::backend("BPF event ring unavailable"));
         }
     }
     // Producers have already been detached by try_stop.
     while let Some(record) = ring.next() {
         tracer.send(decode(&record)?).map_err(TraceError::backend)?;
+        drained += 1;
     }
-    let losses: u64 = lost
-        .get(&0, 0)
-        .map_err(TraceError::backend)?
-        .iter()
-        .copied()
-        .sum();
-    if losses != 0 {
-        return Err(TraceError::EventsLost(losses));
-    }
-    Ok(())
+    let losses = lost.get(&0, 0).map_err(|e| {
+        TraceError::backend(format!(
+            "could not read BPF loss counters after {drained} events: {e}"
+        ))
+    })?;
+    check_losses(&losses, drained, started.elapsed())
 }
 
 fn decode(bytes: &[u8]) -> Result<EventHeader, TraceError> {
@@ -297,6 +408,12 @@ mod tests {
         let event = decode(&record(4, b"")).unwrap();
         assert_eq!(event.get_event_type(), EventType::ProcessDeletion);
         assert_eq!(event.get_child_cnt(), 3);
+    }
+
+    #[test]
+    fn empty_loss_counters_are_successful() {
+        let cpu = [LossSample::default(); REASONS.len()];
+        assert!(check_losses(&[cpu], 123, std::time::Duration::ZERO).is_ok());
     }
 
     #[test]

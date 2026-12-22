@@ -80,7 +80,7 @@ fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn poll_readable(fds: &mut [libc::pollfd], timeout: i32) -> io::Result<()> {
+pub(super) fn poll_readable(fds: &mut [libc::pollfd], timeout: i32) -> io::Result<()> {
     loop {
         // SAFETY: poll reads and updates exactly the supplied descriptor array.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } >= 0 {
@@ -93,7 +93,7 @@ fn poll_readable(fds: &mut [libc::pollfd], timeout: i32) -> io::Result<()> {
     }
 }
 
-fn pollfd(file: &impl AsRawFd) -> libc::pollfd {
+pub(super) fn pollfd(file: &impl AsRawFd) -> libc::pollfd {
     libc::pollfd {
         fd: file.as_raw_fd(),
         events: libc::POLLIN,
@@ -522,6 +522,47 @@ mod tests {
         assert_eq!(received.get_parent_process_gen(), 5);
         assert_eq!(received.get_child_cnt(), 3);
         assert_eq!(received.get_path(), path);
+    }
+
+    #[test]
+    fn loss_breakdown_survives_the_daemon_error_frame() {
+        use crate::linux::{check_losses, LossSample, REASONS};
+
+        let mut cpus = [[LossSample::default(); REASONS.len()]; 2];
+        cpus[0][0].count = 3;
+        cpus[1][0] = LossSample {
+            count: 9,
+            result: -i64::from(libc::EAGAIN),
+            pid: 123,
+            owner_pid: 42,
+            ..Default::default()
+        };
+        cpus[1][0].comm[..3].copy_from_slice(b"ld\n");
+        cpus[0][6].count = 2;
+        let mut wire = Vec::new();
+        reply(
+            &mut wire,
+            check_losses(&cpus, 500, Duration::from_millis(750)),
+        )
+        .unwrap();
+        let message = expect_ok(&mut wire.as_slice()).unwrap_err().to_string();
+        for field in [
+            "trace lost 14",
+            "drained=500",
+            "elapsed=0.750s",
+            "ring_file=12",
+            "pid=123",
+            "owner_pid=42",
+            r#"current_comm="ld\n""#,
+            "os error 11",
+            "task_insert=2",
+            "Likely ring buffer pressure",
+            "TUPORC_TRACE_STATS=1",
+        ] {
+            assert!(message.contains(field), "missing {field} in {message}");
+        }
+        assert!(!message.contains("path_resolution"));
+        assert!(!message.contains('\n'));
     }
 
     #[test]

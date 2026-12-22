@@ -138,8 +138,35 @@ The backend does not trace general metadata changes, directory and failed
 pathname lookups, or writes made only through shared memory mappings.
 I/O executed by unrelated kernel workers can also be missed.
 
-Ring buffer overflow, failed process map insertions, and unresolvable/overlong
-regular file paths increment a loss counter. `try_stop`/`finish` return
-`TraceError::EventsLost` when that counter is nonzero, rather than returning an
-apparently complete access set. The ring buffer is 8 MiB, task maps hold 65,536
-entries, and resolved paths are limited to 4,096 bytes including the terminator.
+### Diagnosing Linux trace loss
+
+Any lost record fails the trace. The daemon sends the details to the build
+client, which includes them in the normal build error in `build.log`. Local
+tracing returns `TraceError::LinuxEventsLost` from `try_stop` or `finish`.
+
+The error reports the total lost, events drained, elapsed trace time and each
+nonzero cause across all CPUs. Each cause includes one representative sample.
+`pid` identifies the affected task and `owner_pid` identifies the direct child
+of the tracing root that owns its process tree. `current_comm` is the kernel
+task name at the probe (up to 15 bytes, possibly the parent at fork). The
+sample includes the kernel error when available. It may differ across CPUs.
+
+| Counter | What to check |
+| --- | --- |
+| `ring_file`, `ring_process` | File or process events could not enter the 32 MiB session ring. With EAGAIN (11), a burst or slow consumer likely filled it. Retry with fewer jobs and set `TUPORC_TRACE_STATS=1` to log queue sizes and event rates. |
+| `path_resolution` | The kernel could not resolve a regular file path. For ENAMETOOLONG (36), shorten the absolute path. The limit is 4,096 bytes including the terminator. |
+| `owner_insert`, `task_insert`, `exec_update` | Process tracking map updates failed. Check the kernel error, concurrent task count (65,536 entries per map) and memory pressure. |
+| `owner_missing`, `exec_pid` | A process-tree counter was missing at fork or PID namespace translation failed during exec. Check process lifetime and namespace changes. |
+| `scratch_lookup` | The per-CPU buffer for resolving a path was unavailable. Check the BPF maps and daemon build. |
+
+The reader polls the ring when idle and drains bursts continuously. Loss
+counters are stored separately from the ring so they survive an overflow.
+
+The daemon embeds the BPF program and runs the ring reader. Deploy and restart
+the daemon after changing either one. Rebuilding just the client leaves an
+already running daemon unchanged. To exercise the installed daemon as the build
+user, run the Linux tests from the Tuporc checkout with the daemon running.
+
+~~~sh
+cargo test -p tupetw --test linux_tracing -- --ignored --test-threads=1
+~~~

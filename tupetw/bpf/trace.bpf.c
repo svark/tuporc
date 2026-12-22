@@ -47,6 +47,7 @@ static void *(*map_lookup)(void *, const void *) = (void *)1;
 static long (*map_update)(void *, const void *, const void *, u64) = (void *)2;
 static long (*map_delete)(void *, const void *) = (void *)3;
 static u64 (*pid_tgid)(void) = (void *)14;
+static long (*current_comm)(char *, u32) = (void *)16;
 static long (*ring_output)(void *, void *, u64, u64) = (void *)130;
 static long (*d_path)(struct path *, char *, u32) = (void *)147;
 static long (*get_func_ret)(void *, u64 *) = (void *)184;
@@ -62,17 +63,32 @@ enum { EXCLUSIVE_CREATE = 9, EXCLUSIVE_UNLINK = 10 };
 struct { UINT(type, 2); UINT(max_entries, 1); TYPE(key, u32); TYPE(value, struct configuration); } config SEC(".maps");
 struct { UINT(type, 1); UINT(max_entries, 65536); TYPE(key, u32); TYPE(value, struct task_state); } tasks SEC(".maps");
 struct { UINT(type, 1); UINT(max_entries, 65536); TYPE(key, u64); TYPE(value, u64); } counts SEC(".maps");
-struct { UINT(type, 27); UINT(max_entries, 8 * 1024 * 1024); } events SEC(".maps");
+struct { UINT(type, 27); UINT(max_entries, 32 * 1024 * 1024); } events SEC(".maps");
 struct { UINT(type, 6); UINT(max_entries, 1); TYPE(key, u32); TYPE(value, struct event); } scratch SEC(".maps");
-struct { UINT(type, 6); UINT(max_entries, 1); TYPE(key, u32); TYPE(value, u64); } lost SEC(".maps");
+// Keep this order and sample layout in sync with linux.rs. Each CPU keeps
+// a count and a single example per reason, without sending more ring events.
+enum loss_reason {
+    RING_FILE, RING_PROCESS, PATH_RESOLUTION, SCRATCH_LOOKUP,
+    OWNER_INSERT, OWNER_MISSING, TASK_INSERT, EXEC_PID, EXEC_UPDATE, LOSS_REASONS
+};
+struct loss_sample { u64 count; long result; u32 pid; u32 owner_pid; char comm[16]; };
+struct losses { struct loss_sample reasons[LOSS_REASONS]; };
+struct { UINT(type, 6); UINT(max_entries, 1); TYPE(key, u32); TYPE(value, struct losses); } lost SEC(".maps");
 // Store the path seen at exclusive creation for correlation with a VFS unlink.
 // Eviction leaves the ordinary write visible and cannot mark a file temporary.
 struct { UINT(type, 9); UINT(max_entries, 1024); TYPE(key, u64); TYPE(value, struct event); } exclusive_files SEC(".maps");
 
-INLINE void loss(void) {
+INLINE void loss(enum loss_reason reason, long result, const struct task_state *state) {
     u32 zero = 0;
-    u64 *n = map_lookup(&lost, &zero);
-    if (n) __sync_fetch_and_add(n, 1);
+    struct losses *stats = map_lookup(&lost, &zero);
+    if (!stats) return;
+    struct loss_sample *sample = &stats->reasons[reason];
+    if (__sync_fetch_and_add(&sample->count, 1) == 0) {
+        sample->result = result;
+        sample->pid = state->process >> 32;
+        sample->owner_pid = state->owner >> 32;
+        current_comm(sample->comm, sizeof(sample->comm));
+    }
 }
 
 // BPF task IDs are in the initial PID namespace. Clients use the namespace in
@@ -99,7 +115,8 @@ INLINE u32 namespace_tgid(struct task_struct *task, u32 namespace_inum) {
 INLINE void process_event(struct task_state *state, u32 kind, u32 remaining) {
     struct header h = { .process = state->process, .owner = state->owner,
                         .kind = kind, .remaining = remaining };
-    if (ring_output(&events, &h, sizeof(h), 0)) loss();
+    long rc = ring_output(&events, &h, sizeof(h), 0);
+    if (rc) loss(RING_PROCESS, rc, state);
 }
 
 SEC("tp_btf/sched_process_fork")
@@ -115,19 +132,21 @@ BPF_PROG2(process_fork, struct task_struct *, parent, struct task_struct *, chil
     if (namespace_tgid(parent, settings->namespace_inum) == settings->root) {
         state.owner = state.process;
         u64 one = 1;
-        if (map_update(&counts, &state.owner, &one, 0)) { loss(); return 0; }
+        long rc = map_update(&counts, &state.owner, &one, 0);
+        if (rc) { loss(OWNER_INSERT, rc, &state); return 0; }
     } else {
         struct task_state *ancestor = map_lookup(&tasks, &parent_tid);
         if (!ancestor) return 0;
         state.owner = ancestor->owner;
         u64 *count = map_lookup(&counts, &state.owner);
-        if (!count) { loss(); return 0; }
+        if (!count) { loss(OWNER_MISSING, 0, &state); return 0; }
         __sync_fetch_and_add(count, 1);
     }
-    if (map_update(&tasks, &tid, &state, 0)) {
+    long rc = map_update(&tasks, &tid, &state, 0);
+    if (rc) {
         u64 *count = map_lookup(&counts, &state.owner);
         if (count && __sync_fetch_and_sub(count, 1) == 1) map_delete(&counts, &state.owner);
-        loss();
+        loss(TASK_INSERT, rc, &state);
         return 0;
     }
     process_event(&state, 3, 0);
@@ -160,9 +179,10 @@ BPF_PROG3(process_exec, struct task_struct *, task, int, old_tid, void *, bprm) 
     struct configuration *settings = map_lookup(&config, &zero);
     if (!settings) return 0;
     u32 new_pid = namespace_pid(task, settings->namespace_inum);
-    if (!new_pid) { loss(); return 0; }
+    if (!new_pid) { loss(EXEC_PID, 0, &copy); return 0; }
     copy.process = ((u64)new_pid << 32) | (u32)copy.process;
-    if (map_update(&tasks, &tid, &copy, 0)) { loss(); return 0; }
+    long rc = map_update(&tasks, &tid, &copy, 0);
+    if (rc) { loss(EXEC_UPDATE, rc, &copy); return 0; }
     map_delete(&tasks, &old_tid);
     return 0;
 }
@@ -176,10 +196,13 @@ INLINE int file_event(struct file *file, u32 kind) {
     unsigned short mode = inode->i_mode;
     if ((mode & 0170000) != 0100000) return 0; // Regular files only.
     struct event *event = map_lookup(&scratch, &zero);
-    if (!event) { loss(); return 0; }
+    if (!event) { loss(SCRATCH_LOOKUP, 0, state); return 0; }
     event->header = (struct header){ .process = state->process, .owner = state->owner, .kind = kind };
     long length = d_path(&file->f_path, event->path, sizeof(event->path));
-    if (length <= 0 || length > sizeof(event->path)) { loss(); return 0; }
+    if (length <= 0 || length > sizeof(event->path)) {
+        loss(PATH_RESOLUTION, length, state);
+        return 0;
+    }
     event->header.path_len = length;
     if (kind == EXCLUSIVE_CREATE) {
         u64 key = (u64)file->f_path.dentry;
@@ -187,7 +210,8 @@ INLINE int file_event(struct file *file, u32 kind) {
             event->header.kind = 2; // No correlation available; retain a normal write.
         }
     }
-    if (ring_output(&events, event, sizeof(struct header) + length, 0)) loss();
+    long rc = ring_output(&events, event, sizeof(struct header) + length, 0);
+    if (rc) loss(RING_FILE, rc, state);
     return 0;
 }
 
@@ -235,7 +259,8 @@ int exclusive_unlink(u64 *ctx) {
         if (length > 0 && length <= sizeof(event->path)) {
             event->header.kind = EXCLUSIVE_UNLINK;
             event->header.process = state->process;
-            if (ring_output(&events, event, sizeof(struct header) + length, 0)) loss();
+            long rc = ring_output(&events, event, sizeof(struct header) + length, 0);
+            if (rc) loss(RING_FILE, rc, state);
         }
     }
     map_delete(&exclusive_files, &key);

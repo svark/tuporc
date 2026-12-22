@@ -14,6 +14,89 @@ impl Drop for Workspace {
 }
 
 #[test]
+#[ignore = "requires the Linux tracing daemon or BPF tracing privileges"]
+fn drains_bursts_of_small_file_reads() {
+    let root = std::env::temp_dir().join(format!("tupetw-burst-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let workspace = Workspace(root);
+    let input = workspace.0.join("burst-input");
+    std::fs::write(&input, vec![0u8; 200_000]).unwrap();
+    let tracker = FileAccessTracker::start(std::process::id()).unwrap();
+    // Force one permission event per byte, well beyond a single reader batch.
+    let mut child = Command::new("dd")
+        .args(["if=burst-input", "of=/dev/null", "bs=1", "status=none"])
+        .current_dir(&workspace.0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    let accesses = tracker.finish(Some(pid), &workspace.0).unwrap();
+    assert!(accesses.reads.contains(&PathBuf::from("burst-input")));
+}
+
+#[test]
+#[ignore = "requires the Linux tracing daemon or BPF tracing privileges"]
+fn reports_ring_pressure_when_consumer_stalls() {
+    let root = std::env::temp_dir().join(format!("tupetw-stall-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let workspace = Workspace(root);
+    // Long records fill the 32 MiB ring while the receiver is deliberately idle.
+    let input = "x".repeat(200);
+    std::fs::write(workspace.0.join(&input), vec![0u8; 200_000]).unwrap();
+    let (sender, events) = crossbeam_channel::bounded(1);
+    let mut tracker = tupetw::DynDepTracker::build(std::process::id(), sender);
+    tracker.start_and_process().unwrap();
+    let status = Command::new("dd")
+        .arg(format!("if={input}"))
+        .args(["of=/dev/null", "bs=1", "status=none"])
+        .current_dir(&workspace.0)
+        .status();
+    let reader = std::thread::spawn(move || events.iter().count());
+    let stopped = tracker.try_stop();
+    assert!(reader.join().unwrap() > 0);
+    assert!(status.unwrap().success());
+    let message = stopped.unwrap_err().to_string();
+    assert!(message.contains("ring_file="), "{message}");
+    assert!(message.contains("ring buffer pressure"), "{message}");
+    assert!(!message.contains("path_resolution="), "{message}");
+}
+
+#[test]
+#[ignore = "requires the Linux tracing daemon or BPF tracing privileges"]
+fn reports_overlong_paths_separately_from_ring_pressure() {
+    let root = std::env::temp_dir().join(format!("tupetw-long-path-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let workspace = Workspace(root);
+    let tracker = FileAccessTracker::start(std::process::id()).unwrap();
+    // Relative operations succeed even when the resolved path exceeds PATH_MAX.
+    let script = r#"
+        set -e
+        part=$(printf '%0220d' 0)
+        i=0
+        while [ "$i" -lt 20 ]; do
+            mkdir "$part"
+            cd -P "$part"
+            i=$((i+1))
+        done
+        echo sample > file
+    "#;
+    let mut child = Command::new("sh")
+        .args(["-c", script])
+        .current_dir(&workspace.0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    let message = tracker
+        .finish(Some(pid), &workspace.0)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("path_resolution="), "{message}");
+    assert!(message.contains(&format!("owner_pid={pid}")), "{message}");
+    assert!(!message.contains("ring buffer pressure"), "{message}");
+}
+
+#[test]
 #[ignore = "requires a Linux BTF kernel and BPF tracing privileges"]
 fn captures_descendants_and_isolates_concurrent_sessions() {
     let unique = std::time::SystemTime::now()
