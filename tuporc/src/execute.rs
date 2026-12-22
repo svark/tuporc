@@ -1284,7 +1284,7 @@ fn wait_for_children(
                     Err(e) => format!("could not stop cancelled process: {e}"),
                 });
             }
-            Ok(None) => thread::sleep(Duration::from_millis(1)),
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
         }
     };
     let elapsed = ch.started.elapsed();
@@ -1925,7 +1925,7 @@ fn listen_to_processes(
             &mut io_conn,
             &mut children,
         )?;
-        thread::sleep(std::time::Duration::from_nanos(100));
+        thread::sleep(std::time::Duration::from_millis(100));
         if profile && last_sample.elapsed() >= Duration::from_secs(10) {
             let now = Instant::now();
             let rate = (io_conn.raw_events - previous_events) as f64

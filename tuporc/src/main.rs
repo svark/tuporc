@@ -718,7 +718,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
             }
         }
     }
-    build_log::stdout(format_args!("Done"));
+    build_log::stdout(format_args!("✔ Done"));
     Ok(())
 }
 
