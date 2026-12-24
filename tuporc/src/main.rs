@@ -187,7 +187,7 @@ impl TermProgress {
         if self.mb.is_hidden() {
             println!("{}", msg.as_ref());
         } else {
-            self.pb_main.println(msg.as_ref());
+            self.mb.suspend(|| println!("{}", msg.as_ref()));
         }
     }
 
@@ -196,7 +196,7 @@ impl TermProgress {
             build_log::stderr(format_args!("{msg}"));
         } else {
             build_log::line(format_args!("{msg}"));
-            self.mb.println(msg).expect("Failed to print diagnostics");
+            self.mb.suspend(|| println!("{}", msg));
         }
     }
 
