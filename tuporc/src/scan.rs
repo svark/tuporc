@@ -1,4 +1,5 @@
 use crate::RowType::File;
+use rayon::ThreadPoolBuilder;
 use std::borrow::Borrow;
 use std::cmp::PartialEq;
 use std::collections::hash_map::RandomState;
@@ -6,9 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::ops::Deref;
-//use std::io::Error as IOError;
-use rayon::ThreadPoolBuilder;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -141,15 +140,16 @@ struct DirE {
     hashed_path: Option<HashedPath>, // this is an option to enable taking ownership of the path
 }
 
-impl DirE {}
-
 impl DirE {
-    fn from(de: DirEntry) -> DirE {
-        DirE {
+    fn try_from_entry(de: DirEntry) -> eyre::Result<Self> {
+        let metadata = de
+            .metadata()
+            .wrap_err_with(|| format!("Cannot read metadata for {}", de.path().display()))?;
+        Ok(DirE {
             file_name: de.file_name().to_owned(),
-            metadata: de.metadata().ok(),
+            metadata: Some(metadata),
             hashed_path: Some(HashedPath::from(de.into_path())),
-        }
+        })
     }
 
     #[allow(dead_code)]
@@ -365,13 +365,30 @@ fn walkdir_from(
         .follow_links(follow_links)
         .min_depth(1)
         .max_depth(1)
-        .into_iter()
-        .filter_map(Result::ok)
     {
         if stopped() {
             return Ok(());
         }
-        let dir_entry = DirE::from(entry);
+        // A partial listing must never reach the absent-node deletion pass.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                if err.path().is_some_and(|p| ign.matched(p, true).is_ignore()) {
+                    continue;
+                }
+                // A child may disappear between enumeration and stat.
+                if err.depth() > 0
+                    && err
+                        .io_error()
+                        .is_some_and(|e| e.kind() == ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                return Err(err)
+                    .wrap_err_with(|| format!("Cannot scan {}.\n Consider adding to .tupignore", root.as_ref().display()));
+            }
+        };
+        let dir_entry = DirE::try_from_entry(entry)?;
         if dir_entry.is_dir() {
             let path = dir_entry.get_hashed_path();
             if ign.matched(path.get_path().as_path(), true).is_ignore() {
@@ -418,7 +435,7 @@ fn insert_direntries(
     {
         let conn = pool.get().expect("unable to get connection from pool");
         tupdb::db::create_temptables(&conn)?;
-        let mt = metadata(root).ok();
+        let mt = Some(metadata(root).wrap_err_with(|| format!("Cannot stat {}", root.display()))?);
         let root_node = prepare_node_at_path(
             0,
             ".",
@@ -434,7 +451,12 @@ fn insert_direntries(
             compute_root_sha().unwrap_or_default()
         })?;
 
-        let mt = metadata(root.join(TUP_CONFIG).as_path()).ok();
+        let config = root.join(TUP_CONFIG);
+        let mt = match metadata(&config) {
+            Ok(mt) => Some(mt),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e).wrap_err_with(|| format!("Cannot stat {}", config.display())),
+        };
         if mt.is_some() {
             let tup_config_node = prepare_node_at_path(
                 inserted.get_id(),
@@ -444,10 +466,9 @@ fn insert_direntries(
                 &File,
                 -1,
             );
-            let pathbuf = root.join(TUP_CONFIG);
-            let tup_config_sha = || compute_hash(pathbuf.clone()).unwrap_or_default();
-            let _ =
-                conn.fetch_upsert_node_raw(&tup_config_node.get_prepared_node(), tup_config_sha)?;
+            let sha = compute_hash(&config)
+                .wrap_err_with(|| format!("Cannot read {}", config.display()))?;
+            conn.fetch_upsert_node_raw(&tup_config_node.get_prepared_node(), || sha.clone())?;
         }
     }
 
@@ -671,11 +692,9 @@ fn insert_direntries(
             }
         }
         wg.wait();
-        let e = error.lock();
-        if let Err(e) = e.deref() {
-            eyre::bail!(e.to_string())
-        }
-        Ok(())
+        // Preserve the path and underlying OS error across the worker boundary.
+        let result = std::mem::replace(&mut *error.lock(), Ok(()));
+        result
     })?;
     cancellation::check()?;
     // PresentList is fully populated after scan; now mark missing filesystem nodes.
@@ -692,8 +711,12 @@ pub(crate) fn build_ignore(root: &Path) -> eyre::Result<Gitignore> {
         .add_line(None, ".tup")?
         .add_line(None, ".git")?
         .add_line(None, ".tupignore")?;
-    if root.join(".tupignore").is_file() {
-        let err = builder.add(root.join(".tupignore"));
+    let ignore_file = root.join(".tupignore");
+    if ignore_file
+        .try_exists()
+        .wrap_err_with(|| format!("Cannot stat {}", ignore_file.display()))?
+    {
+        let err = builder.add(ignore_file);
         if let Some(err) = err {
             return Err(eyre!("unable to add .tupignore: {:?}", err));
         }
@@ -787,9 +810,26 @@ fn add_modify_nodes(
             let existing_node = node_state.get_existing_node();
             let is_dir = node.get_type() == &RowType::Dir;
             let id = if node_state.is_modified_or_new() {
-                let compute_node_sha = || compute_path_hash(is_dir, pbuf.clone());
+                // The database callback is infallible. Propagate denied reads
+                // before committing its transaction, without eagerly hashing files.
+                let mut denied = None;
+                let compute_node_sha = || {
+                    if is_dir {
+                        return compute_path_hash(true, pbuf.clone());
+                    }
+                    compute_hash(pbuf.as_ref()).unwrap_or_else(|e| {
+                        if e.kind() == ErrorKind::PermissionDenied {
+                            denied = Some(e);
+                        }
+                        String::new()
+                    })
+                };
                 let inserted =
                     tx.upsert_node_compact(&node, &existing_node, compute_node_sha, is_fresh_db)?;
+                if let Some(e) = denied {
+                    return Err(e)
+                        .wrap_err_with(|| format!("Cannot read {}", pbuf.as_ref().display()));
+                }
                 inserted.get_id()
             } else {
                 tx.mark_present(existing_node.get_id(), existing_node.get_type())?;
@@ -831,4 +871,23 @@ fn add_modify_nodes(
     }
 
     Ok(())
+}
+
+#[test]
+fn failed_directory_walk_does_not_publish_an_empty_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("vanished");
+    let (dirs, _) = crossbeam::channel::unbounded();
+    let (children, receiver) = crossbeam::channel::unbounded();
+    let error = walkdir_from(
+        HashedPath::from(path.clone()),
+        &dirs,
+        children,
+        &build_ignore(tmp.path()).unwrap(),
+        false,
+        &|| false,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("vanished"));
+    assert!(receiver.try_recv().is_err());
 }
