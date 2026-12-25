@@ -106,8 +106,8 @@ pub trait LibSqlQueries {
     ) -> DbResult<Option<i64>>;
 
     fn fetch_dirid_by_path<P: AsRef<Path>>(&self, path: P) -> DbResult<i64>;
-    
-   fn fetch_node_by_path<P: AsRef<Path>>(&self, path: P) -> DbResult<Node>;
+
+    fn fetch_node_by_path<P: AsRef<Path>>(&self, path: P) -> DbResult<Node>;
 
     fn fetch_dirpath(&self, dir_id: i64) -> DbResult<PathBuf>;
 
@@ -148,9 +148,14 @@ pub trait LibSqlQueries {
     fn fetch_modified_globs(&self) -> DbResult<Vec<(i64, String)>>;
 
     fn fetch_io(&self, proc_id: i32) -> DbResult<Vec<(String, u8)>>;
-    fn fetch_io_with_path_ids(&self, proc_id: i64, generation: Option<u32>) -> DbResult<Vec<TraceEvent>>;
+    fn fetch_io_with_path_ids(
+        &self,
+        proc_id: i64,
+        generation: Option<u32>,
+    ) -> DbResult<Vec<TraceEvent>>;
     fn rule_inputs_with_origin(&self, rule_id: i64) -> DbResult<Vec<(Node, bool)>>;
-    fn fetch_io_for_generation(&self, proc_id: i32, generation: u32) -> DbResult<Vec<(String, u8)>>;
+    fn fetch_io_for_generation(&self, proc_id: i32, generation: u32)
+        -> DbResult<Vec<(String, u8)>>;
     fn fetch_io_paths(&self, proc_id: i32, event_type: u8) -> DbResult<Vec<String>>;
 
     fn fetch_node_id_by_dir_and_name(&self, dir: i64, name: &str) -> DbResult<i64>;
@@ -187,9 +192,10 @@ pub trait LibSqlQueries {
 
     fn has_no_rules_task_or_globs(&self) -> DbResult<bool>;
     fn is_node_present(&self, node_id: i64) -> bool;
-    
+
     fn for_each_rule_in_dir<F>(&self, dir_id: i64, f: F) -> DbResult<()>
-    where F: FnMut(i64) -> DbResult<()>;
+    where
+        F: FnMut(i64) -> DbResult<()>;
 }
 impl LibSqlQueries for rusqlite::Connection {
     fn fetch_output_producer_conflict(
@@ -365,7 +371,7 @@ impl LibSqlQueries for rusqlite::Connection {
             .fetch_generated_input_writer_inner(file_id, reader_id, |row| row.get(0))
             .optional()?)
     }
-    
+
     fn fetch_node_srcid(&self, node_id: i64) -> DbResult<i64> {
         let src_id = self.fetch_node_srcid_inner(node_id, |row| {
             let src_id: i64 = row.get(0)?;
@@ -466,10 +472,14 @@ impl LibSqlQueries for rusqlite::Connection {
         })?;
         Ok(dir_id)
     }
-    
+
     fn fetch_node_by_path<P: AsRef<Path>>(&self, path: P) -> DbResult<Node> {
         let parent = path.as_ref().parent().unwrap_or(Path::new("."));
-        let name = path.as_ref().file_name().unwrap_or_default().to_string_lossy();
+        let name = path
+            .as_ref()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
         let dir_id = self.fetch_dirid_by_path(parent)?;
         let node = self.fetch_node_by_dir_and_name(dir_id, &name)?;
         Ok(node)
@@ -484,7 +494,9 @@ impl LibSqlQueries for rusqlite::Connection {
     }
 
     fn fetch_tupfile_exports(&self, tupfile: i64) -> DbResult<Option<String>> {
-        Ok(self.fetch_export_bindings(tupfile, |row| row.get(0)).optional()?)
+        Ok(self
+            .fetch_export_bindings(tupfile, |row| row.get(0))
+            .optional()?)
     }
 
     fn fetch_env(&self, env: &str) -> DbResult<(i64, String)> {
@@ -527,7 +539,9 @@ impl LibSqlQueries for rusqlite::Connection {
         if depth >= 1 {
             let glob_file_pattern = path.file_name().unwrap().to_string_lossy();
             let parent_pattern = path.parent().unwrap();
-            let recursive = parent_pattern.components().any(|part| part.as_os_str() == "**");
+            let recursive = parent_pattern
+                .components()
+                .any(|part| part.as_os_str() == "**");
             let (max_depth, glob_dir_pattern) = if recursive {
                 // The parser applies the full path pattern to these candidates.
                 (i64::MAX, std::borrow::Cow::Borrowed("*"))
@@ -609,14 +623,24 @@ impl LibSqlQueries for rusqlite::Connection {
         Ok(inputs)
     }
 
-    fn fetch_io_with_path_ids(&self, proc_id: i64, generation: Option<u32>) -> DbResult<Vec<TraceEvent>> {
+    fn fetch_io_with_path_ids(
+        &self,
+        proc_id: i64,
+        generation: Option<u32>,
+    ) -> DbResult<Vec<TraceEvent>> {
         let mut events = Vec::new();
         let mut collect = |row: &rusqlite::Row<'_>| {
-            events.push(TraceEvent { path: row.get(0)?, kind: row.get(1)?, path_id: row.get(2)? });
+            events.push(TraceEvent {
+                path: row.get(0)?,
+                kind: row.get(1)?,
+                path_id: row.get(2)?,
+            });
             Ok(())
         };
         match generation {
-            Some(generation) => self.fetch_io_entries_for_generation(proc_id, i64::from(generation), &mut collect)?,
+            Some(generation) => {
+                self.fetch_io_entries_for_generation(proc_id, i64::from(generation), &mut collect)?
+            }
             None => self.fetch_io_entries(proc_id, &mut collect)?,
         };
         Ok(events)
@@ -631,7 +655,11 @@ impl LibSqlQueries for rusqlite::Connection {
         Ok(events)
     }
 
-    fn fetch_io_for_generation(&self, proc_id: i32, generation: u32) -> DbResult<Vec<(String, u8)>> {
+    fn fetch_io_for_generation(
+        &self,
+        proc_id: i32,
+        generation: u32,
+    ) -> DbResult<Vec<(String, u8)>> {
         let mut events = Vec::new();
         self.fetch_io_entries_for_generation(i64::from(proc_id), i64::from(generation), |row| {
             events.push((row.get(0)?, row.get(1)?));
@@ -758,15 +786,18 @@ impl LibSqlQueries for rusqlite::Connection {
         }
     }
     fn is_node_present(&self, node_id: i64) -> bool {
-        let has_node : bool = self.is_node_present_inner(node_id, |row| {
-            let count: i64 = row.get(0)?;
-            Ok(count == 1)
-        }).unwrap_or_default();
+        let has_node: bool = self
+            .is_node_present_inner(node_id, |row| {
+                let count: i64 = row.get(0)?;
+                Ok(count == 1)
+            })
+            .unwrap_or_default();
         has_node
     }
 
-    fn for_each_rule_in_dir<F>(&self, dir_id: i64, mut f: F) -> DbResult<()> 
-    where F: FnMut(i64) -> DbResult<()>
+    fn for_each_rule_in_dir<F>(&self, dir_id: i64, mut f: F) -> DbResult<()>
+    where
+        F: FnMut(i64) -> DbResult<()>,
     {
         self.for_each_rule_in_dir_inner(dir_id, |row| {
             let rule_node_id: i64 = row.get(0)?;

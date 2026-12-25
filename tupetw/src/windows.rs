@@ -35,9 +35,16 @@ fn stop_and_check(name: &std::ffi::OsStr) -> Result<(), TraceError> {
     let name = windows::core::HSTRING::from(name);
     // SAFETY: the two output strings are inside the advertised properties buffer.
     let status = unsafe {
-        ControlTraceW(Default::default(), &name, &mut stats.props, EVENT_TRACE_CONTROL_STOP)
+        ControlTraceW(
+            Default::default(),
+            &name,
+            &mut stats.props,
+            EVENT_TRACE_CONTROL_STOP,
+        )
     };
-    status.ok().map_err(|e| TraceError::Backend(format!("Cannot drain ETW: {e}")))?;
+    status
+        .ok()
+        .map_err(|e| TraceError::Backend(format!("Cannot drain ETW: {e}")))?;
     check_trace_loss(&stats.props)
 }
 
@@ -122,7 +129,8 @@ impl FileIoPaths {
 
     fn resolve(&mut self, file_object: u64, file_key: Option<u64>) -> Option<&Path> {
         if let Some(path) = file_key.and_then(|key| self.names.get_mut(&key)) {
-            if let Some(resolved) = workspace_comparable_path(&path.to_string_lossy(), &self.drives) {
+            if let Some(resolved) = workspace_comparable_path(&path.to_string_lossy(), &self.drives)
+            {
                 *path = resolved;
                 return Some(path);
             }
@@ -255,7 +263,8 @@ impl DynDepTracker {
                                             processid,
                                             parent_id >> 0x20
                                         );
-                                        let image = parser.try_parse::<String>("ImageFileName")
+                                        let image = parser
+                                            .try_parse::<String>("ImageFileName")
                                             .unwrap_or_default();
                                         if !image.is_empty() {
                                             process_images.insert(cur_id, image.clone());
@@ -302,7 +311,8 @@ impl DynDepTracker {
                                         0u32
                                     };
                                     let start_image = process_images.remove(&pid);
-                                    let image = parser.try_parse::<String>("ImageFileName")
+                                    let image = parser
+                                        .try_parse::<String>("ImageFileName")
                                         .ok()
                                         .filter(|image| !image.is_empty())
                                         .or(start_image)
@@ -382,11 +392,13 @@ impl DynDepTracker {
                 const DIR_ENUM_OPCODE: u8 = 72;
                 const OPERATION_END_OPCODE: u8 = 76;
                 let header_pid = event.process_id();
-                let is_tracked = |pid| {
-                    pid != root_process_id && processtreeids_disc_io.contains(&pid)
-                };
-                if !matches!(opcode, 0 | 32 | 35 | 36 | MAP_FILE_OPCODE | 66 | OPERATION_END_OPCODE)
-                    && !(is_tracked(header_pid) && matches!(opcode, 64 | 67..=70 | DIR_ENUM_OPCODE))
+                let is_tracked =
+                    |pid| pid != root_process_id && processtreeids_disc_io.contains(&pid);
+                if !matches!(
+                    opcode,
+                    0 | 32 | 35 | 36 | MAP_FILE_OPCODE | 66 | OPERATION_END_OPCODE
+                ) && !(is_tracked(header_pid)
+                    && matches!(opcode, 64 | 67..=70 | DIR_ENUM_OPCODE))
                 {
                     return;
                 }
@@ -398,7 +410,9 @@ impl DynDepTracker {
                     let Ok(irp) = parser.try_parse::<u64>("IrpPtr") else {
                         return;
                     };
-                    let Some((pid, parent_pid, path, may_change_file, directory)) = pending_creates.remove(&irp) else {
+                    let Some((pid, parent_pid, path, may_change_file, directory)) =
+                        pending_creates.remove(&irp)
+                    else {
                         return;
                     };
                     let Ok(status) = parser.try_parse::<u32>("NtStatus") else {
@@ -409,15 +423,29 @@ impl DynDepTracker {
                     }
                     let path: PathBuf = path;
                     let path = path.to_string_lossy().into_owned();
-                    if may_change_file && parser.try_parse::<u64>("ExtraInfo")
-                        .is_ok_and(|info| if directory { info == 2 } else { create_changed_file(status, info) })
+                    if may_change_file
+                        && parser.try_parse::<u64>("ExtraInfo").is_ok_and(|info| {
+                            if directory {
+                                info == 2
+                            } else {
+                                create_changed_file(status, info)
+                            }
+                        })
                     {
-                        ctx_io.send(EventHeader::new(
-                            pid, parent_pid, EventType::CreateOrOverwrite, path.clone(), 0,
-                        )).unwrap();
+                        ctx_io
+                            .send(EventHeader::new(
+                                pid,
+                                parent_pid,
+                                EventType::CreateOrOverwrite,
+                                path.clone(),
+                                0,
+                            ))
+                            .unwrap();
                     }
                     if !directory {
-                        ctx_io.send(EventHeader::new(pid, parent_pid, EventType::Open, path, 0)).unwrap();
+                        ctx_io
+                            .send(EventHeader::new(pid, parent_pid, EventType::Open, path, 0))
+                            .unwrap();
                     }
                     return;
                 }
@@ -480,12 +508,21 @@ impl DynDepTracker {
                         return;
                     };
                     let options = parser.try_parse::<u32>("CreateOptions");
-                    let attributes = parser.try_parse::<u32>("FileAttributes").unwrap_or_default();
-                    let directory = is_directory_open(options.as_ref().copied().unwrap_or_default(), attributes);
+                    let attributes = parser
+                        .try_parse::<u32>("FileAttributes")
+                        .unwrap_or_default();
+                    let directory = is_directory_open(
+                        options.as_ref().copied().unwrap_or_default(),
+                        attributes,
+                    );
                     if let Ok(irp) = parser.try_parse::<u64>("IrpPtr") {
                         if irp != 0 {
-                            let may_change_file = options.is_ok_and(|options| matches!(options >> 24, 0 | 2..=5));
-                            pending_creates.insert(irp, (pid, parent_process_id, path, may_change_file, directory));
+                            let may_change_file =
+                                options.is_ok_and(|options| matches!(options >> 24, 0 | 2..=5));
+                            pending_creates.insert(
+                                irp,
+                                (pid, parent_process_id, path, may_change_file, directory),
+                            );
                         }
                     }
                     return;

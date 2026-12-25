@@ -73,13 +73,25 @@ impl PoisonedState {
         progress.println_rule(headline, true, details);
     }
 
-    fn record_diagnostics(&self, progress: &TermProgress, rule: &str, text: &str, failed: bool) {
+    fn record_diagnostics(
+        &self,
+        progress: &TermProgress,
+        rule: &str,
+        directory: &Path,
+        text: &str,
+        failed: bool,
+    ) {
         if text.is_empty() {
             return;
         }
         let text = color_rule_diagnostics(text, progress.rule_style(), failed);
-        progress.eprintln(&format!("{rule} diagnostics:\n{text}"));
-        self.diagnostics.lock().push(format!("{rule}:\n{text}"));
+        let directory = directory.display();
+        progress.eprintln(&format!(
+            "{rule} diagnostics:\nWorking directory: {directory}\n{text}"
+        ));
+        self.diagnostics
+            .lock()
+            .push(format!("{rule}:\nWorking directory: {directory}\n{text}"));
     }
 
     fn finish_execution(&self, progress: &TermProgress) -> Result<()> {
@@ -1364,7 +1376,7 @@ fn wait_for_children(
     } else {
         term_progress.println_rule(display, false, &output);
     }
-    poisoned.record_diagnostics(term_progress, display, &diagnostics, failed);
+    poisoned.record_diagnostics(term_progress, display, directory, &diagnostics, failed);
     CompletedRule {
         pid: id,
         id: *rule_id,
@@ -2002,17 +2014,32 @@ fn listen_to_processes(
                     }
                     .fetch_node_by_id(*rule_id)?;
                     match verify_node_io(
-                        *child_id, generation, &node, rule_name, &io_conn, &mut batch,
-                        &mut state, verification_timings.as_mut(),
+                        *child_id,
+                        generation,
+                        &node,
+                        rule_name,
+                        &io_conn,
+                        &mut batch,
+                        &mut state,
+                        verification_timings.as_mut(),
                     )? {
                         Ok(()) => verified.push((*rule_id, rule_name)),
-                        Err(error) => poisoned.record_rule_failure(
-                            term_progress,
-                            rule_name,
-                            &format!(
-                                "\nCommand exited successfully. Tuporc could not verify file I/O for rule {rule_id}, process {child_id}.\n{error:#}"
-                            ),
-                        ),
+                        Err(error) => {
+                            let directory = batch
+                                .connection()
+                                .fetch_dirpath(node.get_dir())
+                                .wrap_err_with(|| {
+                                    format!("Could not find working directory for rule {rule_id}")
+                                })?;
+                            poisoned.record_rule_failure(
+                                term_progress,
+                                rule_name,
+                                &format!(
+                                    "\nWorking directory: {}\nCommand exited successfully. Tuporc could not verify file I/O for rule {rule_id}, process {child_id}.\n{error:#}",
+                                    directory.display()
+                                ),
+                            );
+                        }
                     }
                 }
                 time_verification(
@@ -2661,6 +2688,15 @@ mod execution_progress_tests {
         display: &str,
         verbose: bool,
     ) -> (PoisonedState, TermProgress, CompletedRule) {
+        run_rule_in_dir(command, display, verbose, Path::new("."))
+    }
+
+    fn run_rule_in_dir(
+        command: &str,
+        display: &str,
+        verbose: bool,
+        directory: &Path,
+    ) -> (PoisonedState, TermProgress, CompletedRule) {
         let rule = Node::new_rule(
             1,
             1,
@@ -2674,8 +2710,7 @@ mod execution_progress_tests {
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let env = ExportedEnv::new();
-        let child =
-            execute_rule(&rule, &env, Path::new("."), &sender, Vec::new(), verbose).unwrap();
+        let child = execute_rule(&rule, &env, directory, &sender, Vec::new(), verbose).unwrap();
         let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
@@ -2744,6 +2779,7 @@ mod execution_progress_tests {
         drop(diagnostics);
         assert!(text.starts_with(concat!(
             "sample.cpp:\n",
+            "Working directory: .\n",
             "sample.h(36): warning C4251: DLL interface\n",
             "memory(3347): note: see declaration\n"
         )));
@@ -2751,6 +2787,31 @@ mod execution_progress_tests {
         assert!(!text.contains("ordinary output"));
         poisoned.finish_execution(&progress).unwrap();
         assert!(poisoned.diagnostics.lock().is_empty());
+    }
+
+    #[test]
+    fn diagnostics_use_the_rule_working_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        for failed in [false, true] {
+            let command = match (uses_powershell(), failed) {
+                (true, false) => "[Console]::Error.WriteLine('warning: test')",
+                (true, true) => "[Console]::Error.WriteLine('error: test'); exit 1",
+                (false, false) => "echo 'warning: test' >&2",
+                (false, true) => "echo 'error: test' >&2; exit 1",
+            };
+            let (poisoned, _, completed) =
+                run_rule_in_dir(command, "compile", false, directory.path());
+            assert_eq!(completed.succeeded, !failed);
+            let diagnostics = poisoned.diagnostics.lock();
+            let text = console::strip_ansi_codes(&diagnostics[0]);
+            assert!(
+                text.starts_with(&format!(
+                    "compile:\nWorking directory: {}\n",
+                    directory.path().display()
+                )),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -2837,7 +2898,10 @@ mod execution_progress_tests {
                 .to_string();
             let error = console::strip_ansi_codes(&error);
             assert!(error.contains("compile Fail"), "{error}");
-            assert!(error.contains("Rule diagnostics:\n\ncompile:\n"), "{error}");
+            assert!(
+                error.contains("Rule diagnostics:\n\ncompile:\nWorking directory: .\n"),
+                "{error}"
+            );
             assert!(error.ends_with("\ndiagnostic"), "{error}");
             assert!(
                 error.contains("exited with") && error.contains(": 7\n"),
@@ -3261,6 +3325,7 @@ mod execution_progress_tests {
             error.contains("Missing dependency") && error.contains("wrote"),
             "{error}"
         );
+        assert!(error.contains("Working directory: ."), "{error}");
         let mut pending: Vec<_> = db.fetch_rules_to_run()?.iter().map(Node::get_id).collect();
         pending.sort_unstable();
         assert_eq!(pending, [11, 13, 14, 17, 18]);
@@ -3750,9 +3815,15 @@ mod execution_progress_tests {
             assert_eq!(output, "compiler diagnostic\nnext\nlast");
             let details = format_rule_failure(Path::new("src"), "", "exited with status 1");
             poisoned.record_rule_failure(&progress, "compile", &details);
-            poisoned.record_diagnostics(&progress, "compile", &output, true);
+            poisoned.record_diagnostics(&progress, "compile", Path::new("src"), &output, true);
             poisoned.record_rule_failure(&progress, "link", "\nmissing library");
-            poisoned.record_diagnostics(&progress, "lint", "lint warning", false);
+            poisoned.record_diagnostics(
+                &progress,
+                "lint",
+                Path::new("tests"),
+                "lint warning",
+                false,
+            );
             let summary = poisoned
                 .finish_execution(&progress)
                 .unwrap_err()
@@ -3761,8 +3832,8 @@ mod execution_progress_tests {
                 "Build failed (2 errors)",
                 "compile Fail",
                 "Working directory: src",
-                "compiler diagnostic",
-                "lint warning",
+                "compile:\nWorking directory: src\ncompiler diagnostic",
+                "lint:\nWorking directory: tests\nlint warning",
                 "status 1\n\nlink Fail\nmissing library",
             ] {
                 assert!(summary.contains(expected), "{summary}");

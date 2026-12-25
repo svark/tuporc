@@ -11,9 +11,9 @@ use std::fs::File;
 use std::io::LineWriter;
 use std::io::Write;
 use std::path::PathBuf;
+use tupcompat::shell;
 use tupetw::{EventHeader, EventType};
 use tuppaths::paths::NormalPath;
-use tupcompat::shell;
 
 struct ProcHandler {
     validprocs: BTreeSet<u32>,
@@ -178,7 +178,6 @@ fn insert_trace(proc_handler: &mut ProcHandler, evt_header: &EventHeader) {
                     break;
                 }
             }
-
         }
     }
 }
@@ -226,7 +225,9 @@ fn main() {
     if shell_command.len() > 8000 {
         if let Some(mut stdin) = ch.stdin.take() {
             use std::io::Write;
-            stdin.write_all(shell_command.as_bytes()).expect("failed to write to stdin");
+            stdin
+                .write_all(shell_command.as_bytes())
+                .expect("failed to write to stdin");
         }
     }
     let ch_id = ch.id();

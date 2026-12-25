@@ -160,7 +160,10 @@ fn print_task_keeps_all_active_definitions_in_order() {
     let raw = ["        cp runtime.dll $(DEST)/", "    cp api.h $(DEST)/"];
     for (options, expected) in [(&[][..], expanded), (&["--raw"][..], raw)] {
         let output = tuporc(dir, &[&["print-task"], options, &["install"]].concat());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), expected.join("\n") + "\n");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected.join("\n") + "\n"
+        );
         assert_success(output);
     }
     let output = tuporc(dir, &["print-task", "--json", "install"]);
@@ -172,7 +175,10 @@ fn print_task_keeps_all_active_definitions_in_order() {
 
     fs::write(dir.join("tup.config"), "PLATFORM = linux\n").unwrap();
     let output = tuporc(dir, &["print-task", "install"]);
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "cp api.h include/\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "cp api.h include/\n"
+    );
     assert_success(output);
 }
 
@@ -218,7 +224,10 @@ fn print_task_finds_active_definitions_in_nested_includes() {
     let output = tuporc(dir, &[args.as_slice(), &["--json", "package"]].concat());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["input_recipe"], serde_json::json!(["echo nested 1"]));
-    assert_eq!(report["raw_recipe"], serde_json::json!(["    echo nested $(ENABLE)"]));
+    assert_eq!(
+        report["raw_recipe"],
+        serde_json::json!(["    echo nested $(ENABLE)"])
+    );
     assert_success(output);
 
     fs::write(dir.join("tup.config"), "ENABLE = 0\n").unwrap();
@@ -302,7 +311,10 @@ fn parse_output_only_names_tupfiles_with_errors() {
     for stream in [&output.stdout, &output.stderr] {
         let stream = String::from_utf8_lossy(stream);
         assert!(!stream.contains("Tupfile"), "{stream}");
-        assert!(!stream.contains("Error while looking for TupRules"), "{stream}");
+        assert!(
+            !stream.contains("Error while looking for TupRules"),
+            "{stream}"
+        );
     }
     assert_success(output);
 
@@ -320,7 +332,11 @@ fn import_changes_reconcile_the_expanded_graph() {
     fs::write(root.path().join("input"), "input").unwrap();
     fs::write(root.path().join("selected.out"), "default\n").unwrap();
     fs::write(root.path().join("unchanged.out"), "constant\n").unwrap();
-    fs::write(root.path().join("tup.config"), "import TUP_TEST_GRAPH_ENV=default\n").unwrap();
+    fs::write(
+        root.path().join("tup.config"),
+        "import TUP_TEST_GRAPH_ENV=default\n",
+    )
+    .unwrap();
     fs::write(
         root.path().join("Tupfile"),
         concat!(
@@ -332,7 +348,10 @@ fn import_changes_reconcile_the_expanded_graph() {
     assert_success(tuporc(root.path(), &["init"]));
     let parse = |value: Option<&str>, unrelated: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tuporc"));
-        command.arg("parse").current_dir(root.path()).env("TUP_TEST_UNRELATED_ENV", unrelated);
+        command
+            .arg("parse")
+            .current_dir(root.path())
+            .env("TUP_TEST_UNRELATED_ENV", unrelated);
         if let Some(value) = value {
             command.env("TUP_TEST_GRAPH_ENV", value);
         } else {
@@ -396,7 +415,10 @@ fn changed_exports_requeue_only_their_owners_rules() {
     let rules = conn.fetch_rules_to_run().unwrap();
     assert_eq!(rules.len(), 2);
     for rule in rules {
-        let saved = conn.fetch_tupfile_exports(rule.get_srcid()).unwrap().unwrap();
+        let saved = conn
+            .fetch_tupfile_exports(rule.get_srcid())
+            .unwrap()
+            .unwrap();
         assert!(!saved.contains("inherited_value"));
         assert_eq!(saved.contains("local"), rule.get_name().contains("second"));
         conn.unmark_modified(rule.get_id()).unwrap();
@@ -457,7 +479,9 @@ fn parse_commands_see_exports_while_substitution_requires_an_import() {
         .output()
         .unwrap();
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n").trim(),
+        String::from_utf8_lossy(&output.stdout)
+            .replace("\r\n", "\n")
+            .trim(),
         "echo [] [explicit\n] [explicit] [local] [explicit\n] [explicit] [local] [] []",
     );
     assert_success(output);
@@ -485,13 +509,15 @@ fn imported_environment_values_are_available_during_parse() {
     .unwrap();
     assert_success(tuporc(&root.0, &["init"]));
     let parse = || {
-        assert_success(Command::new(env!("CARGO_BIN_EXE_tuporc"))
-            .arg("parse")
-            .current_dir(&root.0)
-            .env("TUP_TEST_IMPORT_VALUE", "from_env")
-            .env_remove("TUP_TEST_ABSENT")
-            .output()
-            .unwrap());
+        assert_success(
+            Command::new(env!("CARGO_BIN_EXE_tuporc"))
+                .arg("parse")
+                .current_dir(&root.0)
+                .env("TUP_TEST_IMPORT_VALUE", "from_env")
+                .env_remove("TUP_TEST_ABSENT")
+                .output()
+                .unwrap(),
+        );
     };
     parse();
 
@@ -501,16 +527,24 @@ fn imported_environment_values_are_available_during_parse() {
     let out = conn.fetch_node_by_path("./bin/layout/out.txt").unwrap();
     let producer = conn.fetch_parent_rule(out.get_id()).unwrap();
     let rule = conn.fetch_node_by_id(producer).unwrap().unwrap();
-    assert_eq!(rule.get_name(), "echo from_env from_default > bin/layout/out.txt");
+    assert_eq!(
+        rule.get_name(),
+        "echo from_env from_default > bin/layout/out.txt"
+    );
     let display: String = conn
-        .query_row("SELECT display_str FROM LiveNode WHERE id = ?1", [producer], |row| row.get(0))
+        .query_row(
+            "SELECT display_str FROM LiveNode WHERE id = ?1",
+            [producer],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(display, "out.txt");
     let mut outputs = Vec::new();
     conn.for_each_rule_output(producer, |output| {
         outputs.push(output.get_name().to_owned());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(outputs, ["./bin/layout/out.txt"]);
     fs::remove_dir(root.0.join("bin/layout")).unwrap();
     fs::remove_dir(root.0.join("bin")).unwrap();
@@ -519,7 +553,8 @@ fn imported_environment_values_are_available_during_parse() {
     conn.for_each_rule_output(producer, |output| {
         outputs.push(output.get_name().to_owned());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(outputs, ["./bin/layout/out.txt"]);
     for path in ["Tupfile", "input.txt"] {
         let node = conn.fetch_node_by_path(format!("./{path}")).unwrap();
@@ -672,7 +707,8 @@ fn max_parallel_groups_expanded_rules_and_refreshes_on_reparse() {
         "for _, name in ipairs({'a', 'b'}) do\n\
          tup:rule(name .. '.in', 'cp %f %o', {name .. '.lua-out', max_parallel = 1})\n\
          end\n",
-    ).unwrap();
+    )
+    .unwrap();
     assert_success(tuporc(root.path(), &["init"]));
 
     let conn = rusqlite::Connection::open(root.path().join(".tup/db")).unwrap();
@@ -681,34 +717,46 @@ fn max_parallel_groups_expanded_rules_and_refreshes_on_reparse() {
         "DROP TRIGGER RemoveRuleParallelism; DROP TABLE RuleParallelism;
          DROP TRIGGER RemoveTupfileParallelism; DROP TABLE TupfileParallelism;
          DROP TRIGGER RemoveTupfileJobMemory; DROP TABLE TupfileJobMemory;",
-    ).unwrap();
+    )
+    .unwrap();
     assert_success(tuporc(root.path(), &["parse"]));
     let groups = || {
-        let mut query = conn.prepare(
-            "SELECT max_jobs, count(*) FROM RuleParallelism
+        let mut query = conn
+            .prepare(
+                "SELECT max_jobs, count(*) FROM RuleParallelism
              GROUP BY group_id, max_jobs ORDER BY max_jobs, group_id",
-        ).unwrap();
-        query.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)))
+            )
+            .unwrap();
+        query
+            .query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)))
             .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
     };
     let tupfile_limit = || {
         conn.query_row("SELECT max(max_jobs) FROM TupfileParallelism", [], |row| {
             row.get::<_, Option<u32>>(0)
-        }).unwrap()
+        })
+        .unwrap()
     };
     assert_eq!(groups(), [(1, 2), (1, 2), (2, 2)]);
     assert_eq!(tupfile_limit(), Some(4));
     let job_memory = || {
         conn.query_row("SELECT max(memory_mib) FROM TupfileJobMemory", [], |row| {
             row.get::<_, Option<u32>>(0)
-        }).unwrap()
+        })
+        .unwrap()
     };
     assert_eq!(job_memory(), Some(6144));
 
-    fs::write(&tupfile, rules.replace(".MAXPARALLEL 2\n", "")
-        .replace("TUP_MAX_PARALLEL := 4\n", "")
-        .replace("TUP_JOB_MEMORY_MIB := 6144\n", "")).unwrap();
+    fs::write(
+        &tupfile,
+        rules
+            .replace(".MAXPARALLEL 2\n", "")
+            .replace("TUP_MAX_PARALLEL := 4\n", "")
+            .replace("TUP_JOB_MEMORY_MIB := 6144\n", ""),
+    )
+    .unwrap();
     assert_success(tuporc(root.path(), &["parse"]));
     assert_eq!(groups(), [(1, 2), (1, 2)]);
     assert_eq!(tupfile_limit(), None);
@@ -717,7 +765,9 @@ fn max_parallel_groups_expanded_rules_and_refreshes_on_reparse() {
     fs::write(&tupfile, rules.replace(".MAXPARALLEL 2", ".MAXPARALLEL 0")).unwrap();
     let failed = tuporc(root.path(), &["parse"]);
     assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains(".MAXPARALLEL expects a positive integer"));
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains(".MAXPARALLEL expects a positive integer")
+    );
     assert_eq!(groups(), [(1, 2), (1, 2)]);
 }
 
@@ -801,7 +851,8 @@ fn empty_foreach_does_not_expand_a_later_compile_command() {
          : foreach $(OCXX_SOURCES) |> $(CXX_COMMAND) |> %B.o\n\
          CXX_DEFINES += -DEXPORT\n\
          : widget.cxx |> $(CXX_COMMAND) |> widget.o\n",
-    ).unwrap();
+    )
+    .unwrap();
     assert_success(tuporc(&root.0, &["init"]));
     assert_success(tuporc(&root.0, &["parse"]));
 
@@ -825,7 +876,11 @@ fn reparse_drops_an_output_removed_from_an_unchanged_command() {
     fs::create_dir(&root.0).unwrap();
     let tupfile = root.0.join("Tupfile");
     fs::write(root.0.join("input.txt"), "source").unwrap();
-    fs::write(&tupfile, ": input.txt |> echo command |> keep.txt old.txt\n").unwrap();
+    fs::write(
+        &tupfile,
+        ": input.txt |> echo command |> keep.txt old.txt\n",
+    )
+    .unwrap();
     assert_success(tuporc(&root.0, &["init"]));
     assert_success(tuporc(&root.0, &["parse"]));
 
@@ -844,7 +899,8 @@ fn reparse_drops_an_output_removed_from_an_unchanged_command() {
     conn.for_each_rule_output(producer, |output| {
         outputs.push(output.get_name().to_owned());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(outputs, ["./keep.txt"]);
 }
 
@@ -1177,7 +1233,6 @@ fn scoped_parse_keeps_sibling_tupfile_dirty_until_reparsed() {
     assert_eq!(link_generation_range(lib_tupfile.get_id()), (2, 2));
 }
 
-
 #[test]
 fn parser_panic_preserves_the_previous_graph() {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -1201,7 +1256,10 @@ fn parser_panic_preserves_the_previous_graph() {
     let result = tuporc(&root.0, &["parse"]);
     assert!(!result.status.success());
     let diagnostic = String::from_utf8_lossy(&result.stderr);
-    assert!(diagnostic.contains("Tupfile parser panicked"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("Tupfile parser panicked"),
+        "{diagnostic}"
+    );
 
     let db = root.0.join(".tup/db");
     let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
@@ -1293,7 +1351,9 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     let import_lib = conn.fetch_node_by_path("./consumer/linked.lib").unwrap();
     assert_eq!(conn.fetch_parent_rule(import_lib.get_id()).unwrap(), linker);
 
-    let downstream = conn.fetch_node_by_path("./consumer/downstream.exe").unwrap();
+    let downstream = conn
+        .fetch_node_by_path("./consumer/downstream.exe")
+        .unwrap();
     let downstream_rule = conn.fetch_parent_rule(downstream.get_id()).unwrap();
     let mut consumes_import_lib = false;
     conn.for_each_rule_input(downstream_rule, |input| {
@@ -1315,7 +1375,10 @@ fn lua_link_inputs_preserve_multiple_groups_and_escaped_dollars() {
     })
     .unwrap();
     groups.sort();
-    assert_eq!(groups, ["a_lib", "dh_lib", "flag_lib", "libb_lib", "mesh.kernel_lib"]);
+    assert_eq!(
+        groups,
+        ["a_lib", "dh_lib", "flag_lib", "libb_lib", "mesh.kernel_lib"]
+    );
 }
 
 #[test]
@@ -1451,11 +1514,14 @@ fn grep_files_tracks_recursive_candidates_without_shell_tracing() {
     let outputs = || {
         let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
         let conn = pool.get().unwrap();
-        let mut statement = conn.prepare(
-            "SELECT name FROM LiveNode WHERE type = 4 AND name LIKE 'moc_%' ORDER BY name",
-        ).unwrap();
-        statement.query_map([], |row| row.get::<_, String>(0)).unwrap()
-            .collect::<Result<Vec<_>, _>>().unwrap()
+        let mut statement = conn
+            .prepare("SELECT name FROM LiveNode WHERE type = 4 AND name LIKE 'moc_%' ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
     };
     assert_eq!(outputs(), ["moc_widget.cpp"]);
 
@@ -1466,7 +1532,10 @@ fn grep_files_tracks_recursive_candidates_without_shell_tracing() {
     fs::create_dir_all(root.0.join("headers/new/deeper/leaf")).unwrap();
     fs::write(root.0.join("headers/new/deeper/leaf/added.h"), "Q_OBJECT\n").unwrap();
     assert_success(tuporc(&root.0, &["parse"]));
-    assert_eq!(outputs(), ["moc_added.cpp", "moc_plain.cpp", "moc_widget.cpp"]);
+    assert_eq!(
+        outputs(),
+        ["moc_added.cpp", "moc_plain.cpp", "moc_widget.cpp"]
+    );
 }
 
 #[test]
@@ -1516,7 +1585,8 @@ fn reparse_of_link_include_preserves_successful_compile_rule() {
     fs::write(
         root.0.join("Tupfile"),
         ": source.c |> echo compile > %o |> object.o\ninclude link.tup\n",
-    ).unwrap();
+    )
+    .unwrap();
     let link = root.0.join("link.tup");
     fs::write(&link, ": object.o |> echo old-link > %o |> program.exe\n").unwrap();
     assert_success(tuporc(&root.0, &["init"]));
@@ -1538,19 +1608,23 @@ fn reparse_of_link_include_preserves_successful_compile_rule() {
     assert_success(tuporc(&root.0, &["parse"]));
 
     let conn = pool.get().unwrap();
-    let dirty: i64 = conn.query_row(
-        "SELECT count(*) FROM ModifyList WHERE id = ?1",
-        [compile_rule],
-        |row| row.get(0),
-    ).unwrap();
+    let dirty: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM ModifyList WHERE id = ?1",
+            [compile_rule],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(dirty, 0, "unchanged compile rule was scheduled again");
     let link_output = conn.fetch_node_by_path("./program.exe").unwrap();
     let link_rule = conn.fetch_parent_rule(link_output.get_id()).unwrap();
-    let link_dirty: i64 = conn.query_row(
-        "SELECT count(*) FROM ModifyList WHERE id = ?1",
-        [link_rule],
-        |row| row.get(0),
-    ).unwrap();
+    let link_dirty: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM ModifyList WHERE id = ?1",
+            [link_rule],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(link_dirty, 1, "changed link rule was not scheduled");
 }
 
@@ -1658,13 +1732,17 @@ fn defineinstall_retirement_waits_for_install_in_scope() {
         let db = root.0.join(".tup/db");
         let pool = TupConnectionPool::new(db.to_str().unwrap(), 1);
         let conn = pool.get().unwrap();
-        conn.execute_batch("INSERT INTO Node(dir,type,name,srcid)
-            SELECT 1,4,'staged',id FROM InstallCommand;").unwrap();
+        conn.execute_batch(
+            "INSERT INTO Node(dir,type,name,srcid)
+            SELECT 1,4,'staged',id FROM InstallCommand;",
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO InstallOutput SELECT srcid,id,name,'file',?1,1,1
              FROM Node WHERE name='staged'",
             [tupparser::transform::compute_hash(&output).unwrap()],
-        ).unwrap();
+        )
+        .unwrap();
         conn.execute_batch("INSERT INTO NormalLink(from_id,to_id,is_sticky,to_type)
             SELECT command,node,0,4 FROM InstallOutput;
             UPDATE InstallCommand SET state='clean',successful_fingerprint=fingerprint,generation=1;").unwrap();
@@ -1718,7 +1796,11 @@ fn scoped_build_skips_producers_needed_only_for_install() {
     let package = root.0.join("package");
     fs::create_dir(&package).unwrap();
     fs::write(root.0.join("input.txt"), "abc").unwrap();
-    fs::write(root.0.join("Tupfile"), ": input.txt |> cp %f %o |> generated.txt\n").unwrap();
+    fs::write(
+        root.0.join("Tupfile"),
+        ": input.txt |> cp %f %o |> generated.txt\n",
+    )
+    .unwrap();
     fs::write(
         package.join("Tupfile"),
         "install : ../generated.txt |> cp %f %o |> staged.txt\n",
@@ -1741,7 +1823,10 @@ fn build_rejects_a_regular_consumer_of_an_install_output() {
     .unwrap();
     let result = tuporc(&root.0, &["build"]);
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(!result.status.success() && stderr.contains("depends on install"), "{stderr}");
+    assert!(
+        !result.status.success() && stderr.contains("depends on install"),
+        "{stderr}"
+    );
     assert!(!root.0.join("regular.txt").exists());
 }
 
@@ -1848,5 +1933,8 @@ fn defineinstall_live_discovery_and_clean_restart() {
     assert_success(idle);
     fs::write(root.0.join("input.txt"), "changed").unwrap();
     assert_success(tuporc(&root.0, &["install", "alias.txt"]));
-    assert_eq!(fs::read_to_string(root.0.join("alias.txt")).unwrap(), "changed");
+    assert_eq!(
+        fs::read_to_string(root.0.join("alias.txt")).unwrap(),
+        "changed"
+    );
 }

@@ -67,7 +67,11 @@ impl DynDepTracker {
         }
         if self.root_process_id == std::process::id() {
             if let Some(stream) = daemon::connect()? {
-                let tracer = self.tracer.as_ref().ok_or(TraceError::AlreadyRunning)?.clone();
+                let tracer = self
+                    .tracer
+                    .as_ref()
+                    .ok_or(TraceError::AlreadyRunning)?
+                    .clone();
                 let remote = daemon::RemoteSession::start(stream, tracer)?;
                 self.tracer.take();
                 self.session = Some(Session::Remote(remote));
@@ -127,7 +131,10 @@ impl DynDepTracker {
             program.load(hook, &btf).map_err(TraceError::backend)?;
             program.attach().map_err(TraceError::backend)?;
         }
-        for (name, hook) in [("exclusive_rename", "vfs_rename"), ("exclusive_link", "vfs_link")] {
+        for (name, hook) in [
+            ("exclusive_rename", "vfs_rename"),
+            ("exclusive_link", "vfs_link"),
+        ] {
             let program: &mut FEntry = bpf
                 .program_mut(name)
                 .ok_or_else(|| TraceError::backend(format!("missing program {name}")))?

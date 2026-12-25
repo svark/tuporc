@@ -247,7 +247,12 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
 
     let log = fixture.0.join("build.log");
     fs::write(&log, "previous build").unwrap();
-    let update = || tuporc().args(["build", "--log-file", "build.log"]).output().unwrap();
+    let update = || {
+        tuporc()
+            .args(["build", "--log-file", "build.log"])
+            .output()
+            .unwrap()
+    };
     let lock = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -312,7 +317,10 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
         .unwrap();
     assert!(!missing.status.success());
     let stderr = String::from_utf8_lossy(&missing.stderr);
-    assert!(stderr.contains("Target not found: missing-target"), "{stderr}");
+    assert!(
+        stderr.contains("Target not found: missing-target"),
+        "{stderr}"
+    );
     assert!(
         !stderr.lines().any(|line| line.trim() == "Location:"),
         "{stderr}"
@@ -329,7 +337,6 @@ fn update_discards_previous_events_only_after_acquiring_the_build_lock() {
     assert_eq!(conn.fetch_io(42).unwrap(), [("current.obj".to_owned(), 2)]);
 }
 
-
 #[test]
 fn resetting_legacy_trace_storage_supports_64_bit_ids() {
     let pool = TupConnectionPool::new(":memory:", 1);
@@ -338,25 +345,37 @@ fn resetting_legacy_trace_storage_supports_64_bit_ids() {
         "CREATE TABLE DynIO (path TEXT, pid INTEGER, gen INTEGER, typ INTEGER, childcnt INTEGER);
          CREATE INDEX DynIOIDX ON DynIO(pid);
          INSERT INTO DynIO VALUES ('old.txt', 42, 1, 0, 0);",
-    ).unwrap();
+    )
+    .unwrap();
 
     conn.reset_dynamic_io().unwrap();
     assert!(conn.fetch_io(42).unwrap().is_empty());
 
     let large_id = 1_i64 << 32;
-    conn.execute("INSERT INTO DynIOPath(id, path) VALUES (?1, 'readme')", [large_id]).unwrap();
+    conn.execute(
+        "INSERT INTO DynIOPath(id, path) VALUES (?1, 'readme')",
+        [large_id],
+    )
+    .unwrap();
     conn.insert_trace("readme", 42, 2, 0, 0).unwrap();
-    conn.execute("UPDATE DynIO SET rowid = ?1", [large_id]).unwrap();
+    conn.execute("UPDATE DynIO SET rowid = ?1", [large_id])
+        .unwrap();
     conn.insert_trace("readme", 42, 2, 1, 0).unwrap();
 
     let events = conn.fetch_io_with_path_ids(42, Some(2)).unwrap();
     assert_eq!(events.len(), 2);
-    assert!(events.iter().all(|event| event.path_id == large_id && event.path == "readme"));
-    let largest_rowid: i64 = conn.query_row("SELECT MAX(rowid) FROM DynIO", [], |row| row.get(0)).unwrap();
+    assert!(events
+        .iter()
+        .all(|event| event.path_id == large_id && event.path == "readme"));
+    let largest_rowid: i64 = conn
+        .query_row("SELECT MAX(rowid) FROM DynIO", [], |row| row.get(0))
+        .unwrap();
     assert_eq!(largest_rowid, large_id + 1);
 
     conn.reset_dynamic_io().unwrap();
     assert!(conn.fetch_io(42).unwrap().is_empty());
-    let paths: i64 = conn.query_row("SELECT COUNT(*) FROM DynIOPath", [], |row| row.get(0)).unwrap();
+    let paths: i64 = conn
+        .query_row("SELECT COUNT(*) FROM DynIOPath", [], |row| row.get(0))
+        .unwrap();
     assert_eq!(paths, 0);
 }

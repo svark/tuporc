@@ -13,9 +13,9 @@ pub use windows::DynDepTracker;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::DynDepTracker;
-#[cfg(target_os = "linux")]
 pub use linux::daemon;
+#[cfg(target_os = "linux")]
+pub use linux::DynDepTracker;
 #[cfg(not(any(windows, target_os = "linux")))]
 mod unsupported;
 #[cfg(not(any(windows, target_os = "linux")))]

@@ -188,7 +188,11 @@ fn update_skips_the_scan_with_a_running_monitor() {
     #[cfg(windows)]
     assert!(fs::read_dir(root.join(".tup/monitor-bin"))
         .unwrap()
-        .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("tuporc-monitor-")));
+        .any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("tuporc-monitor-")));
 
     let output = workspace.run(root, &["build", "--timings"]);
     let timing = String::from_utf8_lossy(&output.stdout);

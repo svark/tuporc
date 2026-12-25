@@ -384,8 +384,13 @@ fn walkdir_from(
                 {
                     continue;
                 }
-                return Err(err)
-                    .wrap_err_with(|| format!("Cannot scan {}.\n Consider adding to .tupignore", root.as_ref().display()));
+                return Err(err).wrap_err_with(|| {
+                    format!(
+                        "Cannot scan {}\n{}",
+                        root.as_ref().display(),
+                       "If build critical provide permissions to read, otherwise add to .tupignore",
+                    )
+                });
             }
         };
         let dir_entry = DirE::try_from_entry(entry)?;

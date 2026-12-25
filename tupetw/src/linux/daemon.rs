@@ -122,7 +122,10 @@ pub(super) fn connect() -> Result<Option<UnixStream>, TraceError> {
             Ok(Some(stream))
         }
         Err(error)
-            if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) =>
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
         {
             Ok(None)
         }

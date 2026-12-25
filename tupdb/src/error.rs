@@ -77,7 +77,7 @@ impl AnyError {
 pub trait WrapError {
     fn wrap_error(self, ctx: &str) -> Self;
 }
-impl <T> WrapError for DbResult<T> {
+impl<T> WrapError for DbResult<T> {
     fn wrap_error(self, ctx: &str) -> Self {
         match self {
             Ok(v) => Ok(v),

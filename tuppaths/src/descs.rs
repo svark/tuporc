@@ -155,7 +155,6 @@ impl RelativeDirEntry {
     pub fn count(&self) -> usize {
         self.steps.iter().count()
     }
-
 }
 
 impl AddAssign<&RelativeDirEntry> for PathDescriptor {
@@ -273,7 +272,7 @@ impl PathDescriptor {
         }
         Ordering::Equal
     }
-        /// build a new path descriptor by adding single path component to the current path
+    /// build a new path descriptor by adding single path component to the current path
     pub fn join_leaf(&self, name: &str) -> PathDescriptor {
         let dir_entry = DirEntry::new(self.to_u64(), OsStr::new(name));
         Self::from_interned(Intern::from(dir_entry))
@@ -583,6 +582,8 @@ impl AsRef<Path> for RelativePath {
 }
 impl From<NormalPath> for RelativePath {
     fn from(normal_path: NormalPath) -> Self {
-        Self {inner: normal_path.to_path_buf()}
+        Self {
+            inner: normal_path.to_path_buf(),
+        }
     }
 }

@@ -12,14 +12,14 @@ extern crate num_cpus;
 extern crate parking_lot;
 extern crate rayon;
 extern crate regex;
-extern crate tupdb;
 extern crate tupcompat;
+extern crate tupdb;
 
 use std::borrow::Cow;
 use std::env::{current_dir, set_current_dir};
 use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal};
 use std::io::BufWriter;
+use std::io::{self, IsTerminal};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -42,19 +42,19 @@ use tupdb::db::{Node, RowType};
 use tupdb::queries::LibSqlQueries;
 use tupparser::buffers::NormalPath;
 use tupparser::locate_file;
-#[cfg(windows)]
-mod elevation;
-#[cfg(target_os = "linux")]
-mod trace_daemon;
 mod build_graph;
 mod build_log;
 mod build_profile;
 mod cancellation;
+#[cfg(windows)]
+mod elevation;
 mod execute;
 mod install;
 mod monitor;
 mod parse;
 mod scan;
+#[cfg(target_os = "linux")]
+mod trace_daemon;
 
 static APPNAME: &str = "tuporc";
 const SPINNER_TICKS: &[&str] = &["-", "\\", "|", "/", " "];
@@ -317,7 +317,10 @@ enum Action {
         #[arg(long)]
         build_pid: Option<u32>,
     },
-    #[clap(about = "Monitor the filesystem for changes", args_conflicts_with_subcommands = true)]
+    #[clap(
+        about = "Monitor the filesystem for changes",
+        args_conflicts_with_subcommands = true
+    )]
     Monitor {
         #[clap(short = 's', long = "stop")]
         stop: bool,
@@ -449,8 +452,11 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
     }) {
         if matches!(
             &act,
-            Action::Build(_) | Action::Install(_) | Action::Parse { .. }
-                | Action::Scan { .. } | Action::DumpVars { .. }
+            Action::Build(_)
+                | Action::Install(_)
+                | Action::Parse { .. }
+                | Action::Scan { .. }
+                | Action::DumpVars { .. }
         ) {
             cancellation::check()?;
         }
@@ -636,7 +642,13 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                             timeout: Duration::from_secs(timeout),
                         };
                         BuildTimings::measure(&mut build_timings.targets, || {
-                            execute::execute_targets(&connection_pool, &target, root, &exec_options, install)
+                            execute::execute_targets(
+                                &connection_pool,
+                                &target,
+                                root,
+                                &exec_options,
+                                install,
+                            )
                         })?;
                         cancellation::check()
                     })();
@@ -646,10 +658,14 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs() as i64;
-                    let status_result = connection_pool
-                        .get()
-                        .map_err(eyre::Report::from)
-                        .and_then(|conn| conn.set_run_status("update", status, now).map_err(Into::into));
+                    let status_result =
+                        connection_pool
+                            .get()
+                            .map_err(eyre::Report::from)
+                            .and_then(|conn| {
+                                conn.set_run_status("update", status, now)
+                                    .map_err(Into::into)
+                            });
                     if timings {
                         *timing_summary = Some(build_timings);
                     }
@@ -661,7 +677,6 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                     }
                     status_result?;
                 }
-
             }
             #[cfg(windows)]
             Action::TraceDaemon { action } => return elevation::manage_daemon(action),
@@ -793,7 +808,6 @@ fn scan_and_get_all_tupfiles(
     term_progress: &TermProgress,
     skip_scan: bool,
 ) -> Result<Vec<Node>> {
-
     let _scan_lock = lock_for_build(root)?;
     // Apply an exclusive lock
 

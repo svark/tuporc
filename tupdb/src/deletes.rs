@@ -32,7 +32,6 @@ pub trait LibSqlDeletes {
     /// Enrich DeleteList by adding nodes whose parent directories are missing from Node (orphaned dirid)
     fn mark_missing_dirs_to_delete(&self) -> Result<usize>;
 
-
     fn delete_orphaned_groups(&self) -> Result<()>;
     fn delete_orphaned_globs(&self) -> Result<()>;
 }

@@ -462,18 +462,27 @@ impl<'a> MiscStatements for TupTransaction<'a> {
 
 impl<'a> MiscStatements for TupConnectionRef<'a> {
     fn enrich_modify_list(&self) -> DbResult<()> {
-        self.mark_orphans_to_delete().map_err(AnyError::from).wrap_error("Mark orphans as deleted")?;
-        self.mark_rules_with_changed_io().wrap_error("Mark rules with changed io")?;
+        self.mark_orphans_to_delete()
+            .map_err(AnyError::from)
+            .wrap_error("Mark orphans as deleted")?;
+        self.mark_rules_with_changed_io()
+            .wrap_error("Mark rules with changed io")?;
 
-        self.mark_tupfile_deps().wrap_error("Mark tupfile dependencies (included tupfiles->tupfiles)")?;
+        self.mark_tupfile_deps()
+            .wrap_error("Mark tupfile dependencies (included tupfiles->tupfiles)")?;
         for (i, sha) in self.fetch_modified_globs()?.into_iter() {
             self.update_node_sha(i, sha.as_str())?;
             self.mark_glob_deps(i)?;
         }
 
-        self.mark_rules_with_changed_groups().wrap_error("Mark group dependencies")?;
-        self.keep_only_rules_tasks_and_tupfs().map_err(AnyError::from).wrap_error("Keep only rules as modified")?;
-        self.delete_nodes().map_err(AnyError::from).wrap_error("Delete nodes")?;
+        self.mark_rules_with_changed_groups()
+            .wrap_error("Mark group dependencies")?;
+        self.keep_only_rules_tasks_and_tupfs()
+            .map_err(AnyError::from)
+            .wrap_error("Keep only rules as modified")?;
+        self.delete_nodes()
+            .map_err(AnyError::from)
+            .wrap_error("Delete nodes")?;
 
         Ok(())
     }
@@ -514,7 +523,9 @@ pub fn delete_db() -> DbResult<()> {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(AnyError::from(format!("Failed to remove {path}: {error}"))),
+                Err(error) => {
+                    return Err(AnyError::from(format!("Failed to remove {path}: {error}")))
+                }
             }
         }
     }
@@ -560,7 +571,8 @@ pub fn init_db() -> DbResult<()> {
     conn.execute_batch(TUPFILE_PARALLELISM_SCHEMA)?;
     conn.execute_batch(TUPFILE_JOB_MEMORY_SCHEMA)?;
     conn.execute_batch(include_str!("sql/parse_env.sql"))?;
-    io_conn.execute_batch(include_str!("sql/dynio.sql"))
+    io_conn
+        .execute_batch(include_str!("sql/dynio.sql"))
         .map_err(|e| {
             AnyError::from(format!(
                 "Failed to execute schema creation statements for .tup/io.db: {e}"
@@ -753,18 +765,28 @@ impl Deref for TupConnectionRef<'_> {
 }
 
 impl TupConnectionRef<'_> {
-    pub fn insert_observed_link(&self, input_id: i64, rule_id: i64, rule_type: RowType) -> DbResult<bool> {
-        let count = self.0.prepare_cached(
-            "INSERT OR IGNORE INTO NormalLink (from_id, to_id, is_sticky, to_type)
+    pub fn insert_observed_link(
+        &self,
+        input_id: i64,
+        rule_id: i64,
+        rule_type: RowType,
+    ) -> DbResult<bool> {
+        let count = self
+            .0
+            .prepare_cached(
+                "INSERT OR IGNORE INTO NormalLink (from_id, to_id, is_sticky, to_type)
              VALUES (?1, ?2, 0, ?3)",
-        )?.execute((input_id, rule_id, rule_type as u8))?;
+            )?
+            .execute((input_id, rule_id, rule_type as u8))?;
         Ok(count != 0)
     }
 
     pub fn delete_observed_link(&self, input_id: i64, rule_id: i64) -> DbResult<()> {
-        self.0.prepare_cached(
-            "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2 AND srcid IS NULL",
-        )?.execute((input_id, rule_id))?;
+        self.0
+            .prepare_cached(
+                "DELETE FROM NormalLink WHERE from_id = ?1 AND to_id = ?2 AND srcid IS NULL",
+            )?
+            .execute((input_id, rule_id))?;
         Ok(())
     }
 
@@ -782,7 +804,11 @@ impl DerefMut for TupConnection {
         &mut self.0
     }
 }
-fn start_connection(database_url: &str, max_pool_size: u32, expected_table: &str) -> DbResult<TupConnectionPool> {
+fn start_connection(
+    database_url: &str,
+    max_pool_size: u32,
+    expected_table: &str,
+) -> DbResult<TupConnectionPool> {
     let pool = TupConnectionPool::new(database_url, max_pool_size);
     let conn = pool.get().map_err(|e| {
         AnyError::from(format!(
@@ -847,7 +873,8 @@ pub fn set_tupfile_parallelism(
         tx.prepare_cached(
             "INSERT INTO TupfileParallelism (tupfile_id, max_jobs) VALUES (?1, ?2)
              ON CONFLICT(tupfile_id) DO UPDATE SET max_jobs = excluded.max_jobs",
-        )?.execute((tupfile_id, max_jobs.get()))?;
+        )?
+        .execute((tupfile_id, max_jobs.get()))?;
     } else {
         tx.prepare_cached("DELETE FROM TupfileParallelism WHERE tupfile_id = ?1")?
             .execute([tupfile_id])?;
@@ -870,7 +897,8 @@ pub fn set_tupfile_job_memory(
         tx.prepare_cached(
             "INSERT INTO TupfileJobMemory (tupfile_id, memory_mib) VALUES (?1, ?2)
              ON CONFLICT(tupfile_id) DO UPDATE SET memory_mib = excluded.memory_mib",
-        )?.execute((tupfile_id, memory_mib.get()))?;
+        )?
+        .execute((tupfile_id, memory_mib.get()))?;
     } else {
         tx.prepare_cached("DELETE FROM TupfileJobMemory WHERE tupfile_id = ?1")?
             .execute([tupfile_id])?;
@@ -906,10 +934,13 @@ pub fn replace_rule_parallelism(
 pub fn load_rule_parallelism(conn: &Connection) -> DbResult<HashMap<i64, RuleParallelism>> {
     let mut select = conn.prepare("SELECT rule_id, group_id, max_jobs FROM RuleParallelism")?;
     let rows = select.query_map([], |row| {
-        Ok((row.get(0)?, RuleParallelism {
-            group_id: row.get(1)?,
-            max_jobs: row.get(2)?,
-        }))
+        Ok((
+            row.get(0)?,
+            RuleParallelism {
+                group_id: row.get(1)?,
+                max_jobs: row.get(2)?,
+            },
+        ))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

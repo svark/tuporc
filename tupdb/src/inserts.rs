@@ -43,7 +43,7 @@ pub trait LibSqlInserts {
     fn upsert_node(
         &self,
         node: &Node,
-        existing_node: (&Node,bool),
+        existing_node: (&Node, bool),
         f: impl FnMut() -> String,
     ) -> Result<Node, AnyError>;
     /// Add or update a node, returning the upserted node.
@@ -79,7 +79,14 @@ pub trait LibSqlInserts {
 
     fn insert_trace(&self, path: &str, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()>;
     fn intern_trace_path(&self, path: &str) -> DbResult<i64>;
-    fn insert_trace_with_path_id(&self, path_id: i64, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()>;
+    fn insert_trace_with_path_id(
+        &self,
+        path_id: i64,
+        pid: i64,
+        gen: i64,
+        typ: u8,
+        childcnt: i64,
+    ) -> DbResult<()>;
     fn mark_absent_nodes_to_delete(&self) -> DbResult<()>;
     fn schedule_missing_outputs(&self) -> DbResult<()>;
     fn mark_rules_with_changed_io(&self) -> DbResult<()>;
@@ -204,8 +211,7 @@ impl LibSqlInserts for Connection {
                 node.get_mtime()
             );
             self.update_mtime_ns(node.get_mtime(), existing_node.get_id())?;
-            if modify == 0
-            {
+            if modify == 0 {
                 modify = 1;
             }
             if self
@@ -419,12 +425,21 @@ impl LibSqlInserts for Connection {
     }
 
     fn intern_trace_path(&self, path: &str) -> DbResult<i64> {
-        self.prepare_cached("INSERT OR IGNORE INTO DynIOPath(path) VALUES (?1)")?.execute([path])?;
-        Ok(self.prepare_cached("SELECT id FROM DynIOPath WHERE path = ?1")?
+        self.prepare_cached("INSERT OR IGNORE INTO DynIOPath(path) VALUES (?1)")?
+            .execute([path])?;
+        Ok(self
+            .prepare_cached("SELECT id FROM DynIOPath WHERE path = ?1")?
             .query_row([path], |row| row.get(0))?)
     }
 
-    fn insert_trace_with_path_id(&self, path_id: i64, pid: i64, gen: i64, typ: u8, childcnt: i64) -> DbResult<()> {
+    fn insert_trace_with_path_id(
+        &self,
+        path_id: i64,
+        pid: i64,
+        gen: i64,
+        typ: u8,
+        childcnt: i64,
+    ) -> DbResult<()> {
         self.insert_trace_inner(path_id, pid, gen, typ, childcnt)?;
         Ok(())
     }
