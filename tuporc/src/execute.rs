@@ -29,9 +29,10 @@ use tupparser::buffers::{BufferObjects, PathBuffers};
 use tupparser::decode::decode_group_captures;
 use tupparser::statements::{Loc, TupLoc};
 use tupparser::transform::{apply_exports, ExportedEnv};
-use tupparser::TupPathDescriptor;
+use tupparser::{PathDescriptor, TupPathDescriptor};
 
 use crate::parse::ConnWrapper;
+use crate::tasks::{task_name, Task, TaskTargets};
 use crate::TermProgress;
 use crate::{cancellation, scan};
 use tupdb::db::RowType;
@@ -242,6 +243,27 @@ pub(crate) fn execute_targets(
     root: PathBuf,
     exec_options: &ExecOptions,
     install: bool,
+    tasks: &TaskTargets,
+) -> Result<()> {
+    let ordered = tasks.ordered()?;
+    execute_selected(
+        connection_pool,
+        target,
+        &root,
+        exec_options,
+        install,
+        &ordered,
+    )?;
+    run_tasks(&root, &ordered, exec_options)
+}
+
+fn execute_selected(
+    connection_pool: &TupConnectionPool,
+    target: &[String],
+    root: &Path,
+    exec_options: &ExecOptions,
+    install: bool,
+    tasks: &[Task<'_>],
 ) -> Result<()> {
     cancellation::check()?;
     let io_pool = start_io_connection(1)?;
@@ -258,8 +280,31 @@ pub(crate) fn execute_targets(
     let dag = prepare_for_execution(connection_pool.clone(), &exec_options.term_progress, &plan)?;
 
     let tup_connection = connection_pool.get()?;
-    let mut target_ids = get_target_ids(&tup_connection, &root, target)?;
-    let no_targets = !target.is_empty() && target_ids.is_empty();
+    let mut target_ids = get_target_ids(&tup_connection, root, target)?;
+    for task in tasks {
+        for input in &task.recipe.inputs {
+            let path = PathDescriptor::default().join(task.dir)?.join(input)?;
+            let path = path.get_path_ref().as_path();
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let node = tup_connection
+                .fetch_dirid_by_path(dir)
+                .and_then(|id| tup_connection.fetch_node_by_dir_and_name_raw(id, &name))
+                .wrap_err_with(|| {
+                    format!("Missing prerequisite {input} for task '{}'", task.name)
+                })?;
+            if node.is_generated() {
+                if !install && plan.contains(node.get_srcid()) {
+                    return Err(eyre!(
+                        "Task '{}' depends on install output {input}",
+                        task.name
+                    ));
+                }
+                target_ids.insert(node.get_srcid());
+            }
+        }
+    }
+    let no_targets = tasks.is_empty() && !target.is_empty() && target_ids.is_empty();
     if !install {
         // An install-only target must not pull sibling producers into a scoped build.
         target_ids.retain(|&id| !plan.contains(id));
@@ -271,7 +316,7 @@ pub(crate) fn execute_targets(
     };
     let selected =
         |id| (target.is_empty() || requested.contains(&id)) && (install || !plan.contains(id));
-    reschedule_stale_presence_outputs(&tup_connection, &root, selected)?;
+    reschedule_stale_presence_outputs(&tup_connection, root, selected)?;
     let tup_connection_ref = tup_connection.as_ref();
     let conn_wrapper = ConnWrapper::new(&tup_connection_ref);
     let f = |node: Node| -> DbResult<Node> {
@@ -301,8 +346,7 @@ pub(crate) fn execute_targets(
             node.get_srcid() as _,
         ))
     };
-    let mut rule_nodes = tup_connection.fetch_rules_to_run()?;
-    rule_nodes.extend(tup_connection.fetch_tasks_to_run()?);
+    let rule_nodes = tup_connection.fetch_rules_to_run()?;
     if no_targets && !rule_nodes.is_empty() && !plan.present() {
         return Err(eyre!("No rules found for targets: {:?}", target));
     }
@@ -313,6 +357,9 @@ pub(crate) fn execute_targets(
         .collect::<DbResult<Vec<Node>>>()?;
     cancellation::check()?;
     if rule_nodes.is_empty() && !plan.present() {
+        if !tasks.is_empty() {
+            return Ok(());
+        }
         exec_options.term_progress.finish_main("Nothing to do");
         crate::build_log::stdout(format_args!("Nothing to do"));
         return Ok(());
@@ -324,7 +371,7 @@ pub(crate) fn execute_targets(
     if plan.present() {
         return plan.run(
             connection_pool,
-            &root,
+            root,
             target,
             exec_options,
             &dag,
@@ -337,7 +384,7 @@ pub(crate) fn execute_targets(
                     connection_pool.clone(),
                     batch,
                     &dag,
-                    &root,
+                    root,
                     exec_options,
                     io_conn,
                 )
@@ -356,7 +403,7 @@ pub(crate) fn execute_targets(
             connection_pool.clone(),
             rules,
             &dag,
-            &root,
+            root,
             exec_options,
             io_conn,
         )
@@ -775,6 +822,9 @@ fn get_target_ids(conn: &TupConnection, root: &Path, targets: &[String]) -> Resu
     let mut dir_ids = Vec::new();
     let mut rule_ids = HashSet::new();
     for t in targets {
+        if task_name(Path::new(t)).is_some() {
+            continue;
+        }
         let path_desc = dir_desc.join(t.as_str())?;
         let path = bo.get_path(&path_desc);
         match conn.fetch_dirid_by_path(path.as_path()) {
@@ -862,7 +912,7 @@ fn execute_rule(
     rule_node: &Node,
     exports: &ExportedEnv,
     dirpath: &Path,
-    spawned_child_id_sender: &crossbeam::channel::Sender<u32>,
+    spawned_child_id_sender: Option<&crossbeam::channel::Sender<u32>>,
     declared_outputs: Vec<String>,
     verbose: bool,
 ) -> Result<Arc<Mutex<RunningChild>>> {
@@ -914,11 +964,13 @@ fn execute_rule(
             }
         }
     }
-    if let Err(e) = spawned_child_id_sender.send(ch_id) {
-        return Err(stop_after_setup_error(
-            &mut ch,
-            &format!("Failed to track rule process: {e}"),
-        ));
+    if let Some(sender) = spawned_child_id_sender {
+        if let Err(e) = sender.send(ch_id) {
+            return Err(stop_after_setup_error(
+                &mut ch,
+                &format!("Failed to track rule process: {e}"),
+            ));
+        }
     }
 
     Ok(Arc::new(Mutex::new(RunningChild {
@@ -933,6 +985,56 @@ fn execute_rule(
         stdout: Some(stdout),
         stderr: Some(stderr),
     })))
+}
+
+fn run_tasks(root: &Path, tasks: &[Task<'_>], opts: &ExecOptions) -> Result<()> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let progress = TermProgress::new("Running tasks");
+    let total = tasks
+        .iter()
+        .map(|task| task.recipe.commands.len() as u64)
+        .sum();
+    progress.set_rule_execution_len(total, indicatif::ProgressState::eta);
+    let batch = Mutex::new(RuleBatchProgress::default());
+    let state = PoisonedState::new(opts.keep_going);
+    let mut failed = HashSet::new();
+    for task in tasks {
+        cancellation::check()?;
+        if state.should_stop() {
+            break;
+        }
+        if task
+            .recipe
+            .dependencies
+            .iter()
+            .any(|dep| failed.contains(&(task.dir, dep.as_str())))
+        {
+            failed.insert((task.dir, task.name));
+            continue;
+        }
+        let dir = root.join(task.dir);
+        for line in &task.recipe.commands {
+            cancellation::check()?;
+            let rule = Node::new_task(
+                0,
+                0,
+                line.trim_start().to_owned(),
+                format!("&task{{{}}}", task.name),
+                String::new(),
+                0,
+            );
+            let child = execute_rule(&rule, task.env, &dir, None, Vec::new(), opts.verbose)?;
+            if !wait_for_children(state.clone(), child, &progress, &batch, &opts.timeout).succeeded
+            {
+                failed.insert((task.dir, task.name));
+                break;
+            }
+        }
+    }
+    progress.finish_main("Done running tasks");
+    state.finish_execution(&progress)
 }
 
 #[derive(Default)]
@@ -1204,7 +1306,7 @@ fn exec_nodes_to_run(
                     rule_node,
                     &exports[&tupfile],
                     directory,
-                    &spawned_child_id_sender,
+                    Some(&spawned_child_id_sender),
                     std::mem::take(declared_outputs),
                     verbose,
                 ) {
@@ -2710,7 +2812,8 @@ mod execution_progress_tests {
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let env = ExportedEnv::new();
-        let child = execute_rule(&rule, &env, directory, &sender, Vec::new(), verbose).unwrap();
+        let child =
+            execute_rule(&rule, &env, directory, Some(&sender), Vec::new(), verbose).unwrap();
         let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),
@@ -2736,7 +2839,14 @@ mod execution_progress_tests {
         let rule = Node::new_rule(1, 1, command.into(), String::new(), String::new(), 1);
         let env = ExportedEnv::from([("TUP_RULE_TEST".into(), Some("two words".into()))]);
         let (sender, _receiver) = crossbeam::channel::unbounded();
-        let child = execute_rule(&rule, &env, Path::new("."), &sender, Vec::new(), false)?;
+        let child = execute_rule(
+            &rule,
+            &env,
+            Path::new("."),
+            Some(&sender),
+            Vec::new(),
+            false,
+        )?;
         assert!(child.lock().child.wait()?.success());
         Ok(())
     }
@@ -2924,7 +3034,15 @@ mod execution_progress_tests {
         let poisoned = PoisonedState::new(false);
         let (sender, _receiver) = crossbeam::channel::unbounded();
         let env = ExportedEnv::new();
-        let child = execute_rule(&rule, &env, Path::new("."), &sender, Vec::new(), false).unwrap();
+        let child = execute_rule(
+            &rule,
+            &env,
+            Path::new("."),
+            Some(&sender),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
         let batch_progress = Mutex::new(RuleBatchProgress::default());
         let completed = wait_for_children(
             poisoned.clone(),

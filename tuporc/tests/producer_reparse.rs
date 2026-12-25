@@ -31,6 +31,130 @@ fn assert_success(output: Output) {
     );
 }
 
+fn task_marker(dir: &Path) -> String {
+    let bytes = fs::read(dir.join("marker.txt")).unwrap();
+    // Windows PowerShell redirects echo as UTF-16LE, sh and pwsh use UTF-8.
+    let text = if let Some(data) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        String::from_utf16(
+            &data
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    } else {
+        String::from_utf8(bytes).unwrap()
+    };
+    text.replace("\r\n", "\n")
+}
+
+#[test]
+fn named_tasks_run_once_per_invocation_in_prerequisite_order() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("input.txt"), "source").unwrap();
+    fs::write(
+        dir.join("Tupfile"),
+        concat!(
+            ": input.txt |> echo unrelated > %o |> unrelated.txt\n",
+            "definetask greet: &task{before} input.txt\n",
+            "  echo $(MSG) >> marker.txt\n  echo done >> marker.txt\nendtask\n",
+            "definetask before:\n  echo before >> marker.txt\nendtask\n",
+            "define self_reference\n  $(self_reference)\nendef\n",
+            "definetask unused:\n  $(self_reference)\n  echo unused >> marker.txt\nendtask\n",
+            "MSG := hello\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(dir, &["init"]));
+    for count in 1..=2 {
+        assert_success(tuporc(dir, &["build", "&task{greet}", "&task{greet}"]));
+        assert_eq!(task_marker(dir), "before\nhello\ndone\n".repeat(count));
+        assert!(!dir.join("unrelated.txt").exists());
+    }
+}
+
+#[test]
+fn named_tasks_are_opt_in_and_scoped_to_the_owning_tupfile() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("Tupfile"),
+        concat!(
+            "include tasks.tup\n",
+            "definetask greet:\n  echo second >> marker.txt\nendtask\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tasks.tup"),
+        "definetask greet:\n  echo first >> marker.txt\nendtask\n",
+    )
+    .unwrap();
+    assert_success(tuporc(root.path(), &["init"]));
+    assert_success(tuporc(root.path(), &["build", "."]));
+    assert!(!dir.join("marker.txt").exists());
+    assert_success(tuporc(root.path(), &["build", "app/&task{greet}"]));
+    assert_success(tuporc(&dir, &["build", "&task{greet}"]));
+    assert_success(tuporc(root.path(), &["build"]));
+    assert_eq!(task_marker(&dir), "first\nsecond\nfirst\nsecond\n");
+    assert!(!root.path().join("marker.txt").exists());
+}
+
+#[test]
+fn named_task_resolves_generated_inputs_and_respects_the_install_phase() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("input.txt"), "source").unwrap();
+    fs::write(
+        dir.join("Tupfile"),
+        concat!(
+            "install : input.txt |> cp %f %o |> staged.txt\n",
+            "definetask check: staged.txt\n  echo ran > marker.txt\nendtask\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(dir, &["init"]));
+    let output = tuporc(dir, &["build", "&task{check}"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("depends on install output staged.txt"),
+        "{stderr}"
+    );
+    assert!(!dir.join("marker.txt").exists());
+}
+
+#[test]
+fn named_task_errors_prevent_dependent_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(
+        dir.join("Tupfile"),
+        concat!(
+            "definetask a: &task{b}\n  echo a >> marker.txt\nendtask\n",
+            "definetask b: &task{a}\n  echo b >> marker.txt\nendtask\n",
+            "definetask bad:\n  exit 7\n  echo bad >> marker.txt\nendtask\n",
+            "definetask dependent: &task{bad}\n  echo dependent >> marker.txt\nendtask\n",
+            "definetask missing: &task{unknown}\n  echo missing >> marker.txt\nendtask\n",
+        ),
+    )
+    .unwrap();
+    assert_success(tuporc(dir, &["init"]));
+    for (name, expected) in [
+        ("a", "cycle"),
+        ("missing", "unknown"),
+        ("unknown", "unknown"),
+        ("dependent", "bad"),
+    ] {
+        let result = tuporc(dir, &["build", &format!("&task{{{name}}}")]);
+        assert!(!result.status.success(), "{name}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!dir.join("marker.txt").exists());
+    }
+}
+
 #[test]
 fn print_task_expands_only_the_requested_recipes_without_running_them() {
     let root = tempfile::tempdir().unwrap();

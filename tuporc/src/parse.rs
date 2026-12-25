@@ -1,7 +1,7 @@
 //! This module contains functions to parse Tupfiles and add rules to the database
 use crate::cancellation::{check as check_cancel, requested as is_cancelled};
 use crate::scan::{HashedPath, MAX_THRS_DIRS};
-use crate::{scan, TermProgress};
+use crate::{scan, TaskTargets, TermProgress};
 use bimap::BiMap;
 use crossbeam::channel::{Receiver, Sender};
 use eyre::{bail, eyre, Context, OptionExt, Report, Result};
@@ -551,6 +551,7 @@ impl ResolveContext {
 /// wait for the next [StatementsToResolve] and process them
 fn receive_resolved_statements(
     ctx: ResolveContext,
+    tasks: &TaskTargets,
     errors: &Arc<Mutex<Vec<Report>>>,
     keep_going: bool,
 ) -> Result<()> {
@@ -562,9 +563,13 @@ fn receive_resolved_statements(
         .context("Failed to get sqlite connection")?;
     let conn_ref = conn.as_ref();
 
-    while let Ok(to_resolve) = ctx.recv() {
+    while let Ok(mut to_resolve) = ctx.recv() {
         let tup_desc = to_resolve.get_cur_file_desc().clone();
         debug!("resolving statements for tupfile {:?}", tup_desc);
+        let owner = tup_desc.get_path_ref().as_path();
+        if let Some(names) = tasks.names(owner) {
+            to_resolve.collect_task_recipes(names);
+        }
         let parsed = match parser
             .process_build_statements(to_resolve)
             .wrap_err_with(|| format!("While processing statements for tupfile {tup_desc}"))
@@ -576,6 +581,7 @@ fn receive_resolved_statements(
             }
             Err(error) => return Err(error),
         };
+        tasks.collect(owner, &parsed)?;
         ctx.check_cancel(&tup_desc)?;
         collect_db_insertions(
             &conn_ref,
@@ -945,6 +951,7 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     tupfiles: Vec<Node>,
     root: P,
     keep_going: bool,
+    tasks: &TaskTargets,
 ) -> Result<()> {
     check_cancel()?;
     {
@@ -982,7 +989,9 @@ pub(crate) fn parse_tupfiles_in_db<P: AsRef<Path>>(
     term_progress.set_main_len(tupfiles.len() as u64, "Parsing Tupfiles");
     let result = TupParser::try_new_from(root.as_ref(), db)
         .map_err(Report::from)
-        .and_then(|parser| parse_and_add_rules_to_db(parser, &tupfiles, &term_progress, keep_going))
+        .and_then(|parser| {
+            parse_and_add_rules_to_db(parser, &tupfiles, &term_progress, keep_going, tasks)
+        })
         .and_then(|()| check_cancel());
     term_progress.finish_main("Done parsing Tupfiles");
     if result.is_err() {
@@ -1190,6 +1199,7 @@ pub fn gather_modified_tupfiles(
     conn: &mut TupConnection,
     targets: &[String],
     inspect_dir_path_buf: bool,
+    tasks: &TaskTargets,
 ) -> Result<Vec<Node>> {
     let mut tupfiles = Vec::new();
 
@@ -1270,7 +1280,7 @@ pub fn gather_modified_tupfiles(
             // Old databases have no snapshot until the Tupfile is reparsed once.
             _ => true,
         };
-        if parse_needed {
+        if parse_needed || tasks.names(Path::new(node.get_name())).is_some() {
             debug!("tupfile at target{}", node.get_name());
             tupfiles.push(node);
         }
@@ -1296,6 +1306,7 @@ fn parse_and_add_rules_to_db(
     tupfiles: &[Node],
     term_progress: &TermProgress,
     keep_going: bool,
+    tasks: &TaskTargets,
 ) -> Result<()> {
     check_cancel()?;
     //let mut del_stmt = conn.delete_tup_rule_links_prepare()?;
@@ -1339,6 +1350,7 @@ fn parse_and_add_rules_to_db(
                 sender,
                 receiver,
                 &mut crossref,
+                tasks,
                 keep_going,
                 &mut tx,
                 generation,
@@ -1650,6 +1662,7 @@ fn parse_in_scope<'scope, 'b>(
     sender: Sender<StatementsToResolve>,
     receiver: Receiver<StatementsToResolve>,
     crossref: &mut CrossRefMaps,
+    tasks: &'scope TaskTargets,
     keep_going: bool,
     tx: &mut TupTransaction,
     generation: i64,
@@ -1709,7 +1722,7 @@ where
             );
             s.spawn(move |_| {
                 let result = {
-                    receive_resolved_statements(ctx, &first_err, keep_going)
+                    receive_resolved_statements(ctx, tasks, &first_err, keep_going)
                         .context("Resolving statements in tupfiles")
                 };
                 if let Err(e) = result {

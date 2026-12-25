@@ -53,6 +53,8 @@ mod install;
 mod monitor;
 mod parse;
 mod scan;
+mod tasks;
+use tasks::TaskTargets;
 #[cfg(target_os = "linux")]
 mod trace_daemon;
 
@@ -338,7 +340,7 @@ enum Action {
 
 #[derive(clap::Args)]
 struct BuildArgs {
-    /// Space-separated directories to build recursively
+    /// Directories to build recursively or explicit tasks such as '&task{greet}'
     target: Vec<String>,
     /// Continue independent work after an error
     #[arg(short = 'k')]
@@ -531,6 +533,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                     );
                 }
 
+                let tasks = TaskTargets::default();
                 let (_build_lock, _workspace_lock, monitor_sync) =
                     lock_for_update(&root, skip_scan)?;
                 let skip_scan = skip_scan || monitor_sync.is_some();
@@ -539,12 +542,12 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                 let tupfiles = {
                     let term_progress = TermProgress::new("Scanning ");
                     scan_for_modified_tupfiles(&root, &pool, &term_progress, skip_scan)
-                        .and_then(|()| get_modified_tupfiles(&pool, &target))
+                        .and_then(|()| get_modified_tupfiles(&pool, &target, &tasks))
                         .inspect_err(|e| {
                             term_progress.abandon_main(format!("Scan failed with error:{}", e))
                         })?
                 };
-                parse_tupfiles_in_db(pool, tupfiles, root.as_path(), keep_going)?;
+                parse_tupfiles_in_db(pool, tupfiles, root.as_path(), keep_going, &tasks)?;
             }
             Action::PrintTask {
                 name,
@@ -580,6 +583,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                 #[cfg(windows)]
                 elevation::require_unelevated()?;
                 let root = change_root_update_targets(&mut target)?;
+                let tasks = TaskTargets::new(&target)?;
                 let (_build_lock, _workspace_lock, monitor_sync) =
                     lock_for_update(&root, skip_scan)?;
                 if let Some(path) = log_file {
@@ -623,12 +627,13 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                         cancellation::check()?;
                         BuildTimings::measure(&mut build_timings.parse, || {
                             // Refresh producers outside the requested targets before selecting rules.
-                            let tupfiles = get_modified_tupfiles(&connection_pool, &[])?;
+                            let tupfiles = get_modified_tupfiles(&connection_pool, &[], &tasks)?;
                             parse_tupfiles_in_db(
                                 connection_pool.clone(),
                                 tupfiles,
                                 &root,
                                 keep_going,
+                                &tasks,
                             )
                         })?;
                         cancellation::check()?;
@@ -648,6 +653,7 @@ fn run(timing_summary: &mut Option<BuildTimings>) -> Result<()> {
                                 root,
                                 &exec_options,
                                 install,
+                                &tasks,
                             )
                         })?;
                         cancellation::check()
@@ -792,6 +798,7 @@ fn scan_for_modified_tupfiles(
 fn get_modified_tupfiles(
     connection_pool: &TupConnectionPool,
     targets: &[String],
+    tasks: &TaskTargets,
 ) -> Result<Vec<Node>> {
     cancellation::check()?;
     let mut conn = connection_pool
@@ -799,7 +806,7 @@ fn get_modified_tupfiles(
         .wrap_err("Failed to get database connection from pool")?;
     // conn.execute("PRAGMA optimize" ,[])?;
     let inspect_dirpath_buf = std::env::var("INSPECT_DIRPATHBUF").is_ok();
-    gather_modified_tupfiles(&mut conn, targets, inspect_dirpath_buf)
+    gather_modified_tupfiles(&mut conn, targets, inspect_dirpath_buf, tasks)
 }
 
 fn scan_and_get_all_tupfiles(

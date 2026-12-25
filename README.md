@@ -182,6 +182,31 @@ The next `tuporc build` or `tuporc install` resets the tables once at startup,
 even if there is no work. Both phases of `tuporc install` share one set of
 timings. Running `tuporc parse` preserves the measurements.
 
+## Running a named task
+
+Use `tuporc build '&task{greet}'` to run a regular `definetask`. Quote the
+target so the shell passes the ampersand and braces through to Tuporc.
+
+```make
+definetask prepare:
+  echo preparing
+endtask
+
+definetask greet: &task{prepare}
+  echo hello
+endtask
+```
+
+Run from the directory containing the Tupfile or specify a directory, for
+example `tuporc build 'app/&task{greet}'`. To select several tasks, pass each
+as a separate target. Tuporc builds required files first, then runs prerequisite
+tasks before their dependents. Each task runs once per invocation, even when
+all build rules are up to date. Each recipe line runs in a separate shell in
+the owning Tupfile's directory.
+
+Directory builds skip these tasks. Their writes are untracked. Use a regular
+rule for generated build outputs or `defineinstall` for tracked installation.
+
 ## Previewing a task recipe
 
 Run `tuporc print-task greet` to print the shell recipe for a named task in
