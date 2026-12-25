@@ -1639,6 +1639,27 @@ fn install_fixture() -> Fixture {
 }
 
 #[test]
+fn build_log_context_is_file_only() {
+    let root = install_fixture();
+    let context = "mak2tup: /tools with spaces/mak2tup\nmake: /usr/bin/make (GNU Make 4.4)";
+    let output = Command::new(env!("CARGO_BIN_EXE_tuporc"))
+        .args(["build", "--log-file", "custom.log"])
+        .current_dir(&root.0)
+        .env("TUPORC_LOG_CONTEXT", context)
+        .output()
+        .unwrap();
+    assert_success(output.clone());
+    let log = fs::read_to_string(root.0.join("custom.log")).unwrap();
+    assert!(log.starts_with("Command: "));
+    assert!(log.lines().nth(1).unwrap().starts_with("tuporc: "));
+    assert!(log.contains(context));
+    for line in context.lines() {
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(line));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(line));
+    }
+}
+
+#[test]
 fn defineinstall_migrates_owner_id_without_replacing_tasks() {
     let root = install_fixture();
     fs::write(root.0.join("Tupfile"), "defineinstall pkg\nendinstall\n").unwrap();
